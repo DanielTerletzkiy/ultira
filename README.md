@@ -39,7 +39,7 @@ Render the window to a PNG without a display permission (dev aid). `ULTIRA_VIEW=
 `ULTIRA_DEMO_ISSUE` fills Tickets from a raw Jira issue JSON instead of the network, `ULTIRA_CONTEXT=1` pins it:
 
 ```bash
-ULTIRA_SCREENSHOT=/tmp/ultira.png ULTIRA_VIEW=tickets \
+ULTIRA_SCREENSHOT=/tmp/ultira.png ULTIRA_SIZE=1500x920 ULTIRA_VIEW=tickets \
   ULTIRA_DEMO_ISSUE=crates/ultira-atlassian/tests/fixtures/issue.json \
   cargo run -p ultira-app --features screenshot
 ```

@@ -3,16 +3,32 @@ mod hub;
 mod projects;
 mod scan;
 mod settings;
+mod theme;
 mod tickets;
+mod ui;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 
-use gpui_kit::component::{Theme, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
+
+/// Screenshot runs can pick the window size with `ULTIRA_SIZE=WxH`.
+fn window_size() -> Size<Pixels> {
+    let (w, h) = std::env::var("ULTIRA_SIZE")
+        .ok()
+        .filter(|_| cfg!(feature = "screenshot"))
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1280., 820.));
+    size(px(w), px(h))
+}
 
 fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
+        theme::apply(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -21,16 +37,11 @@ fn main() {
         .detach();
 
         let options = WindowOptions {
-            // Screenshot runs use a taller window so long tickets fit in one capture.
-            window_bounds: Some(WindowBounds::centered(
-                size(px(1180.), px(if cfg!(feature = "screenshot") { 1500. } else { 760. })),
-                cx,
-            )),
+            window_bounds: Some(WindowBounds::centered(window_size(), cx)),
             window_min_size: Some(size(px(760.), px(480.))),
             ..TitleBar::window_options()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
             window.set_window_title("Ultira");
             cx.new(|cx| hub::Hub::new(window, cx))
         })

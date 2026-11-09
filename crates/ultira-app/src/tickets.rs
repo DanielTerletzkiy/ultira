@@ -6,14 +6,15 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_atlassian::{IssueQuery, IssueSummary, Jira, JiraConfig, Status, StatusCategory};
+use ultira_atlassian::{Issue, IssueQuery, IssueSummary, Jira, JiraConfig};
 
 use crate::adf_view;
-use crate::hub::{Hub, View, empty, row, section};
+use crate::hub::{Hub, View};
+use crate::theme::{self, DIVIDER, PRIMARY, TEXT_FAINT, TEXT_MUTED, c, tint};
+use crate::ui::{self, TooltipText};
 
 impl Hub {
     /// Connects with the saved site/email and the keychain token, if both exist.
@@ -150,350 +151,404 @@ impl Hub {
 
     pub(crate) fn render_tickets(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.jira.is_none() {
-            return empty("Connect Jira to see your tickets.", cx)
-                .gap_3()
+            return ui::card()
+                .size_full()
+                .child(ui::card_header(IconName::Ticket, "Tickets", div()))
                 .child(
-                    Button::new("go-settings")
-                        .primary()
-                        .label("Connect Jira")
-                        .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Settings, cx))),
+                    ui::empty("Connect Jira to see your tickets.").child(
+                        Button::new("go-settings")
+                            .primary()
+                            .label("Connect Jira")
+                            .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Settings, cx))),
+                    ),
                 )
                 .into_any_element();
         }
-        h_flex().size_full().child(self.render_issue_list(cx)).child(self.render_issue(cx)).into_any_element()
-    }
-
-    fn render_issue_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let issues = self.filtered_issues(cx);
-        let rows: Vec<_> = issues.iter().map(|issue| self.render_issue_row(issue, cx)).collect();
-        let query_text = self.search.read(cx).value().trim().to_uppercase();
-        let theme = cx.theme();
-        let direct_key = ultira_git::issue_key(&query_text).filter(|k| *k == query_text && !issues.iter().any(|i| &i.key == k));
-
         v_flex()
-            .w(px(420.))
-            .h_full()
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
+            .size_full()
+            .gap_2()
             .child(
-                h_flex().p_2().gap_1().border_b_1().border_color(theme.border).children(IssueQuery::ALL.map(|q| {
-                    Button::new(SharedString::from(q.label()))
-                        .ghost()
-                        .xsmall()
-                        .label(q.label())
-                        .toggled(self.query == q)
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_query(q, cx)))
-                })),
-            )
-            .when_some(self.jira_error.clone(), |el, err| {
-                el.child(div().p_3().text_xs().text_color(theme.danger).child(err))
-            })
-            .when_some(direct_key, |el, key| {
-                el.child(
-                    div().p_2().child(
-                        Button::new("load-key")
-                            .outline()
-                            .small()
-                            .w_full()
-                            .icon(IconName::Search)
-                            .label(format!("Open {key}"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.select_issue(key.clone(), cx))),
-                    ),
-                )
-            })
-            .when(issues.is_empty() && !self.issues_loading, |el| {
-                el.child(div().p_4().text_sm().text_color(theme.muted_foreground).child("No tickets"))
-            })
-            .child(
-                v_flex()
-                    .id("issue-list")
+                h_flex()
                     .flex_1()
-                    .overflow_y_scroll()
-                    .children(rows),
+                    .min_h_0()
+                    .gap_2()
+                    .items_stretch()
+                    .child(self.render_issue_card(cx))
+                    .child(self.render_branches_card(cx)),
             )
-    }
-
-    fn render_issue_row(&self, issue: &IssueSummary, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let selected = self.selected_issue.as_deref() == Some(issue.key.as_str());
-        let pinned = self.context.as_ref().is_some_and(|c| c.key == issue.key);
-        let key = issue.key.clone();
-        v_flex()
-            .id(SharedString::from(format!("issue-{}", issue.key)))
-            .w_full()
-            .px_3()
-            .py_2()
-            .gap_1()
-            .border_l_2()
-            .border_color(if selected { theme.primary } else { theme.transparent })
-            .when(selected, |el| el.bg(theme.list_active))
-            .hover(|el| el.bg(theme.list_hover))
-            .on_click(cx.listener(move |this, _, _, cx| this.select_issue(key.clone(), cx)))
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_h_0()
                     .gap_2()
-                    .text_xs()
-                    .child(type_icon(&issue.issue_type))
-                    .child(div().font_semibold().text_color(theme.muted_foreground).child(issue.key.clone()))
-                    .when(pinned, |el| el.child(Icon::new(IconName::Crosshair).xsmall().text_color(theme.primary)))
-                    .child(div().flex_1())
-                    .child(lozenge(&issue.status, cx)),
+                    .items_stretch()
+                    .child(self.render_list_card(cx))
+                    .child(self.render_comments_card(cx))
+                    .child(self.render_pull_requests_card()),
             )
-            .child(div().text_sm().line_clamp(2).child(issue.summary.clone()))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .when_some(issue.priority.clone(), |el, p| el.child(p))
-                    .child("·")
-                    .child(ago(&issue.updated)),
-            )
+            .into_any_element()
     }
 
-    fn render_issue(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(issue) = self.issue.as_ref().filter(|i| Some(&i.summary.key) == self.selected_issue.as_ref()) else {
-            return empty(if self.issue_loading { "Loading ticket…" } else { "Select a ticket" }, cx).into_any_element();
+    fn current_issue(&self) -> Option<&Issue> {
+        self.issue.as_ref().filter(|i| Some(&i.summary.key) == self.selected_issue.as_ref())
+    }
+
+    fn render_issue_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let card = ui::card().flex_1().h_full();
+        let Some(issue) = self.current_issue() else {
+            return card.child(ui::empty(if self.issue_loading { "Loading ticket…" } else { "Select a ticket" }));
         };
-        let theme = cx.theme().clone();
         let s = &issue.summary;
         let pinned = self.context.as_ref().is_some_and(|c| c.key == s.key);
-        let key = s.key.clone();
         let url = issue.url.clone();
+        let key = s.key.clone();
 
-        // Local branches for this ticket across all projects.
-        let branches: Vec<(usize, String)> = self
-            .projects
-            .iter()
-            .enumerate()
-            .flat_map(|(i, p)| {
-                p.status
-                    .iter()
-                    .flat_map(|st| st.branches.iter())
-                    .filter(|b| ultira_git::branch_mentions(b, &s.key))
-                    .map(move |b| (i, b.clone()))
-            })
-            .collect();
-
-        let main = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_5()
+        let header = h_flex()
+            .flex_shrink_0()
+            .px_3()
+            .py_3()
+            .gap_3()
+            .child(ui::status_tile(s.status.category, 56.))
             .child(
                 v_flex()
-                    .gap_2()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_size(px(22.)).truncate().child(s.summary.clone()))
                     .child(
                         h_flex()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .when_some(issue.parent.clone(), |el, (pk, ps)| {
-                                el.child(format!("{pk} {ps}")).child("/")
-                            })
-                            .child(type_icon(&s.issue_type))
+                            .gap_3()
+                            .text_color(c(TEXT_MUTED))
                             .child(
                                 div()
-                                    .id("issue-key")
-                                    .font_semibold()
+                                    .id("open-in-jira")
                                     .cursor_pointer()
-                                    .hover(|d| d.underline())
+                                    .hover(|d| d.text_color(c(PRIMARY)))
                                     .on_click(move |_, _, cx| cx.open_url(&url))
-                                    .child(s.key.clone()),
-                            ),
-                    )
-                    .child(div().text_2xl().font_semibold().child(s.summary.clone()))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
+                                    .child(Icon::new(IconName::Link).small()),
+                            )
                             .child(
-                                Button::new("pin")
-                                    .when(pinned, |b| b.outline())
-                                    .when(!pinned, |b| b.primary())
-                                    .small()
-                                    .icon(IconName::Crosshair)
-                                    .label(if pinned { "Clear context" } else { "Work on this" })
-                                    .tooltip("Scope projects, branches and pull requests to this ticket")
+                                div()
+                                    .id("pin")
+                                    .cursor_pointer()
+                                    .text_color(if pinned { c(PRIMARY) } else { c(TEXT_MUTED) })
+                                    .hover(|d| d.text_color(c(PRIMARY)))
                                     .on_click(cx.listener({
                                         let summary = s.clone();
                                         move |this, _, _, cx| {
                                             let next = (!pinned).then(|| summary.clone());
                                             this.set_context(next, cx);
                                         }
-                                    })),
-                            )
-                            .children(self.transitions.iter().map(|t| {
-                                let (k, id, name) = (key.clone(), t.id.clone(), t.name.clone());
-                                Button::new(SharedString::from(format!("tr-{}", t.id)))
-                                    .outline()
-                                    .small()
-                                    .label(t.name.clone())
-                                    .tooltip(format!("Move to {}", t.to.name))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_transition(k.clone(), id.clone(), name.clone(), cx)
                                     }))
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(section("Description", IconName::FileText, cx))
-                    .child(if issue.description.is_empty() {
-                        div().text_sm().text_color(theme.muted_foreground).child("No description")
-                    } else {
-                        adf_view::render("desc", &issue.description, cx)
-                    }),
-            )
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(section("Comments", IconName::MessageSquare, cx))
-                    .children(issue.comments.iter().enumerate().map(|(i, c)| {
-                        h_flex()
-                            .items_start()
-                            .gap_3()
-                            .child(avatar(c.author.as_ref().map(|a| a.name.as_str()).unwrap_or("?"), cx))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .text_xs()
-                                            .child(div().font_semibold().child(c.author.as_ref().map(|a| a.name.clone()).unwrap_or_default()))
-                                            .child(div().text_color(theme.muted_foreground).child(ago(&c.created))),
-                                    )
-                                    .child(adf_view::render(&format!("comment-{i}"), &c.body, cx)),
+                                    .child(Icon::new(IconName::Crosshair).small()),
                             )
-                    }))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&self.comment).small()))
-                            .child(Button::new("send").small().icon(IconName::SendHorizontal).on_click(cx.listener({
-                                let key = key.clone();
-                                move |this, _, window, cx| this.post_comment(key.clone(), window, cx)
-                            }))),
+                            .child(div().text_size(px(13.)).font_bold().child(ui::spaced(&s.key)))
+                            .when_some(issue.parent.clone(), |el, (pk, _)| {
+                                el.child(ui::faint(format!("in {pk}")))
+                            }),
                     ),
-            );
-
-        let field = |label: &'static str, value: AnyElement| {
-            v_flex()
-                .gap_1()
-                .child(div().text_xs().text_color(theme.muted_foreground).child(label))
-                .child(div().text_sm().child(value))
-        };
-        let side = v_flex()
-            .w(px(240.))
-            .flex_shrink_0()
-            .gap_4()
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .child(field("Status", h_flex().child(lozenge(&s.status, cx)).into_any_element()))
-            .child(field("Assignee", person(s.assignee.as_ref().map(|u| u.name.as_str()), cx)))
-            .child(field("Reporter", person(issue.reporter.as_ref().map(|u| u.name.as_str()), cx)))
-            .child(field("Priority", div().child(s.priority.clone().unwrap_or_else(|| "None".into())).into_any_element()))
-            .when(!issue.labels.is_empty(), |el| {
-                el.child(field(
-                    "Labels",
-                    h_flex().flex_wrap().gap_1().children(issue.labels.iter().map(|l| Tag::secondary().small().child(l.clone()))).into_any_element(),
-                ))
-            })
-            .child(field("Created", div().child(ago(&issue.created)).into_any_element()))
-            .child(field("Updated", div().child(ago(&s.updated)).into_any_element()))
+            )
             .child(
-                v_flex()
+                h_flex()
+                    .flex_shrink_0()
                     .gap_1()
-                    .child(div().text_xs().text_color(theme.muted_foreground).child("Local branches"))
-                    .when(branches.is_empty(), |el| {
-                        el.child(div().text_xs().text_color(theme.muted_foreground).child("None yet — pin the ticket and create one from Projects"))
-                    })
-                    .children(branches.into_iter().enumerate().map(|(i, (project, branch))| {
-                        let name = self.projects[project].name.clone();
-                        let b = branch.clone();
-                        row(("ticket-branch", i), cx)
-                            .h(px(36.))
-                            .child(Icon::new(IconName::GitBranch).xsmall())
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .child(div().text_xs().font_medium().truncate().child(name))
-                                    .child(div().text_xs().text_color(theme.muted_foreground).truncate().child(branch)),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_branch(project, b.clone(), cx)))
+                    .child(ui::tab("current-status", s.status.name.clone(), None, true).text_color(c(theme::status_hex(s.status.category))).bg(tint(theme::status_hex(s.status.category), 0.14)))
+                    .children(self.transitions.iter().filter(|t| t.to.name != s.status.name).map(|t| {
+                        let (k, id, name) = (key.clone(), t.id.clone(), t.name.clone());
+                        ui::tab(SharedString::from(format!("tr-{}", t.id)), t.name.clone(), None, false)
+                            .on_click(cx.listener(move |this, _, _, cx| this.run_transition(k.clone(), id.clone(), name.clone(), cx)))
                     })),
             );
 
-        h_flex()
-            .id("issue-detail")
+        let side_row = |icon: IconName, value: AnyElement| {
+            h_flex().gap_2().min_h(px(30.)).text_size(px(14.)).child(Icon::new(icon).small().text_color(c(PRIMARY))).child(value)
+        };
+        let person = |name: Option<&str>| match name {
+            Some(n) => h_flex().gap_2().child(ui::avatar(n, 22.)).child(n.to_string()).into_any_element(),
+            None => div().text_color(c(TEXT_MUTED)).child("Unassigned").into_any_element(),
+        };
+        let sidebar = v_flex()
+            .id("issue-sidebar")
+            .w(px(230.))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .px_3()
+            .gap_1()
+            .border_l_1()
+            .border_color(c(DIVIDER))
+            .child(ui::caption("Sidebar").pb_1())
+            .child(side_row(IconName::User, person(s.assignee.as_ref().map(|u| u.name.as_str()))))
+            .child(side_row(IconName::Megaphone, person(issue.reporter.as_ref().map(|u| u.name.as_str()))))
+            .child(side_row(IconName::Plus, div().child(ago(&issue.created)).into_any_element()))
+            .child(side_row(IconName::Pencil, div().child(ago(&s.updated)).into_any_element()))
+            .child(side_row(IconName::TriangleAlert, div().child(s.priority.clone().unwrap_or_else(|| "No priority".into())).into_any_element()))
+            .when(!issue.labels.is_empty(), |el| {
+                el.child(side_row(
+                    IconName::Tag,
+                    h_flex().flex_wrap().gap_1().children(issue.labels.iter().map(|l| ui::chip(l.clone(), PRIMARY))).into_any_element(),
+                ))
+            });
+
+        let description = v_flex()
+            .id("issue-description")
             .flex_1()
             .min_w_0()
             .h_full()
-            .items_start()
             .overflow_y_scroll()
-            .p_5()
-            .gap_5()
-            .child(main)
-            .child(side)
-            .into_any_element()
+            .px_3()
+            .gap_2()
+            .child(ui::caption("Description").flex_shrink_0())
+            .child(
+                div().flex_shrink_0().child(if issue.description.is_empty() {
+                    ui::faint("No description")
+                } else {
+                    adf_view::render("desc", &issue.description, cx)
+                }),
+            );
+
+        card.child(header).child(h_flex().flex_1().min_h_0().items_start().pb_3().child(description).child(sidebar))
     }
-}
 
-/// Jira-style status lozenge: grey to do, blue in progress, green done.
-pub(crate) fn lozenge(status: &Status, cx: &App) -> Div {
-    let color: Hsla = match status.category {
-        StatusCategory::ToDo => cx.theme().muted_foreground,
-        StatusCategory::InProgress => rgb(0x1d7afc).into(),
-        StatusCategory::Done => rgb(0x22a06b).into(),
-    };
-    div()
-        .px_1p5()
-        .rounded_sm()
-        .bg(color.opacity(0.18))
-        .text_color(color)
-        .text_xs()
-        .font_bold()
-        .child(status.name.to_uppercase())
-}
+    /// Ultira's "Branches & Commits" → Local: every project, those with a branch for the ticket first,
+    /// with the folder button switching the project onto the ticket's branch.
+    fn render_branches_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let issue = self.current_issue().map(|i| i.summary.clone());
+        let mut order: Vec<usize> = self.visible.clone();
+        if let Some(issue) = &issue {
+            order.sort_by_key(|&i| !self.projects[i].has_branch_for(&issue.key));
+        }
+        let rows: Vec<AnyElement> = order.iter().map(|&i| self.render_branch_row(i, issue.as_ref(), cx).into_any_element()).collect();
+        ui::card()
+            .flex_1()
+            .h_full()
+            .child(ui::card_header(
+                IconName::Layers,
+                "Branches & Commits",
+                h_flex()
+                    .gap_1()
+                    .child(ui::tab("server", "Server", None, false).text_color(c(TEXT_FAINT)).tooltip_text("Bitbucket / GitHub — coming next"))
+                    .child(ui::tab("local", "Local", None, true)),
+            ))
+            .child(v_flex().id("branch-rows").flex_1().min_h_0().overflow_y_scroll().p_2().gap_1().children(rows))
+    }
 
-fn type_icon(issue_type: &str) -> impl IntoElement {
-    let (icon, color) = match issue_type.to_lowercase().as_str() {
-        "bug" => (IconName::Bug, 0xe2483d),
-        "story" => (IconName::Bookmark, 0x22a06b),
-        "epic" => (IconName::Zap, 0x8270db),
-        t if t.contains("sub") => (IconName::ListTree, 0x1d7afc),
-        _ => (IconName::SquareCheck, 0x1d7afc),
-    };
-    Icon::new(icon).xsmall().text_color(rgb(color))
-}
+    fn render_branch_row(&self, index: usize, issue: Option<&IssueSummary>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let project = &self.projects[index];
+        let ticket_branch = issue.and_then(|i| {
+            project.status.as_ref()?.branches.iter().find(|b| ultira_git::branch_mentions(b, &i.key)).cloned()
+        });
+        let target = issue.map(|i| ticket_branch.clone().unwrap_or_else(|| crate::projects::branch_name(&i.key, &i.summary)));
+        let dirty = project.dirty_files() > 0;
+        let tooltip = match (&ticket_branch, &target) {
+            (Some(b), _) => format!("Open {b}"),
+            (None, Some(t)) if dirty => format!("Create {t} in a new worktree (keeps your changes)"),
+            (None, Some(t)) => format!("Create {t} and open"),
+            (None, None) => "Open project".into(),
+        };
+        let branch_label = match (&ticket_branch, issue) {
+            (Some(_), Some(i)) => div().text_color(c(PRIMARY)).child(ui::spaced(&i.key)),
+            _ => h_flex()
+                .gap_1()
+                .text_color(c(TEXT_FAINT))
+                .child(Icon::new(IconName::GitBranch).xsmall())
+                .child(ui::spaced(&project.branch().unwrap_or("detached").to_uppercase())),
+        };
+        ui::item(("branch-row", index))
+            .h(px(52.))
+            .pl_3()
+            .pr_1()
+            .gap_3()
+            .when(ticket_branch.is_some(), |el| el.bg(tint(PRIMARY, 0.1)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_size(px(16.)).font_semibold().truncate().child(project.name.clone()))
+                    .child(ui::faint(crate::projects::short_home(&project.path)).truncate()),
+            )
+            .when(dirty, |el| el.child(ui::chip(format!("{}", project.dirty_files()), theme::WARNING)))
+            .child(div().text_size(px(11.)).font_bold().child(branch_label))
+            .child(
+                ui::icon_button(("open-project", index), IconName::FolderOpen, PRIMARY)
+                    .tooltip_text(tooltip)
+                    .on_click(cx.listener(move |this, _, _, cx| match &target {
+                        Some(branch) => this.open_branch(index, branch.clone(), cx),
+                        None => {
+                            let project = &this.projects[index];
+                            if let Some((ide, _)) = project.preferred.clone() {
+                                this.open_in(&ide, project.path.clone(), cx);
+                            }
+                        }
+                    })),
+            )
+    }
 
-fn avatar(name: &str, cx: &App) -> Div {
-    let initials: String = name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect();
-    div()
-        .size(px(28.))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(cx.theme().primary.opacity(0.25))
-        .text_color(cx.theme().primary)
-        .text_xs()
-        .font_bold()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(initials)
-}
+    fn render_list_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let issues = self.filtered_issues(cx);
+        let rows: Vec<_> = issues.iter().map(|issue| self.render_issue_row(issue, cx)).collect();
+        let query_text = self.search.read(cx).value().trim().to_uppercase();
+        let direct_key = ultira_git::issue_key(&query_text).filter(|k| *k == query_text && !issues.iter().any(|i| &i.key == k));
+        let count = issues.len();
+        let query_icon = |q: IssueQuery| match q {
+            IssueQuery::Assigned => IconName::UserCheck,
+            IssueQuery::Recent => IconName::Clock,
+            IssueQuery::Reported => IconName::Megaphone,
+            IssueQuery::Watching => IconName::Eye,
+        };
 
-fn person(name: Option<&str>, cx: &App) -> AnyElement {
-    match name {
-        Some(name) => h_flex().gap_2().child(avatar(name, cx).size(px(22.))).child(name.to_string()).into_any_element(),
-        None => div().text_color(cx.theme().muted_foreground).child("Unassigned").into_any_element(),
+        ui::card()
+            .flex_1()
+            .h_full()
+            .child(ui::card_header(
+                query_icon(self.query),
+                self.query.label(),
+                div().text_color(c(TEXT_MUTED)).child(count.to_string()),
+            ))
+            .when_some(self.jira_error.clone(), |el, err| el.child(div().p_3().text_size(px(13.)).text_color(c(theme::ERROR)).child(err)))
+            .when_some(direct_key, |el, key| {
+                el.child(
+                    div().p_2().child(
+                        ui::text_button("load-key", &format!("Open {key}"), PRIMARY)
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_issue(key.clone(), cx))),
+                    ),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("issue-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_1()
+                    .when(count == 0 && !self.issues_loading, |el| el.child(ui::empty("No tickets")))
+                    .children(rows),
+            )
+            .child(
+                ui::bottom_bar()
+                    .children(IssueQuery::ALL.map(|q| {
+                        ui::tab(SharedString::from(q.label()), q.label(), Some(query_icon(q)), self.query == q)
+                            .flex_1()
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_query(q, cx)))
+                    }))
+                    .child(
+                        ui::icon_button("refresh-issues", IconName::RefreshCw, theme::TEXT)
+                            .tooltip_text("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))),
+                    ),
+            )
+    }
+
+    fn render_issue_row(&self, issue: &IssueSummary, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let selected = self.selected_issue.as_deref() == Some(issue.key.as_str());
+        let pinned = self.context.as_ref().is_some_and(|c| c.key == issue.key);
+        let hex = theme::status_hex(issue.status.category);
+        let key = issue.key.clone();
+        ui::item(SharedString::from(format!("issue-{}", issue.key)))
+            .h(px(56.))
+            .pr_3()
+            .gap_3()
+            .overflow_hidden()
+            .when(selected, |el| el.bg(tint(hex, 0.16)).text_color(c(hex)))
+            .on_click(cx.listener(move |this, _, _, cx| this.select_issue(key.clone(), cx)))
+            .child(ui::status_tile(issue.status.category, 56.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_size(px(15.)).font_semibold().truncate().child(issue.summary.clone()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_size(px(12.))
+                            .font_bold()
+                            .when(!selected, |el| el.text_color(c(TEXT_MUTED)))
+                            .child(ui::spaced(&issue.key))
+                            .when(pinned, |el| el.child(Icon::new(IconName::Crosshair).xsmall().text_color(c(PRIMARY)))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .items_end()
+                    .gap_1()
+                    .child(ui::chip(issue.status.name.to_uppercase(), hex))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .when(!selected, |el| el.text_color(c(TEXT_MUTED)))
+                            .child(ago(&issue.updated)),
+                    ),
+            )
+    }
+
+    fn render_comments_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let issue = self.current_issue();
+        let key = issue.map(|i| i.summary.key.clone());
+        ui::card()
+            .w(px(340.))
+            .flex_shrink_0()
+            .h_full()
+            .child(ui::card_header(
+                IconName::MessageSquare,
+                "Comments",
+                div().text_color(c(TEXT_MUTED)).child(issue.map(|i| i.comments.len().to_string()).unwrap_or_default()),
+            ))
+            .child(
+                v_flex()
+                    .id("comments")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_2()
+                    .when(issue.is_some_and(|i| i.comments.is_empty()), |el| el.child(ui::empty("No comments yet")))
+                    .children(issue.into_iter().flat_map(|i| i.comments.iter()).enumerate().map(|(n, comment)| {
+                        let author = comment.author.as_ref().map(|a| a.name.clone()).unwrap_or_default();
+                        ui::surface_item()
+                            .flex_shrink_0()
+                            .p_3()
+                            .child(adf_view::render(&format!("comment-{n}"), &comment.body, cx))
+                            .child(
+                                h_flex()
+                                    .pt_2()
+                                    .mt_2()
+                                    .gap_2()
+                                    .border_t_1()
+                                    .border_color(c(DIVIDER))
+                                    .text_size(px(13.))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(ui::avatar(&author, 20.))
+                                    .child(div().flex_1().truncate().child(author))
+                                    .child(ago(&comment.created)),
+                            )
+                    })),
+            )
+            .child(
+                ui::bottom_bar()
+                    .px_2()
+                    .child(div().flex_1().child(Input::new(&self.comment).appearance(false)))
+                    .when_some(key, |el, key| {
+                        el.child(
+                            ui::icon_button("send-comment", IconName::SendHorizontal, theme::TEXT_MUTED)
+                                .tooltip_text("Send comment")
+                                .on_click(cx.listener(move |this, _, window, cx| this.post_comment(key.clone(), window, cx))),
+                        )
+                    }),
+            )
+    }
+
+    fn render_pull_requests_card(&self) -> impl IntoElement {
+        ui::card()
+            .flex_1()
+            .h_full()
+            .child(ui::card_header(
+                IconName::GitPullRequest,
+                "Pull Requests",
+                h_flex().gap_1().child(ui::chip("0", theme::ERROR)).child(ui::chip("0", theme::ERROR)).child(ui::chip("0", theme::ERROR)),
+            ))
+            .child(ui::empty("Bitbucket and GitHub pull requests for this ticket come next."))
     }
 }
 

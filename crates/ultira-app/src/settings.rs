@@ -107,9 +107,16 @@ impl Hub {
             (None, ..) => h_flex().gap_2().text_color(theme.muted_foreground).child("Not connected"),
         };
 
-        v_flex().id("settings").size_full().overflow_y_scroll().items_center().p_8().child(
+        crate::ui::card().size_full().child(crate::ui::card_header(IconName::Settings, "Settings", div())).child(
             v_flex()
-                .w(px(520.))
+                .id("settings")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .items_center()
+                .p_6()
+                .child(v_flex()
+                .w(px(560.))
                 .gap_4()
                 .child(section("Jira Cloud", IconName::Ticket, cx))
                 .child(
@@ -169,6 +176,7 @@ impl Hub {
                         .child(div().text_color(theme.muted_foreground).child("Scanned folders"))
                         .children(self.roots.iter().map(|r| div().font_family(theme.mono_font_family.clone()).text_xs().child(r.display().to_string()))),
                 ),
+            ),
         )
     }
 }

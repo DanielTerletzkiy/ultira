@@ -7,12 +7,14 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::*;
 use ultira_atlassian::{Config, Issue, IssueQuery, IssueSummary, Jira, Transition, User};
 use ultira_ide::Catalog;
 
 use crate::scan::{self, Project};
+use crate::theme::{BAR, CANVAS, DIVIDER, ITEM, ITEM_HOVER, PRIMARY, TEXT, TEXT_FAINT, TEXT_MUTED, c, tint};
+use crate::ui;
 use crate::settings::SettingsForm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,18 +206,14 @@ impl Hub {
     }
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let tab = |id: &'static str, label: &'static str, icon: IconName, view: View| {
-            Button::new(id)
-                .ghost()
-                .small()
-                .icon(icon)
-                .label(label)
-                .toggled(self.view == view)
+        let nav = |id: &'static str, label: &'static str, icon: IconName, view: View| {
+            ui::tab(id, label, Some(icon), self.view == view)
+                .h(px(26.))
+                .text_size(px(13.))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_view(view, cx)))
         };
 
-        TitleBar::new().child(
+        TitleBar::new().bg(c(BAR)).border_b_0().child(
             h_flex()
                 .w_full()
                 .pr_2()
@@ -223,17 +221,22 @@ impl Hub {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(Icon::new(IconName::Diamond).text_color(theme.primary))
-                        .child(div().font_semibold().text_sm().child("ULTIRA")),
+                        .child(Icon::new(IconName::Diamond).size(px(18.)).text_color(c(PRIMARY)))
+                        .child(div().text_size(px(13.)).text_color(c(PRIMARY)).child("ULTIRA")),
                 )
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(tab("tab-projects", "Projects", IconName::FolderGit2, View::Projects))
-                        .child(tab("tab-tickets", "Tickets", IconName::Ticket, View::Tickets))
-                        .child(tab("tab-settings", "Settings", IconName::Settings, View::Settings)),
+                        .child(nav("tab-projects", "Projects", IconName::FolderGit2, View::Projects))
+                        .child(nav("tab-tickets", "Tickets", IconName::Ticket, View::Tickets))
+                        .child(nav("tab-settings", "Settings", IconName::Settings, View::Settings)),
                 )
-                .child(div().flex_1().max_w(px(380.)).child(Input::new(&self.search).small().prefix(Icon::new(IconName::Search).small())))
+                .child(
+                    div()
+                        .flex_1()
+                        .max_w(px(360.))
+                        .child(Input::new(&self.search).small().appearance(false).prefix(Icon::new(IconName::Search).small())),
+                )
                 .child(div().flex_1())
                 .child(self.render_context_chip(cx))
                 .child(
@@ -253,13 +256,17 @@ impl Hub {
         )
     }
 
+    /// The pinned ticket, styled like Ultira's account chip (`Personal`).
     fn render_context_chip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
         let Some(ctx) = &self.context else {
             return h_flex()
+                .h(px(22.))
+                .px_2()
                 .gap_1()
-                .text_xs()
-                .text_color(theme.muted_foreground)
+                .rounded(px(4.))
+                .bg(c(ITEM))
+                .text_size(px(12.))
+                .text_color(c(TEXT_MUTED))
                 .child(Icon::new(IconName::Globe).xsmall())
                 .child("All work")
                 .into_any_element();
@@ -267,23 +274,22 @@ impl Hub {
         let key = ctx.key.clone();
         h_flex()
             .id("context-chip")
-            .max_w(px(320.))
-            .h(px(24.))
+            .max_w(px(340.))
+            .h(px(22.))
             .pl_2()
             .gap_1()
-            .rounded_md()
-            .bg(theme.primary.opacity(0.15))
-            .border_1()
-            .border_color(theme.primary.opacity(0.5))
-            .text_xs()
+            .rounded(px(4.))
+            .bg(tint(PRIMARY, 0.18))
+            .text_size(px(12.))
+            .text_color(c(PRIMARY))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_view(View::Tickets, cx);
                 this.select_issue(key.clone(), cx);
             }))
-            .child(Icon::new(IconName::Crosshair).xsmall().text_color(theme.primary))
-            .child(div().font_semibold().text_color(theme.primary).child(ctx.key.clone()))
-            .child(div().truncate().child(ctx.summary.clone()))
+            .child(Icon::new(IconName::Crosshair).xsmall())
+            .child(div().font_bold().flex_shrink_0().child(ui::spaced(&ctx.key)))
+            .child(div().truncate().text_color(c(TEXT)).child(ctx.summary.clone()))
             .child(
                 Button::new("clear-context")
                     .ghost()
@@ -298,24 +304,23 @@ impl Hub {
             .into_any_element()
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_status_bar(&self, _: &mut Context<Self>) -> impl IntoElement {
         let jira = match (&self.jira, &self.me) {
-            (Some(_), Some(me)) => format!("Jira: {}", me.name),
-            (Some(_), None) => "Jira: connecting…".to_string(),
-            (None, _) => "Jira: not connected".to_string(),
+            (Some(_), Some(me)) => format!("Jira · {}", me.name),
+            (Some(_), None) => "Jira · connecting…".to_string(),
+            (None, _) => "Jira · not connected".to_string(),
         };
         h_flex()
-            .h(px(26.))
+            .h(px(24.))
             .px_3()
             .gap_4()
-            .border_t_1()
-            .border_color(theme.border)
-            .text_xs()
-            .text_color(theme.muted_foreground)
+            .bg(c(BAR))
+            .text_size(px(12.))
+            .text_color(c(TEXT_MUTED))
             .child(div().flex_1().truncate().child(self.message.clone().unwrap_or_default()))
             .child(jira)
             .child(format!("{} IDEs", self.catalog.installed.len()))
+            .child(div().text_color(c(TEXT_FAINT)).child(concat!("v", env!("CARGO_PKG_VERSION"))))
     }
 }
 
@@ -330,33 +335,28 @@ impl Render for Hub {
         };
         v_flex()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(c(CANVAS))
+            .text_color(c(TEXT))
+            .text_size(px(15.))
             .child(self.render_title_bar(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().p_2().child(body))
             .child(self.render_status_bar(cx))
     }
 }
 
-/// Section heading used by every view.
-pub(crate) fn section(title: &'static str, icon: IconName, cx: &App) -> impl IntoElement {
+/// Caption with a divider under it, as Ultira's `Description` / `Sidebar` headings.
+pub(crate) fn section(title: &'static str, icon: IconName, _: &App) -> impl IntoElement {
     h_flex()
         .gap_2()
         .pb_1()
         .border_b_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .font_semibold()
-        .text_color(cx.theme().muted_foreground)
-        .child(Icon::new(icon).xsmall())
-        .child(title.to_uppercase())
+        .border_color(c(DIVIDER))
+        .text_size(px(15.))
+        .text_color(c(TEXT_MUTED))
+        .child(Icon::new(icon).small())
+        .child(title)
 }
 
-pub(crate) fn row(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
-    h_flex().id(id).h(px(32.)).px_2().gap_2().rounded_md().hover(|el| el.bg(cx.theme().list_hover))
-}
-
-/// Placeholder for empty panes.
-pub(crate) fn empty(text: impl Into<SharedString>, cx: &App) -> Div {
-    v_flex().size_full().items_center().justify_center().text_sm().text_color(cx.theme().muted_foreground).child(text.into())
+pub(crate) fn row(id: impl Into<ElementId>, _: &App) -> Stateful<Div> {
+    h_flex().id(id).h(px(36.)).px_2().gap_2().rounded(px(6.)).hover(|el| el.bg(c(ITEM_HOVER)))
 }
