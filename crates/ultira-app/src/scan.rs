@@ -1,0 +1,88 @@
+//! Builds the project list off the UI thread: discovery, git status and IDE lookups.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ultira_git::RepoStatus;
+use ultira_ide::{Catalog, Language, Suggestion};
+
+#[derive(Debug, Clone)]
+pub struct Project {
+    pub name: String,
+    pub path: PathBuf,
+    pub status: Option<RepoStatus>,
+    pub languages: Vec<Language>,
+    /// IDE ids that opened this project, most recent first.
+    pub used_by: Vec<String>,
+    /// IDE to open with, and the suggestion reason when it was never opened before.
+    pub preferred: Option<(String, Option<String>)>,
+    /// Every other installed IDE, best fit first; `reason` is empty for unranked ones.
+    pub alternatives: Vec<Suggestion>,
+}
+
+impl Project {
+    pub fn branch(&self) -> Option<&str> {
+        self.status.as_ref()?.branch.as_deref()
+    }
+
+    pub fn dirty_files(&self) -> usize {
+        self.status.as_ref().map_or(0, |s| s.dirty_files)
+    }
+}
+
+/// Folders scanned by default: `~/Projects`, JetBrains' `~/*Projects` and the usual `~/code`-style roots.
+pub fn default_roots() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else { return Vec::new() };
+    let mut roots: Vec<PathBuf> = ["code", "src", "dev", "repos", "git", "workspace"]
+        .iter()
+        .map(|d| home.join(d))
+        .filter(|p| p.is_dir())
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(&home) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with("Projects") && entry.path().is_dir() {
+                roots.push(entry.path());
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
+pub fn scan(roots: &[PathBuf]) -> (Arc<Catalog>, Vec<Project>) {
+    let catalog = Arc::new(Catalog::load());
+    let paths = ultira_git::discover(roots, 3);
+
+    // `git status` per repo is I/O bound; fan out across a handful of threads.
+    let chunks: Vec<&[PathBuf]> = paths.chunks(paths.len().div_ceil(8).max(1)).collect();
+    let mut projects: Vec<Project> = std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| s.spawn(|| chunk.iter().map(|p| project(&catalog, p)).collect::<Vec<_>>()))
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    projects.sort_by_key(|p| p.name.to_lowercase());
+    (catalog, projects)
+}
+
+pub fn project(catalog: &Catalog, path: &Path) -> Project {
+    let preferred = catalog.preferred(path).map(|(ide, s)| (ide.id.clone(), s.map(|s| s.reason)));
+    let mut alternatives = catalog.suggest(path);
+    for ide in &catalog.installed {
+        if !alternatives.iter().any(|s| s.ide_id == ide.id) {
+            alternatives.push(Suggestion { ide_id: ide.id.clone(), score: 0, reason: String::new() });
+        }
+    }
+    alternatives.retain(|s| Some(&s.ide_id) != preferred.as_ref().map(|p| &p.0));
+
+    Project {
+        name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        path: path.to_path_buf(),
+        status: ultira_git::status(path).ok(),
+        languages: ultira_ide::detect_languages(path),
+        used_by: catalog.used_by(path).iter().map(|u| u.ide_id.clone()).collect(),
+        preferred,
+        alternatives,
+    }
+}

@@ -1,0 +1,285 @@
+//! Local repository discovery and git operations, driven through the `git` CLI so that
+//! worktrees, credential helpers, hooks and user config behave exactly like in a terminal.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+/// Directories that never contain projects worth listing and are expensive to walk.
+const SKIP_DIRS: &[&str] = &[
+    "node_modules", "target", "vendor", "build", "dist", ".venv", "venv", "__pycache__",
+    ".gradle", ".idea", ".cache", "Pods", "DerivedData",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// Short branch name, `None` when detached.
+    pub branch: Option<String>,
+    pub is_main: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RepoStatus {
+    pub branch: Option<String>,
+    pub default_branch: Option<String>,
+    pub dirty_files: usize,
+    pub ahead: u32,
+    pub behind: u32,
+    pub remote_url: Option<String>,
+    /// Local branches, most recently committed first.
+    pub branches: Vec<String>,
+    pub worktrees: Vec<Worktree>,
+}
+
+impl RepoStatus {
+    pub fn is_dirty(&self) -> bool {
+        self.dirty_files > 0
+    }
+
+    pub fn worktree_for(&self, branch: &str) -> Option<&Worktree> {
+        self.worktrees.iter().find(|w| w.branch.as_deref() == Some(branch))
+    }
+}
+
+/// Finds git repositories below each root, up to `max_depth` levels deep.
+///
+/// Linked worktrees (a `.git` *file*) are skipped: they are reported through
+/// [`RepoStatus::worktrees`] of their main repository instead.
+pub fn discover(roots: &[PathBuf], max_depth: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        walk(root, 0, max_depth, &mut found, &mut seen);
+    }
+    found.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    found
+}
+
+fn walk(dir: &Path, depth: usize, max_depth: usize, found: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    let git = dir.join(".git");
+    if git.is_dir() {
+        if let Ok(canonical) = dir.canonicalize()
+            && seen.insert(canonical) {
+                found.push(dir.to_path_buf());
+            }
+        return;
+    }
+    if git.is_file() || depth >= max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
+            continue;
+        }
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            walk(&entry.path(), depth + 1, max_depth, found, seen);
+        }
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Reads branch, dirtiness, branches and worktrees. Never touches the network.
+pub fn status(repo: &Path) -> Result<RepoStatus> {
+    let mut status = RepoStatus::default();
+
+    for line in git(repo, &["status", "--porcelain=v2", "--branch"])?.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            status.branch = (head != "(detached)").then(|| head.to_string());
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut parts = ab.split_whitespace();
+            status.ahead = parts.next().and_then(|a| a.trim_start_matches('+').parse().ok()).unwrap_or(0);
+            status.behind = parts.next().and_then(|b| b.trim_start_matches('-').parse().ok()).unwrap_or(0);
+        } else if !line.starts_with('#') && !line.is_empty() {
+            status.dirty_files += 1;
+        }
+    }
+
+    status.remote_url = git(repo, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string());
+    status.default_branch = default_branch(repo);
+    status.branches = git(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    status.worktrees = worktrees(repo)?;
+    Ok(status)
+}
+
+fn default_branch(repo: &Path) -> Option<String> {
+    if let Ok(head) = git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        return head.trim().strip_prefix("origin/").map(str::to_string);
+    }
+    ["main", "master", "develop"]
+        .into_iter()
+        .find(|b| git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_ok())
+        .map(str::to_string)
+}
+
+pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
+    let mut list = Vec::new();
+    let mut current: Option<Worktree> = None;
+    for line in git(repo, &["worktree", "list", "--porcelain"])?.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            list.extend(current.take());
+            current = Some(Worktree { path: PathBuf::from(path), branch: None, is_main: list.is_empty() });
+        } else if let Some(branch) = line.strip_prefix("branch ")
+            && let Some(wt) = current.as_mut() {
+                wt.branch = Some(branch.trim_start_matches("refs/heads/").to_string());
+            }
+    }
+    list.extend(current);
+    Ok(list)
+}
+
+/// Where a branch should be opened, and what had to happen to get there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checkout {
+    /// The branch is already checked out at this path (main checkout or a worktree).
+    AlreadyThere(PathBuf),
+    /// The main checkout was clean and was switched to the branch.
+    Switched(PathBuf),
+    /// The main checkout had local changes, so a new worktree was created for the branch.
+    NewWorktree(PathBuf),
+}
+
+impl Checkout {
+    pub fn path(&self) -> &Path {
+        match self {
+            Checkout::AlreadyThere(p) | Checkout::Switched(p) | Checkout::NewWorktree(p) => p,
+        }
+    }
+}
+
+/// Makes `branch` available on disk without ever discarding or stashing work:
+/// reuse an existing worktree, switch a clean checkout, or add a sibling worktree
+/// at `<repo>.worktrees/<branch>`. A branch that doesn't exist yet is created from
+/// the default branch.
+pub fn checkout_branch(repo: &Path, branch: &str) -> Result<Checkout> {
+    let status = status(repo)?;
+    if let Some(wt) = status.worktree_for(branch) {
+        return Ok(Checkout::AlreadyThere(wt.path.clone()));
+    }
+    let exists = status.branches.iter().any(|b| b == branch);
+    let base = status.default_branch.clone().unwrap_or_else(|| "HEAD".into());
+
+    if !status.is_dirty() {
+        if exists {
+            git(repo, &["switch", branch])?;
+        } else {
+            git(repo, &["switch", "-c", branch, &base])?;
+        }
+        return Ok(Checkout::Switched(repo.to_path_buf()));
+    }
+
+    let path = worktree_path(repo, branch);
+    let path_str = path.to_string_lossy();
+    if exists {
+        git(repo, &["worktree", "add", &path_str, branch])?;
+    } else {
+        git(repo, &["worktree", "add", "-b", branch, &path_str, &base])?;
+    }
+    Ok(Checkout::NewWorktree(path))
+}
+
+pub fn worktree_path(repo: &Path, branch: &str) -> PathBuf {
+    let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    repo.with_file_name(format!("{name}.worktrees")).join(branch.replace('/', "-"))
+}
+
+/// Extracts a Jira-style issue key (`ABC-123`) from a branch name.
+pub fn issue_key(branch: &str) -> Option<String> {
+    let bytes = branch.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_uppercase() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_uppercase() || bytes[i].is_ascii_digit()) {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'-' && i - start >= 2 {
+                let digits = i + 1;
+                let mut end = digits;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > digits {
+                    return Some(branch[start..end].to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn fixture() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        // git reports canonical paths (/private/var on macOS), so compare against those.
+        let repo = repo.canonicalize().unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        (tmp, repo)
+    }
+
+    #[test]
+    fn parses_issue_keys() {
+        assert_eq!(issue_key("feature/ABC-123-add-login").as_deref(), Some("ABC-123"));
+        assert_eq!(issue_key("DGC-16").as_deref(), Some("DGC-16"));
+        assert_eq!(issue_key("fix-A-1"), None);
+        assert_eq!(issue_key("main"), None);
+    }
+
+    #[test]
+    fn discovers_repos_and_skips_linked_worktrees() {
+        let (_tmp, repo) = fixture();
+        let root = repo.parent().unwrap().to_path_buf();
+        sh(&repo, &["worktree", "add", "-q", "-b", "wt", root.join("app-wt").to_str().unwrap()]);
+        let found = discover(&[root], 2);
+        assert_eq!(found, vec![repo]);
+    }
+
+    #[test]
+    fn clean_repo_switches_dirty_repo_gets_worktree() {
+        let (_tmp, repo) = fixture();
+        assert_eq!(checkout_branch(&repo, "ABC-1").unwrap(), Checkout::Switched(repo.clone()));
+        assert_eq!(status(&repo).unwrap().branch.as_deref(), Some("ABC-1"));
+        assert_eq!(checkout_branch(&repo, "ABC-1").unwrap(), Checkout::AlreadyThere(repo.clone()));
+
+        std::fs::write(repo.join("dirty.txt"), "x").unwrap();
+        let co = checkout_branch(&repo, "feature/ABC-2").unwrap();
+        assert_eq!(co, Checkout::NewWorktree(worktree_path(&repo, "feature/ABC-2")));
+        assert!(co.path().join(".git").is_file());
+        let st = status(&repo).unwrap();
+        assert_eq!(st.dirty_files, 1);
+        assert_eq!(st.worktrees.len(), 2);
+    }
+}

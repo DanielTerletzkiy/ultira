@@ -1,0 +1,24 @@
+[package]
+name = "ultira-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ultira"
+path = "src/main.rs"
+
+[dependencies]
+ultira-git.workspace = true
+ultira-ide.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+gpui-kit = "0.9.1"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+# Only to switch on `test-support` (offscreen rendering) for the screenshot feature.
+gpui-pre = { version = "=0.3.12", optional = true }
+gpui-pre-platform = { version = "=0.3.12", optional = true }
+
+[features]
+# Dev aid: `ULTIRA_SCREENSHOT=out.png cargo run --features screenshot` renders the window to a PNG and quits.
+screenshot = ["dep:image", "gpui-pre/test-support", "gpui-pre-platform/test-support"]
