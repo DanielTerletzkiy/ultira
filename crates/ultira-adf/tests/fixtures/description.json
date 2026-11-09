@@ -1,0 +1,108 @@
+{
+  "type": "doc",
+  "version": 1,
+  "content": [
+    { "type": "heading", "attrs": { "level": 2 }, "content": [{ "type": "text", "text": "Context" }] },
+    {
+      "type": "paragraph",
+      "content": [
+        { "type": "text", "text": "The registry rejects hosts from " },
+        { "type": "text", "text": "VUFRAOIT", "marks": [{ "type": "code" }] },
+        { "type": "text", "text": " because the " },
+        { "type": "text", "text": "owner mapping", "marks": [{ "type": "strong" }] },
+        { "type": "text", "text": " is missing. See the " },
+        { "type": "text", "text": "runbook", "marks": [{ "type": "link", "attrs": { "href": "https://example.atlassian.net/wiki/runbook" } }] },
+        { "type": "text", "text": ". Raised by " },
+        { "type": "mention", "attrs": { "id": "63ac09c7", "text": "@Daniel Terletzkiy" } },
+        { "type": "text", "text": " " },
+        { "type": "status", "attrs": { "text": "BLOCKED", "color": "red" } },
+        { "type": "text", "text": " " },
+        { "type": "emoji", "attrs": { "shortName": ":warning:", "text": "⚠️" } }
+      ]
+    },
+    {
+      "type": "panel",
+      "attrs": { "panelType": "warning" },
+      "content": [
+        { "type": "paragraph", "content": [{ "type": "text", "text": "Do not re-run the import before the mapping is fixed — it duplicates hosts." }] }
+      ]
+    },
+    { "type": "heading", "attrs": { "level": 3 }, "content": [{ "type": "text", "text": "Steps" }] },
+    {
+      "type": "orderedList",
+      "attrs": { "order": 1 },
+      "content": [
+        { "type": "listItem", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Add the OU to " }, { "type": "text", "text": "registry.yaml", "marks": [{ "type": "code" }] }] }] },
+        {
+          "type": "listItem",
+          "content": [
+            { "type": "paragraph", "content": [{ "type": "text", "text": "Re-sync the inventory" }] },
+            {
+              "type": "bulletList",
+              "content": [
+                { "type": "listItem", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "staging first", "marks": [{ "type": "em" }] }] }] },
+                { "type": "listItem", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "then production" }] }] }
+              ]
+            }
+          ]
+        },
+        { "type": "listItem", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Verify in the dashboard " }, { "type": "text", "text": "old count", "marks": [{ "type": "strike" }] }] }] }
+      ]
+    },
+    {
+      "type": "codeBlock",
+      "attrs": { "language": "bash" },
+      "content": [{ "type": "text", "text": "ansible-playbook registry.yml \\\n  --limit vufraoit --check" }]
+    },
+    {
+      "type": "taskList",
+      "attrs": { "localId": "t1" },
+      "content": [
+        { "type": "taskItem", "attrs": { "localId": "a", "state": "DONE" }, "content": [{ "type": "text", "text": "Mapping drafted" }] },
+        { "type": "taskItem", "attrs": { "localId": "b", "state": "TODO" }, "content": [{ "type": "text", "text": "Reviewed by infra" }] }
+      ]
+    },
+    {
+      "type": "table",
+      "attrs": { "isNumberColumnEnabled": false, "layout": "default" },
+      "content": [
+        {
+          "type": "tableRow",
+          "content": [
+            { "type": "tableHeader", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Host" }] }] },
+            { "type": "tableHeader", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "State" }] }] }
+          ]
+        },
+        {
+          "type": "tableRow",
+          "content": [
+            { "type": "tableCell", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "vufraoit-01" }] }] },
+            { "type": "tableCell", "content": [{ "type": "paragraph", "content": [{ "type": "status", "attrs": { "text": "OK", "color": "green" } }] }] }
+          ]
+        },
+        {
+          "type": "tableRow",
+          "content": [
+            { "type": "tableCell", "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "vufraoit-02" }] }] },
+            { "type": "tableCell", "content": [{ "type": "paragraph", "content": [{ "type": "status", "attrs": { "text": "MISSING", "color": "yellow" } }] }] }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "expand",
+      "attrs": { "title": "Original error" },
+      "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "owner lookup failed for OU=VUFRAOIT" }] }]
+    },
+    { "type": "rule" },
+    {
+      "type": "blockquote",
+      "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Due " }, { "type": "date", "attrs": { "timestamp": "1762732800000" } }] }]
+    },
+    {
+      "type": "mediaSingle",
+      "attrs": { "layout": "center" },
+      "content": [{ "type": "media", "attrs": { "id": "abc", "type": "file", "collection": "", "alt": "registry-error.png" } }]
+    }
+  ]
+}

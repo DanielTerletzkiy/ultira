@@ -1,5 +1,9 @@
+mod adf_view;
 mod hub;
+mod projects;
 mod scan;
+mod settings;
+mod tickets;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 
@@ -17,7 +21,11 @@ fn main() {
         .detach();
 
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1180.), px(760.)), cx)),
+            // Screenshot runs use a taller window so long tickets fit in one capture.
+            window_bounds: Some(WindowBounds::centered(
+                size(px(1180.), px(if cfg!(feature = "screenshot") { 1500. } else { 760. })),
+                cx,
+            )),
             window_min_size: Some(size(px(760.), px(480.))),
             ..TitleBar::window_options()
         };

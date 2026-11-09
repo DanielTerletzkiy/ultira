@@ -1,0 +1,15 @@
+[package]
+name = "ultira-atlassian"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ultira-adf.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+base64 = "0.22"
+ureq = { version = "3", features = ["json"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

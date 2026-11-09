@@ -28,6 +28,10 @@ impl Project {
     pub fn dirty_files(&self) -> usize {
         self.status.as_ref().map_or(0, |s| s.dirty_files)
     }
+
+    pub fn has_branch_for(&self, issue_key: &str) -> bool {
+        self.status.as_ref().is_some_and(|s| s.branches.iter().any(|b| ultira_git::branch_mentions(b, issue_key)))
+    }
 }
 
 /// Folders scanned by default: `~/Projects`, JetBrains' `~/*Projects` and the usual `~/code`-style roots.

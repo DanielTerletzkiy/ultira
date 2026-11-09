@@ -230,6 +230,15 @@ pub fn issue_key(branch: &str) -> Option<String> {
     None
 }
 
+/// Whether `branch` refers to `issue_key` as a whole key (`ABC-12` doesn't match `ABC-123`).
+pub fn branch_mentions(branch: &str, issue_key: &str) -> bool {
+    branch.match_indices(issue_key).any(|(i, _)| {
+        let before = branch[..i].chars().next_back();
+        let after = branch[i + issue_key.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +265,9 @@ mod tests {
         assert_eq!(issue_key("DGC-16").as_deref(), Some("DGC-16"));
         assert_eq!(issue_key("fix-A-1"), None);
         assert_eq!(issue_key("main"), None);
+        assert!(branch_mentions("feature/ABC-12-x", "ABC-12"));
+        assert!(!branch_mentions("ABC-123", "ABC-12"));
+        assert!(!branch_mentions("XABC-12", "ABC-12"));
     }
 
     #[test]
