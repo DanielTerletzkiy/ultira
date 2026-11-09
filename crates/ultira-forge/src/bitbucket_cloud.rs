@@ -1,0 +1,149 @@
+//! Bitbucket Cloud REST 2.0 with an Atlassian API token (scopes: read:pullrequest, read:repository,
+//! read:user). App passwords stopped working in June 2026.
+
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::http::{self, encode};
+use crate::{PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, parallel};
+
+const API: &str = "https://api.bitbucket.org/2.0";
+const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,\
+values.source.branch.name,values.destination.branch.name,values.destination.repository.full_name,\
+values.links.html.href,values.updated_on,values.comment_count,values.participants.role,\
+values.participants.approved,values.participants.state,values.participants.user.display_name";
+
+pub struct BitbucketCloud {
+    auth: String,
+    agent: ureq::Agent,
+    me: OnceLock<(String, String)>,
+}
+
+impl BitbucketCloud {
+    /// `login` is the Atlassian account email (or Bitbucket username for older accounts).
+    pub fn new(login: &str, token: &str) -> Self {
+        BitbucketCloud { auth: http::basic(login, token), agent: http::agent(), me: OnceLock::new() }
+    }
+
+    fn get(&self, url: &str) -> Result<Value> {
+        http::get(&self.agent, url, &self.auth)
+    }
+
+    /// `(uuid, display name)` of the token's account.
+    pub fn me(&self) -> Result<(String, String)> {
+        if let Some(me) = self.me.get() {
+            return Ok(me.clone());
+        }
+        let user = self.get(&format!("{API}/user"))?;
+        let me = (
+            user["uuid"].as_str().context("no uuid in /user")?.to_string(),
+            user["display_name"].as_str().unwrap_or_default().to_string(),
+        );
+        Ok(self.me.get_or_init(|| me).clone())
+    }
+
+    pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {
+        let (uuid, _) = self.me()?;
+        match query {
+            Query::Mine => {
+                let url = format!("{API}/pullrequests/{}?state=OPEN&pagelen=50&fields={FIELDS}", encode(&uuid));
+                Ok(parse_page(&self.get(&url)?))
+            }
+            Query::Reviewing => parallel(repos, |repo| {
+                let q = format!("state=\"OPEN\" AND reviewers.uuid=\"{uuid}\"");
+                self.repo_prs(repo, &q, "&state=OPEN")
+            }),
+            Query::Issue(key) => parallel(repos, |repo| {
+                let q = format!("source.branch.name ~ \"{key}\" OR title ~ \"{key}\"");
+                self.repo_prs(repo, &q, "&state=OPEN&state=MERGED&state=DECLINED")
+            }),
+        }
+    }
+
+    fn repo_prs(&self, repo: &RepoRef, q: &str, states: &str) -> Result<Vec<PullRequest>> {
+        let url = format!(
+            "{API}/repositories/{}/{}/pullrequests?q={}{states}&pagelen=25&fields={FIELDS}",
+            repo.owner,
+            repo.name,
+            encode(q)
+        );
+        match self.get(&url) {
+            Ok(page) => Ok(parse_page(&page)),
+            // Repos the token can't see are skipped, not fatal.
+            Err(err) if err.to_string().contains("(404)") || err.to_string().contains("(403)") => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn parse_page(page: &Value) -> Vec<PullRequest> {
+    page["values"].as_array().into_iter().flatten().filter_map(parse_pr).collect()
+}
+
+fn parse_pr(v: &Value) -> Option<PullRequest> {
+    let state = match (v["state"].as_str()?, v["draft"].as_bool().unwrap_or(false)) {
+        ("OPEN", true) => PrState::Draft,
+        ("OPEN", false) => PrState::Open,
+        ("MERGED", _) => PrState::Merged,
+        _ => PrState::Declined,
+    };
+    Some(PullRequest {
+        provider: Provider::BitbucketCloud,
+        repo: v["destination"]["repository"]["full_name"].as_str().unwrap_or_default().into(),
+        number: v["id"].as_u64()?,
+        title: v["title"].as_str().unwrap_or_default().into(),
+        state,
+        author: v["author"]["display_name"].as_str().unwrap_or_default().into(),
+        source_branch: v["source"]["branch"]["name"].as_str().map(str::to_string),
+        target_branch: v["destination"]["branch"]["name"].as_str().map(str::to_string),
+        url: v["links"]["html"]["href"].as_str()?.into(),
+        updated: v["updated_on"].as_str().unwrap_or_default().into(),
+        reviewers: v["participants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["role"].as_str() == Some("REVIEWER"))
+            .map(|p| Reviewer {
+                name: p["user"]["display_name"].as_str().unwrap_or_default().into(),
+                review: match (p["approved"].as_bool(), p["state"].as_str()) {
+                    (Some(true), _) | (_, Some("approved")) => Review::Approved,
+                    (_, Some("changes_requested")) => Review::ChangesRequested,
+                    _ => Review::Pending,
+                },
+            })
+            .collect(),
+        comments: v["comment_count"].as_u64().map(|c| c as u32),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pull_request_page() {
+        let page = serde_json::json!({ "values": [{
+            "id": 100, "title": "FFMTF-2070 restrict iptables", "state": "OPEN", "draft": false,
+            "author": { "display_name": "Daniel Terletzkiy" },
+            "source": { "branch": { "name": "FFMTF-2070-go-live" } },
+            "destination": { "branch": { "name": "main" }, "repository": { "full_name": "check24/fvk-infrastructure" } },
+            "links": { "html": { "href": "https://bitbucket.org/check24/fvk-infrastructure/pull-requests/100" } },
+            "updated_on": "2026-11-09T10:00:00.000000+00:00", "comment_count": 3,
+            "participants": [
+                { "role": "REVIEWER", "approved": true, "state": "approved", "user": { "display_name": "Alex" } },
+                { "role": "REVIEWER", "approved": false, "state": "changes_requested", "user": { "display_name": "Sam" } },
+                { "role": "PARTICIPANT", "approved": false, "state": null, "user": { "display_name": "Bot" } }
+            ]
+        }, { "id": 7, "title": "x", "state": "SUPERSEDED", "links": { "html": { "href": "u" } } }]});
+        let prs = parse_page(&page);
+        assert_eq!(prs.len(), 2);
+        let pr = &prs[0];
+        assert_eq!((pr.number, pr.state, pr.repo.as_str()), (100, PrState::Open, "check24/fvk-infrastructure"));
+        assert_eq!(pr.source_branch.as_deref(), Some("FFMTF-2070-go-live"));
+        assert_eq!(pr.reviewers.iter().map(|r| r.review).collect::<Vec<_>>(), [Review::Approved, Review::ChangesRequested]);
+        assert!(pr.mentions("FFMTF-2070"));
+        assert_eq!(prs[1].state, PrState::Declined);
+    }
+}

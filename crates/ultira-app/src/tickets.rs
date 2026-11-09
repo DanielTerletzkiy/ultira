@@ -86,7 +86,7 @@ impl Hub {
         self.background(
             cx,
             move || (jira.issue(&key), jira.transitions(&key).unwrap_or_default()),
-            |this, (issue, transitions), _| {
+            |this, (issue, transitions), cx| {
                 this.issue_loading = false;
                 match issue {
                     Ok(issue) if this.selected_issue.as_deref() == Some(issue.summary.key.as_str()) => {
@@ -96,6 +96,9 @@ impl Hub {
                         }
                         this.issue = Some(issue);
                         this.transitions = transitions;
+                        if this.pr_tab == crate::pulls::PrTab::Ticket {
+                            this.load_prs(cx);
+                        }
                     }
                     Ok(_) => {}
                     Err(err) => this.set_message(format!("Could not load ticket: {err:#}")),
@@ -184,12 +187,12 @@ impl Hub {
                     .items_stretch()
                     .child(self.render_list_card(cx))
                     .child(self.render_comments_card(cx))
-                    .child(self.render_pull_requests_card()),
+                    .child(self.render_pull_requests_card(cx)),
             )
             .into_any_element()
     }
 
-    fn current_issue(&self) -> Option<&Issue> {
+    pub(crate) fn current_issue(&self) -> Option<&Issue> {
         self.issue.as_ref().filter(|i| Some(&i.summary.key) == self.selected_issue.as_ref())
     }
 
@@ -539,17 +542,6 @@ impl Hub {
             )
     }
 
-    fn render_pull_requests_card(&self) -> impl IntoElement {
-        ui::card()
-            .flex_1()
-            .h_full()
-            .child(ui::card_header(
-                IconName::GitPullRequest,
-                "Pull Requests",
-                h_flex().gap_1().child(ui::chip("0", theme::ERROR)).child(ui::chip("0", theme::ERROR)).child(ui::chip("0", theme::ERROR)),
-            ))
-            .child(ui::empty("Bitbucket and GitHub pull requests for this ticket come next."))
-    }
 }
 
 /// "5m ago", "3h ago", "2d ago", or the date for anything older than a week.

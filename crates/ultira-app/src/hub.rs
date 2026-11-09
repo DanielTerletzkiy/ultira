@@ -10,8 +10,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::*;
 use ultira_atlassian::{Config, Issue, IssueQuery, IssueSummary, Jira, Transition, User};
+use ultira_forge::{Forges, Found};
 use ultira_ide::Catalog;
 
+use crate::pulls::{ForgeStatus, PrTab};
 use crate::scan::{self, Project};
 use crate::theme::{BAR, CANVAS, DIVIDER, ITEM, ITEM_HOVER, PRIMARY, TEXT, TEXT_FAINT, TEXT_MUTED, c, tint};
 use crate::ui;
@@ -53,6 +55,15 @@ pub struct Hub {
     pub(crate) comment: Entity<InputState>,
     /// The ticket every action is scoped to; `None` shows everything.
     pub(crate) context: Option<IssueSummary>,
+
+    // Pull requests
+    pub(crate) forges: Forges,
+    pub(crate) forge_status: Vec<ForgeStatus>,
+    pub(crate) pr_tab: PrTab,
+    pub(crate) prs: Found,
+    pub(crate) prs_loading: bool,
+    /// Identifies the latest lookup, so slower stale ones are dropped.
+    pub(crate) prs_request: String,
 
     pub(crate) settings: SettingsForm,
 
@@ -96,6 +107,12 @@ impl Hub {
             transitions: Vec::new(),
             comment,
             context: None,
+            forges: Forges::default(),
+            forge_status: Vec::new(),
+            pr_tab: PrTab::Ticket,
+            prs: Found::default(),
+            prs_loading: false,
+            prs_request: String::new(),
             settings,
             #[cfg(feature = "screenshot")]
             screenshot: Default::default(),
@@ -106,6 +123,7 @@ impl Hub {
         if !cfg!(feature = "screenshot") || std::env::var_os("ULTIRA_DEMO_ISSUE").is_none() {
             hub.connect_saved(cx);
         }
+        hub.connect_forges(cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, cx);
         hub
@@ -150,6 +168,10 @@ impl Hub {
             this.selected = selected_path
                 .and_then(|path| this.projects.iter().position(|p| p.path == path))
                 .or_else(|| this.visible.first().copied());
+            // Repository list changed; refresh the generic PR views.
+            if this.pr_tab != PrTab::Ticket {
+                this.load_prs(cx);
+            }
             #[cfg(feature = "screenshot")]
             if let Some(name) = crate::screenshot::Screenshot::select() {
                 this.selected = this.projects.iter().position(|p| p.name == name).or(this.selected);

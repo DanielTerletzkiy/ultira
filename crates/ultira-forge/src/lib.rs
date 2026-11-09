@@ -1,0 +1,268 @@
+//! Pull requests from Bitbucket Cloud, Bitbucket Data Center and GitHub, behind one model.
+//!
+//! Every client is blocking; call them from a background thread. [`Forges`] fans a query out to
+//! all configured providers and keeps going when one of them fails.
+
+mod bitbucket_cloud;
+mod bitbucket_server;
+pub mod dev_status;
+mod github;
+mod http;
+mod remote;
+
+use std::sync::Arc;
+
+pub use bitbucket_cloud::BitbucketCloud;
+pub use bitbucket_server::BitbucketServer;
+pub use github::GitHub;
+pub use remote::{Provider, RepoRef};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PrState {
+    Open,
+    Draft,
+    Merged,
+    Declined,
+}
+
+impl PrState {
+    pub fn label(self) -> &'static str {
+        match self {
+            PrState::Open => "OPEN",
+            PrState::Draft => "DRAFT",
+            PrState::Merged => "MERGED",
+            PrState::Declined => "DECLINED",
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        matches!(self, PrState::Open | PrState::Draft)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Review {
+    Pending,
+    Approved,
+    ChangesRequested,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reviewer {
+    pub name: String,
+    pub review: Review,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequest {
+    pub provider: Provider,
+    /// `workspace/repo`, `PROJECT/repo` or `owner/repo`.
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub state: PrState,
+    pub author: String,
+    pub source_branch: Option<String>,
+    pub target_branch: Option<String>,
+    pub url: String,
+    /// ISO 8601.
+    pub updated: String,
+    pub reviewers: Vec<Reviewer>,
+    pub comments: Option<u32>,
+}
+
+impl PullRequest {
+    /// Whether the PR belongs to `issue_key` by branch or title, matching whole keys only.
+    pub fn mentions(&self, issue_key: &str) -> bool {
+        [Some(self.title.as_str()), self.source_branch.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|text| mentions_key(text, issue_key))
+    }
+
+    /// Stable identity across providers and lookups, for de-duplication.
+    pub fn identity(&self) -> String {
+        self.url.trim_end_matches('/').to_lowercase()
+    }
+}
+
+/// `ABC-12` in `feature/ABC-12-x` but not in `ABC-123`.
+pub fn mentions_key(text: &str, key: &str) -> bool {
+    text.match_indices(key).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + key.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// What a lookup asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Query {
+    /// Open PRs you authored.
+    Mine,
+    /// Open PRs where you are a reviewer.
+    Reviewing,
+    /// PRs (any state) for a ticket, searched in the given repositories.
+    Issue(String),
+}
+
+/// Result of a fan-out: whatever succeeded, plus one message per provider that failed.
+#[derive(Debug, Default, Clone)]
+pub struct Found {
+    pub pull_requests: Vec<PullRequest>,
+    pub errors: Vec<String>,
+}
+
+impl Found {
+    pub fn merge(&mut self, prs: impl IntoIterator<Item = PullRequest>) {
+        for pr in prs {
+            if !self.pull_requests.iter().any(|p| p.identity() == pr.identity()) {
+                self.pull_requests.push(pr);
+            }
+        }
+    }
+
+    /// Open first, then by most recent update.
+    pub fn sort(&mut self) {
+        self.pull_requests.sort_by(|a, b| (!a.state.is_open()).cmp(&!b.state.is_open()).then_with(|| b.updated.cmp(&a.updated)));
+    }
+}
+
+/// The configured providers.
+#[derive(Default, Clone)]
+pub struct Forges {
+    pub bitbucket_cloud: Option<Arc<BitbucketCloud>>,
+    pub bitbucket_server: Option<Arc<BitbucketServer>>,
+    pub github: Option<Arc<GitHub>>,
+}
+
+impl Forges {
+    pub fn is_empty(&self) -> bool {
+        self.bitbucket_cloud.is_none() && self.bitbucket_server.is_none() && self.github.is_none()
+    }
+
+    /// Runs `query` against every provider in parallel. `repos` are the local projects' remotes;
+    /// providers without a cross-repository API search those.
+    pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Found {
+        let repos_for = |p: Provider| repos.iter().filter(|r| r.provider == p).cloned().collect::<Vec<_>>();
+        let mut found = Found::default();
+        std::thread::scope(|s| {
+            let mut jobs = Vec::new();
+            if let Some(cloud) = &self.bitbucket_cloud {
+                let repos = repos_for(Provider::BitbucketCloud);
+                jobs.push(("Bitbucket Cloud", s.spawn(move || cloud.find(query, &repos))));
+            }
+            if let Some(server) = &self.bitbucket_server {
+                let repos = repos_for(Provider::BitbucketServer);
+                jobs.push(("Bitbucket Server", s.spawn(move || server.find(query, &repos))));
+            }
+            if let Some(github) = &self.github {
+                let repos = repos_for(Provider::GitHub);
+                jobs.push(("GitHub", s.spawn(move || github.find(query, &repos))));
+            }
+            for (name, job) in jobs {
+                match job.join() {
+                    Ok(Ok(prs)) => found.merge(prs),
+                    Ok(Err(err)) => found.errors.push(format!("{name}: {err:#}")),
+                    Err(_) => found.errors.push(format!("{name}: lookup crashed")),
+                }
+            }
+        });
+        if let Query::Issue(key) = query {
+            found.pull_requests.retain(|pr| pr.mentions(key));
+        }
+        found.sort();
+        found
+    }
+}
+
+/// Runs `f` over `items` on up to 8 threads, collecting successes and the first error.
+pub(crate) fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    f: impl Fn(&T) -> anyhow::Result<Vec<R>> + Sync,
+) -> anyhow::Result<Vec<R>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunk = items.len().div_ceil(8);
+    let results: Vec<anyhow::Result<Vec<R>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| {
+                let f = &f;
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    for item in part {
+                        out.extend(f(item)?);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("worker crashed")))).collect()
+    });
+    let mut out = Vec::new();
+    let mut first_error = None;
+    for result in results {
+        match result {
+            Ok(items) => out.extend(items),
+            Err(err) => first_error = first_error.or(Some(err)),
+        }
+    }
+    // Partial results beat none; only fail when nothing came back at all.
+    match first_error {
+        Some(err) if out.is_empty() => Err(err),
+        _ => Ok(out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr(url: &str, state: PrState, updated: &str) -> PullRequest {
+        PullRequest {
+            provider: Provider::GitHub,
+            repo: "o/r".into(),
+            number: 1,
+            title: "ABC-12 fix".into(),
+            state,
+            author: "me".into(),
+            source_branch: Some("feature/ABC-12-x".into()),
+            target_branch: None,
+            url: url.into(),
+            updated: updated.into(),
+            reviewers: vec![],
+            comments: None,
+        }
+    }
+
+    #[test]
+    fn matches_whole_keys() {
+        assert!(pr("u", PrState::Open, "").mentions("ABC-12"));
+        assert!(!pr("u", PrState::Open, "").mentions("ABC-1"));
+        assert!(mentions_key("ABC-12", "ABC-12"));
+        assert!(!mentions_key("XABC-12", "ABC-12"));
+    }
+
+    #[test]
+    fn merge_dedups_and_sort_puts_open_first() {
+        let mut found = Found::default();
+        found.merge([
+            pr("https://x/1", PrState::Merged, "2026-11-09"),
+            pr("https://x/2", PrState::Open, "2026-10-01"),
+            pr("https://X/1/", PrState::Merged, "2026-11-09"),
+        ]);
+        found.sort();
+        assert_eq!(found.pull_requests.len(), 2);
+        assert_eq!(found.pull_requests[0].state, PrState::Open);
+    }
+
+    #[test]
+    fn parallel_keeps_partial_results() {
+        let items = [1, 2, 3];
+        let out = parallel(&items, |i| if *i == 2 { anyhow::bail!("boom") } else { Ok(vec![*i]) }).unwrap();
+        assert_eq!(out, vec![1, 3]);
+        assert!(parallel(&[1], |_| -> anyhow::Result<Vec<i32>> { anyhow::bail!("boom") }).is_err());
+    }
+}

@@ -1,0 +1,108 @@
+//! GitHub through the search API. The token comes from `gh auth token` unless one is configured.
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::http::{self, encode};
+use crate::{PrState, Provider, PullRequest, Query, RepoRef};
+
+const API: &str = "https://api.github.com";
+
+pub struct GitHub {
+    auth: String,
+    agent: ureq::Agent,
+}
+
+impl GitHub {
+    pub fn new(token: &str) -> Self {
+        GitHub { auth: format!("Bearer {}", token.trim()), agent: http::agent() }
+    }
+
+    /// Reuses the GitHub CLI's login, if `gh` is installed and authenticated.
+    pub fn from_gh_cli() -> Option<Self> {
+        let out = std::process::Command::new("gh").args(["auth", "token"]).output().ok()?;
+        let token = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !token.trim().is_empty()).then(|| GitHub::new(&token))
+    }
+
+    pub fn me(&self) -> Result<String> {
+        let user = http::get(&self.agent, &format!("{API}/user"), &self.auth)?;
+        Ok(user["login"].as_str().context("no login in /user")?.to_string())
+    }
+
+    fn search(&self, q: &str) -> Result<Vec<PullRequest>> {
+        let url = format!("{API}/search/issues?q={}&per_page=50&sort=updated", encode(q));
+        let page = http::get(&self.agent, &url, &self.auth)?;
+        Ok(page["items"].as_array().into_iter().flatten().filter_map(parse_item).collect())
+    }
+
+    pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {
+        match query {
+            Query::Mine => self.search("is:pr is:open archived:false author:@me"),
+            Query::Reviewing => {
+                let mut prs = self.search("is:pr is:open archived:false review-requested:@me")?;
+                for pr in self.search("is:pr is:open archived:false reviewed-by:@me -author:@me")? {
+                    if !prs.iter().any(|p| p.url == pr.url) {
+                        prs.push(pr);
+                    }
+                }
+                Ok(prs)
+            }
+            Query::Issue(key) => {
+                // Search only the owners of local GitHub projects; the whole of GitHub is noise.
+                let mut owners: Vec<&str> = repos.iter().map(|r| r.owner.as_str()).collect();
+                owners.sort();
+                owners.dedup();
+                if owners.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let scope: Vec<String> = owners.iter().map(|o| format!("user:{o}")).collect();
+                self.search(&format!("is:pr \"{key}\" {}", scope.join(" ")))
+            }
+        }
+    }
+}
+
+fn parse_item(v: &Value) -> Option<PullRequest> {
+    let pr = v.get("pull_request")?;
+    let state = match (v["state"].as_str()?, v["draft"].as_bool().unwrap_or(false), pr["merged_at"].is_string()) {
+        ("open", true, _) => PrState::Draft,
+        ("open", false, _) => PrState::Open,
+        (_, _, true) => PrState::Merged,
+        _ => PrState::Declined,
+    };
+    Some(PullRequest {
+        provider: Provider::GitHub,
+        repo: v["repository_url"].as_str()?.trim_start_matches("https://api.github.com/repos/").into(),
+        number: v["number"].as_u64()?,
+        title: v["title"].as_str().unwrap_or_default().into(),
+        state,
+        author: v["user"]["login"].as_str().unwrap_or_default().into(),
+        source_branch: None,
+        target_branch: None,
+        url: v["html_url"].as_str()?.into(),
+        updated: v["updated_at"].as_str().unwrap_or_default().into(),
+        reviewers: Vec::new(),
+        comments: v["comments"].as_u64().map(|c| c as u32),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_search_items() {
+        let page = serde_json::json!({ "items": [
+            { "number": 3, "title": "ABC-1 add hub", "state": "closed", "draft": false,
+              "pull_request": { "merged_at": "2026-11-01T10:00:00Z" },
+              "repository_url": "https://api.github.com/repos/DanielTerletzkiy/ultira",
+              "user": { "login": "DanielTerletzkiy" }, "html_url": "https://github.com/DanielTerletzkiy/ultira/pull/3",
+              "updated_at": "2026-11-01T10:00:00Z", "comments": 2 },
+            { "number": 9, "title": "an issue, not a PR", "state": "open", "html_url": "x", "repository_url": "y" }
+        ]});
+        let prs: Vec<_> = page["items"].as_array().unwrap().iter().filter_map(parse_item).collect();
+        assert_eq!(prs.len(), 1);
+        assert_eq!((prs[0].repo.as_str(), prs[0].state), ("DanielTerletzkiy/ultira", PrState::Merged));
+    }
+}

@@ -85,8 +85,40 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Context<crate::hub::Hub>) {
             to: ultira_atlassian::Status { name: "Done".into(), category: ultira_atlassian::StatusCategory::Done },
         },
     ];
+    hub.prs = demo_prs(&issue.summary.key);
     if std::env::var("ULTIRA_CONTEXT").is_ok() {
         hub.context = Some(issue.summary.clone());
     }
     hub.issue = Some(issue);
+}
+
+fn demo_prs(key: &str) -> ultira_forge::Found {
+    use ultira_forge::{PrState, Provider, PullRequest, Review, Reviewer};
+    let pr = |n: u64, title: &str, state, repo: &str, provider, reviewers: Vec<(&str, Review)>, updated: &str| PullRequest {
+        provider,
+        repo: repo.into(),
+        number: n,
+        title: title.into(),
+        state,
+        author: "Daniel Terletzkiy".into(),
+        source_branch: Some(format!("{key}-registry-mapping")),
+        target_branch: Some("main".into()),
+        url: format!("https://bitbucket.org/{repo}/pull-requests/{n}"),
+        updated: updated.into(),
+        reviewers: reviewers.into_iter().map(|(name, review)| Reviewer { name: name.into(), review }).collect(),
+        comments: Some(n as u32 % 5),
+    };
+    let mut found = ultira_forge::Found::default();
+    found.merge([
+        pr(104, &format!("{key} add owner mapping for VUFRAOIT"), PrState::Open, "check24/check24-registry", Provider::BitbucketCloud,
+            vec![("Alex Example", Review::Approved), ("Sam Reviewer", Review::Pending)], "2025-11-12T09:30:00+01:00"),
+        pr(57, &format!("{key} inventory resync job"), PrState::Draft, "VVTHV/registry-sync", Provider::BitbucketServer,
+            vec![("Kim Lee", Review::ChangesRequested)], "2025-11-11T16:00:00+01:00"),
+        pr(98, &format!("{key} prepare registry schema"), PrState::Merged, "check24/check24-registry", Provider::BitbucketCloud,
+            vec![("Alex Example", Review::Approved)], "2025-11-10T14:00:00+01:00"),
+        pr(12, &format!("{key} first attempt"), PrState::Declined, "check24/check24-registry", Provider::BitbucketCloud,
+            vec![], "2025-11-10T12:00:00+01:00"),
+    ]);
+    found.sort();
+    found
 }

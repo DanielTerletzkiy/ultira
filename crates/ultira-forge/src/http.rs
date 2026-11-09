@@ -1,0 +1,63 @@
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use serde_json::Value;
+
+pub fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+pub fn basic(login: &str, secret: &str) -> String {
+    use base64::Engine;
+    format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{login}:{}", secret.trim())))
+}
+
+pub fn get(agent: &ureq::Agent, url: &str, auth: &str) -> Result<Value> {
+    let response = agent
+        .get(url)
+        .header("Authorization", auth)
+        .header("Accept", "application/json")
+        .header("User-Agent", "ultira")
+        .call()?;
+    read(response)
+}
+
+fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
+    let code = response.status().as_u16();
+    let text = response.body_mut().read_to_string().unwrap_or_default();
+    if !(200..300).contains(&code) {
+        let detail = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v["error"]["message"]
+                    .as_str()
+                    .or(v["message"].as_str())
+                    .or(v["errors"][0]["message"].as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| text.chars().take(160).collect());
+        match code {
+            401 => bail!("credentials rejected (401)"),
+            403 => bail!("no permission (403): {detail}"),
+            404 => bail!("not found (404): {detail}"),
+            _ => bail!("HTTP {code}: {detail}"),
+        }
+    }
+    Ok(if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text)? })
+}
+
+/// Percent-encodes a query parameter value.
+pub fn encode(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

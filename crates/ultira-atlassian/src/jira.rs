@@ -79,6 +79,8 @@ pub struct IssueSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Issue {
+    /// Numeric id, needed by the development-panel API.
+    pub id: String,
     pub summary: IssueSummary,
     pub url: String,
     pub reporter: Option<User>,
@@ -123,6 +125,11 @@ impl Jira {
 
     pub fn issue_url(&self, key: &str) -> String {
         format!("{}/browse/{key}", self.site)
+    }
+
+    /// Raw GET for endpoints without a typed wrapper (e.g. the development panel).
+    pub fn get_json(&self, path: &str) -> Result<Value> {
+        self.get(path)
     }
 
     fn get(&self, path: &str) -> Result<Value> {
@@ -244,6 +251,7 @@ fn parse_search(v: &Value) -> Result<Vec<IssueSummary>> {
 fn parse_issue(v: &Value, url: &str) -> Result<Issue> {
     let f = &v["fields"];
     Ok(Issue {
+        id: v["id"].as_str().unwrap_or_default().into(),
         summary: summary(v).context("issue response has no key")?,
         url: url.into(),
         reporter: user(&f["reporter"]),

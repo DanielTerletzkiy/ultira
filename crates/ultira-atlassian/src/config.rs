@@ -5,13 +5,51 @@ use serde::{Deserialize, Serialize};
 
 const KEYCHAIN_SERVICE: &str = "ultira";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub jira: Option<JiraConfig>,
     /// Issue key pinned as the working context, restored on start.
     #[serde(default)]
     pub context_issue: Option<String>,
+    /// Login (Atlassian email) for Bitbucket Cloud; the API token is in the keychain.
+    #[serde(default)]
+    pub bitbucket_cloud_login: Option<String>,
+    /// Bitbucket Data Center base URL; the HTTP access token is in the keychain.
+    #[serde(default)]
+    pub bitbucket_server_url: Option<String>,
+    /// Reuse the GitHub CLI's login when no GitHub token is stored.
+    #[serde(default = "yes")]
+    pub github_use_gh: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            jira: None,
+            context_issue: None,
+            bitbucket_cloud_login: None,
+            bitbucket_server_url: None,
+            github_use_gh: true,
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Keychain account names for the non-Jira secrets.
+pub mod secret {
+    pub fn bitbucket_cloud(login: &str) -> String {
+        format!("bitbucket-cloud:{login}")
+    }
+
+    pub fn bitbucket_server(url: &str) -> String {
+        format!("bitbucket-server:{url}")
+    }
+
+    pub const GITHUB: &str = "github";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +101,19 @@ pub fn load_token(jira: &JiraConfig) -> Option<String> {
 }
 
 pub fn delete_token(jira: &JiraConfig) -> Result<()> {
-    match entry(jira)?.delete_credential() {
+    delete_secret(&jira.keychain_user())
+}
+
+pub fn store_secret(account: &str, secret: &str) -> Result<()> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, account)?.set_password(secret.trim()).context("saving to the keychain")
+}
+
+pub fn load_secret(account: &str) -> Option<String> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, account).ok()?.get_password().ok()
+}
+
+pub fn delete_secret(account: &str) -> Result<()> {
+    match keyring::Entry::new(KEYCHAIN_SERVICE, account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(err) => Err(err.into()),
     }
@@ -81,9 +131,15 @@ mod tests {
 
     #[test]
     fn config_round_trips_and_tolerates_missing_fields() {
-        let cfg = Config { jira: Some(JiraConfig::new("a.atlassian.net", "e")), context_issue: Some("ABC-1".into()) };
+        let cfg = Config {
+            jira: Some(JiraConfig::new("a.atlassian.net", "e")),
+            context_issue: Some("ABC-1".into()),
+            bitbucket_cloud_login: Some("e".into()),
+            ..Config::default()
+        };
         let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back, cfg);
         assert_eq!(serde_json::from_str::<Config>("{}").unwrap(), Config::default());
+        assert!(Config::default().github_use_gh);
     }
 }

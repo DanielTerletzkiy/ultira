@@ -25,7 +25,18 @@ hub for all your local projects, wired into Jira and Bitbucket. Rust + [GPUI](ht
   have a branch for the ticket move to the top; every project offers "Create branch" (`ABC-123-summary-slug` from the
   default branch, in a worktree when you have local changes) or "Open branch". The ticket view lists its local branches.
 
-Next: Bitbucket (Cloud + Data Center) and GitHub pull requests, scoped to the context or to "mine / reviewing".
+## Milestone 2 (part 2): pull requests
+
+- **Pull Requests card** with three views: **Ticket** (PRs for the selected ticket), **Mine** (open PRs you authored)
+  and **Reviewing** (open PRs waiting on you), with open / merged / declined counters, reviewers and approval state.
+- **Ticket PRs** come from Jira's development panel (every PR Jira links, even in repos you haven't cloned) plus a
+  search of your local repos that have a branch for the ticket. Works with just Jira connected.
+- **Providers** (Settings): Bitbucket Cloud (Atlassian API token with Bitbucket scopes `read:pullrequest`,
+  `read:repository`, `read:user`), Bitbucket Server / Data Center (HTTP access token; the host is detected from your
+  remotes) and GitHub (reuses `gh auth token`, or a personal access token). All tokens live in the keychain.
+- Repositories are taken from the scanned projects' `origin` remotes (scp, ssh, https and `/scm/` forms).
+
+Next: the Server tab in Branches & Commits (remote branches and commits per ticket), creating PRs from a ticket branch.
 
 ## Run
 
@@ -51,5 +62,6 @@ ULTIRA_SCREENSHOT=/tmp/ultira.png ULTIRA_SIZE=1500x920 ULTIRA_VIEW=tickets \
 | `ultira-git` | repo discovery, status, branches, worktrees, safe branch checkout (git CLI) |
 | `ultira-ide` | installed IDEs, recent-project history, IDE suggestion, launching |
 | `ultira-adf` | Atlassian Document Format → typed tree (renderer-neutral) |
-| `ultira-atlassian` | Jira Cloud REST v3 client, config file, keychain token |
+| `ultira-atlassian` | Jira Cloud REST v3 client, config file, keychain tokens |
+| `ultira-forge` | Bitbucket Cloud, Bitbucket Data Center and GitHub pull requests; remote URL parsing |
 | `ultira-app` | GPUI desktop app |

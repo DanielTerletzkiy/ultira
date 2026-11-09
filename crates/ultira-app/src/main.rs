@@ -1,6 +1,7 @@
 mod adf_view;
 mod hub;
 mod projects;
+mod pulls;
 mod scan;
 mod settings;
 mod theme;

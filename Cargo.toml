@@ -12,6 +12,7 @@ ultira-git = { path = "crates/ultira-git" }
 ultira-ide = { path = "crates/ultira-ide" }
 ultira-adf = { path = "crates/ultira-adf" }
 ultira-atlassian = { path = "crates/ultira-atlassian" }
+ultira-forge = { path = "crates/ultira-forge" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

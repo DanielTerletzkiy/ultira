@@ -3,7 +3,7 @@
 mod config;
 mod jira;
 
-pub use config::{Config, JiraConfig, delete_token, load_token, store_token};
+pub use config::{Config, JiraConfig, delete_secret, delete_token, load_secret, load_token, secret, store_secret, store_token};
 pub use jira::{
     Comment, Issue, IssueQuery, IssueSummary, Jira, Status, StatusCategory, Transition, User, issue_from_json,
 };
