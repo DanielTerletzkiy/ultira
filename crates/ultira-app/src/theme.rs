@@ -1,5 +1,6 @@
 //! Ultira's look, taken from the original app (vuelize 0.1.55 dark theme + the Ultira screenshots):
 //! Discord-like grey cards on a darker canvas, periwinkle primary, tinted (never solid) status chips.
+//! Surfaces sit one step darker than the original screenshots, at the same relative contrast.
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
@@ -13,18 +14,32 @@ pub const WARNING: u32 = 0xfca121;
 pub const INFO: u32 = 0x2ea2e0;
 
 /// Window canvas, the gaps between cards.
-pub const CANVAS: u32 = 0x2a2b31;
+pub const CANVAS: u32 = 0x222328;
 /// Title bar and bottom tab bars.
-pub const BAR: u32 = 0x2f3137;
+pub const BAR: u32 = 0x27282d;
 /// Cards.
-pub const CARD: u32 = 0x383a40;
+pub const CARD: u32 = 0x2f3136;
 /// Rows and nested surfaces inside cards.
-pub const ITEM: u32 = 0x3f4047;
-pub const ITEM_HOVER: u32 = 0x46474f;
-pub const DIVIDER: u32 = 0x4a4c53;
+pub const ITEM: u32 = 0x36383e;
+pub const ITEM_HOVER: u32 = 0x3e4047;
+pub const DIVIDER: u32 = 0x41434a;
 pub const TEXT: u32 = 0xd2d2d4;
 pub const TEXT_MUTED: u32 = 0x9ea7ad;
 pub const TEXT_FAINT: u32 = 0x7d8288;
+
+/// Ultira's typeface (Source Sans Pro, now published as Source Sans 3), bundled with the app.
+pub const FONT_FAMILY: &str = "Source Sans 3";
+
+const FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/SourceSans3-Light.ttf"),
+    include_bytes!("../assets/fonts/SourceSans3-Regular.ttf"),
+    include_bytes!("../assets/fonts/SourceSans3-It.ttf"),
+    include_bytes!("../assets/fonts/SourceSans3-Medium.ttf"),
+    include_bytes!("../assets/fonts/SourceSans3-Semibold.ttf"),
+    include_bytes!("../assets/fonts/SourceSans3-SemiboldIt.ttf"),
+    include_bytes!("../assets/fonts/SourceSans3-Bold.ttf"),
+    include_bytes!("../assets/fonts/SourceSans3-BoldIt.ttf"),
+];
 
 pub fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -45,12 +60,17 @@ pub fn status_hex(category: StatusCategory) -> u32 {
 
 /// Applies the palette to gpui-kit's theme so inputs, buttons and scrollbars match.
 pub fn apply(cx: &mut App) {
+    let fonts = FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
+    if let Err(err) = cx.text_system().add_fonts(fonts) {
+        eprintln!("could not load bundled fonts: {err:#}");
+    }
     Theme::change(ThemeMode::Dark, None, cx);
     let theme = Theme::global_mut(cx);
     theme.radius = px(6.);
     theme.radius_lg = px(6.);
     theme.shadow = false;
     theme.font_size = px(15.);
+    theme.font_family = FONT_FAMILY.into();
 
     let t = &mut theme.colors;
     t.background = c(CANVAS);

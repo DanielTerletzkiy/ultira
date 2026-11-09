@@ -102,7 +102,10 @@ impl Hub {
             _subscriptions: subscriptions,
         };
         hub.rescan(cx);
-        hub.connect_saved(cx);
+        // Demo screenshots must never talk to the real, saved Jira account.
+        if !cfg!(feature = "screenshot") || std::env::var_os("ULTIRA_DEMO_ISSUE").is_none() {
+            hub.connect_saved(cx);
+        }
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, cx);
         hub
