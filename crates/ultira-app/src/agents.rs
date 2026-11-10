@@ -65,6 +65,10 @@ pub(crate) struct AgentTracking {
     working_since: HashMap<String, Instant>,
     /// Done sessions you dismissed.
     dismissed: std::collections::HashSet<String>,
+    /// A refresh is running; results must apply in order, so the next one waits.
+    refreshing: bool,
+    /// Another refresh was asked for meanwhile.
+    again: bool,
 }
 
 impl Hub {
@@ -107,6 +111,11 @@ impl Hub {
     }
 
     pub(crate) fn refresh_agents(&mut self, cx: &mut Context<Self>) {
+        if self.agent_tracking.refreshing {
+            self.agent_tracking.again = true;
+            return;
+        }
+        self.agent_tracking.refreshing = true;
         let sources = self.agent_sources.clone();
         let stalled = Duration::from_secs(u64::from(self.config.agents.stalled_minutes.max(1)) * 60);
         let ended: Vec<Agent> = self.agents.iter().filter(|a| a.state == State::Done).cloned().collect();
@@ -124,11 +133,15 @@ impl Hub {
                 (sources.list(stalled), ended)
             },
             |this, (live, ended), cx| {
+                this.agent_tracking.refreshing = false;
                 let agents = this.merge_agents(live, ended);
                 this.notify_agent_changes(&agents, cx);
                 if this.agents != agents {
                     this.agents = agents;
                     cx.notify();
+                }
+                if std::mem::take(&mut this.agent_tracking.again) {
+                    this.refresh_agents(cx);
                 }
             },
         );
@@ -138,11 +151,19 @@ impl Hub {
     /// vanished since the last refresh becomes Done.
     fn merge_agents(&self, live: Vec<Agent>, mut ended: Vec<Agent>) -> Vec<Agent> {
         let now = SystemTime::now();
-        // A refresh still in flight from before may already have recorded some as ended.
-        // Only when the process is really gone: a session file read mid-rewrite can drop out once.
-        let vanished = |a: &&Agent| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id) && a.pid.is_none_or(|p| !ultira_agents::alive(p));
-        for gone in self.agents.iter().filter(vanished) {
-            let mut done = gone.clone();
+        // Done entries already shown stay (the re-read copies above come first and win).
+        ended.extend(self.agents.iter().filter(|a| a.state == State::Done).cloned());
+        let live_pid = |pid: Option<u32>| pid.is_some_and(|p| live.iter().any(|l| l.pid == Some(p)));
+        for prev in self.agents.iter().filter(|a| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id)) {
+            // Same process, new session id (/clear, /resume): the old id is simply gone.
+            if live_pid(prev.pid) {
+                continue;
+            }
+            // Only when the process is really gone: a session file read mid-rewrite can drop out once.
+            if prev.pid.is_some_and(ultira_agents::alive) {
+                continue;
+            }
+            let mut done = prev.clone();
             done.state = State::Done;
             done.status = "ended".into();
             done.pid = None;
@@ -150,8 +171,12 @@ impl Hub {
             ended.push(done);
         }
         // Still running but missing from this read: keep showing it as it was.
-        let missing: Vec<Agent> =
-            self.agents.iter().filter(|a| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id) && a.pid.is_some_and(ultira_agents::alive)).cloned().collect();
+        let missing: Vec<Agent> = self
+            .agents
+            .iter()
+            .filter(|a| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id) && !live_pid(a.pid) && a.pid.is_some_and(ultira_agents::alive))
+            .cloned()
+            .collect();
         let live: Vec<Agent> = live.into_iter().chain(missing).collect();
         let mut seen = std::collections::HashSet::new();
         ended.retain(|a| {

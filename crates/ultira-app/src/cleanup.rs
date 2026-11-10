@@ -45,16 +45,22 @@ impl Hub {
             .flat_map(|f| f.pull_requests.iter())
             .any(|pr| pr.state == PrState::Merged && pr.source_branch.as_deref() == Some(branch));
         let days = (chrono::Utc::now().timestamp() - info.last_commit) / 86_400;
-        let (label, hex) = if info.merged || pr_merged {
+        // `git branch --merged` is also true for a branch without commits of its own (just
+        // created, e.g. for an agent): only a branch that was pushed, or whose PR merged, is done.
+        let finished = pr_merged || (info.merged && info.has_upstream);
+        let (label, hex) = if finished {
             ("merged".to_string(), GREEN)
         } else if info.upstream_gone {
             ("remote branch deleted".to_string(), GREEN)
+        } else if info.merged {
+            // New and untouched: nothing to clean, nothing to say.
+            return None;
         } else if info.last_commit > 0 && days >= STALE_DAYS {
             (format!("untouched {days}d"), TEXT_FAINT)
         } else {
             return None;
         };
-        Some(Verdict { label, hex, cleanable: true, delete_branch: info.merged || pr_merged || info.upstream_gone })
+        Some(Verdict { label, hex, cleanable: true, delete_branch: finished || info.upstream_gone })
     }
 
     /// Worktrees across all projects that can be cleaned up, as (project, worktree path).

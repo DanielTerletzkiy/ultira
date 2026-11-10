@@ -18,6 +18,10 @@ use serde_json::{Value, json};
 
 pub use tools::{TOOLS, Tool};
 
+/// How long the app may take to answer a tool call (a ticket's PR lookup asks every provider).
+/// The client waits a bit longer, so an answer that arrives in time is never reported as lost.
+pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// Protocol versions this server understands, newest first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -49,7 +53,7 @@ impl Backend for SocketBackend {
     fn call(&self, tool: &str, args: &Value) -> Result<String, String> {
         use std::os::unix::net::UnixStream;
         let mut stream = UnixStream::connect(&self.path).map_err(|_| "Ultira isn't running. Open Ultira.app and try again.".to_string())?;
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).ok();
+        stream.set_read_timeout(Some(ANSWER_TIMEOUT + std::time::Duration::from_secs(15))).ok();
         let mut line = json!({ "tool": tool, "args": args }).to_string();
         line.push('\n');
         stream.write_all(line.as_bytes()).map_err(|e| e.to_string())?;

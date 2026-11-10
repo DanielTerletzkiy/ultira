@@ -16,8 +16,9 @@ use crate::brief;
 use crate::hub::Hub;
 
 const POLL: Duration = Duration::from_millis(100);
-/// Long enough for a ticket's PR lookup across providers.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
+/// While another Ultira holds the socket, check this often whether it went away.
+const TAKEOVER_EVERY: Duration = Duration::from_secs(10);
+use ultira_mcp::ANSWER_TIMEOUT;
 
 type Reply = Sender<Result<String, String>>;
 
@@ -44,21 +45,23 @@ impl Hub {
             return;
         }
         let (tx, rx) = mpsc::channel::<McpCall>();
-        self.mcp_bridge = match listen(tx) {
-            Ok(bridge) => bridge,
-            Err(err) => Bridge::Failed(err),
-        };
-        if self.mcp_bridge != Bridge::Listening {
-            return;
-        }
+        self.mcp_bridge = listen(tx.clone()).unwrap_or_else(Bridge::Failed);
         cx.spawn(async move |this, cx| {
+            let mut since_try = Duration::ZERO;
             loop {
                 cx.background_executor().timer(POLL).await;
+                since_try += POLL;
                 let calls: Vec<McpCall> = rx.try_iter().collect();
-                if calls.is_empty() {
-                    continue;
-                }
                 let alive = this.update(cx, |this, cx| {
+                    // Another Ultira had the socket: take over once it's gone.
+                    if this.mcp_bridge != Bridge::Listening && since_try >= TAKEOVER_EVERY {
+                        since_try = Duration::ZERO;
+                        let bridge = listen(tx.clone()).unwrap_or_else(Bridge::Failed);
+                        if bridge != this.mcp_bridge {
+                            this.mcp_bridge = bridge;
+                            cx.notify();
+                        }
+                    }
                     for call in calls {
                         this.answer_mcp(call, cx);
                     }
@@ -339,8 +342,12 @@ impl Hub {
         self.background(
             cx,
             move || {
-                let _ = std::process::Command::new(&cli).args(["mcp", "remove", "--scope", "user", "ultira"]).output();
-                let out = std::process::Command::new(&cli).args(claude_add_args()).output().map_err(|e| e.to_string())?;
+                // GUI apps get a minimal PATH; an npm/Homebrew install is a Node script that needs `node`.
+                let dir = cli.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                let path = format!("{dir}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}", std::env::var("PATH").unwrap_or_default());
+                let run = |args: &[String]| std::process::Command::new(&cli).args(args).env("PATH", &path).output();
+                let _ = run(&["mcp", "remove", "--scope", "user", "ultira"].map(String::from));
+                let out = run(&claude_add_args()).map_err(|e| e.to_string())?;
                 if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
             },
             |this, result, cx| {

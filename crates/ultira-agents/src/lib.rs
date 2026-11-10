@@ -107,23 +107,27 @@ impl Agent {
     }
 
     /// Applies the stalled rules: working but silent for longer than `after`, or idle for a day
-    /// with uncommitted work (an agent that was left behind mid-task).
+    /// with uncommitted work in its own worktree (an agent that was left behind mid-task; in a
+    /// main checkout the changes are as likely yours).
     fn check_stalled(&mut self, after: Duration, now: SystemTime) {
         let silent_for = |d: Duration| self.last_activity.and_then(|at| now.duration_since(at).ok()).is_some_and(|s| s > d);
-        let forgotten = self.state == State::Idle && self.dirty_files.unwrap_or(0) > 0 && silent_for(FORGOTTEN_AFTER);
+        let forgotten = self.state == State::Idle
+            && self.dirty_files.unwrap_or(0) > 0
+            && silent_for(FORGOTTEN_AFTER)
+            && ultira_git::is_linked_worktree(&self.cwd);
         if (self.state == State::Working && silent_for(after)) || forgotten {
             self.state = State::Stalled;
         }
     }
 
-    /// Fills `dirty_files` / `ahead` from git (a `git status` in `cwd`).
+    /// Fills `dirty_files` / `ahead` from one cheap, lock-free `git status` in `cwd`.
     pub fn read_worktree(&mut self) {
-        match ultira_git::status(&self.cwd) {
-            Ok(status) => {
-                self.dirty_files = Some(status.dirty_files);
-                self.ahead = ultira_git::upstream(&self.cwd, self.branch.as_deref().unwrap_or("HEAD")).map(|_| status.ahead);
+        match ultira_git::quick_status(&self.cwd) {
+            Some((dirty, ahead)) => {
+                self.dirty_files = Some(dirty);
+                self.ahead = ahead;
             }
-            Err(_) => {
+            None => {
                 self.dirty_files = None;
                 self.ahead = None;
             }
@@ -242,11 +246,19 @@ mod tests {
         let mut idle = agent(State::Idle, Duration::from_secs(9000));
         idle.check_stalled(ten, SystemTime::now());
         assert_eq!(idle.state, State::Idle);
-        // Left idle for two days in the middle of uncommitted work.
+        // Left idle for two days in the middle of uncommitted work, in its own worktree…
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".git"), "gitdir: /repo/.git/worktrees/agent\n").unwrap();
         let mut forgotten = agent(State::Idle, Duration::from_secs(2 * 86_400));
+        forgotten.cwd = tmp.path().to_path_buf();
         forgotten.dirty_files = Some(3);
         forgotten.check_stalled(ten, SystemTime::now());
         assert_eq!(forgotten.state, State::Stalled);
+        // …but not in a main checkout, where the changes may well be yours.
+        let mut main = agent(State::Idle, Duration::from_secs(2 * 86_400));
+        main.dirty_files = Some(3);
+        main.check_stalled(ten, SystemTime::now());
+        assert_eq!(main.state, State::Idle);
     }
 
     #[test]

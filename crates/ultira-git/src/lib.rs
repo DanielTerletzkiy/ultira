@@ -30,6 +30,9 @@ pub struct BranchInfo {
     pub merged: bool,
     /// It tracked a remote branch that no longer exists (typically deleted on PR merge).
     pub upstream_gone: bool,
+    /// It tracks (or tracked) a remote branch, i.e. it was pushed at some point. A merged branch
+    /// that was never pushed is usually just new (no commits of its own yet), not finished.
+    pub has_upstream: bool,
     /// Last commit, Unix seconds.
     pub last_commit: i64,
 }
@@ -56,6 +59,46 @@ impl RepoStatus {
     pub fn worktree_for(&self, branch: &str) -> Option<&Worktree> {
         self.worktrees.iter().find(|w| w.branch.as_deref() == Some(branch))
     }
+}
+
+/// Uncommitted files and unpushed commits of the checkout at `path` — one cheap
+/// `git status`, for polling (agents). `ahead` is `None` without an upstream.
+pub fn quick_status(path: &Path) -> Option<(usize, Option<u32>)> {
+    let out = git(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]).ok()?;
+    let mut dirty = 0;
+    let mut ahead = None;
+    for line in out.lines() {
+        if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            ahead = ab.split_whitespace().next().and_then(|a| a.trim_start_matches('+').parse().ok());
+        } else if !line.starts_with('#') && !line.is_empty() {
+            dirty += 1;
+        }
+    }
+    Some((dirty, ahead))
+}
+
+/// Whether `path` is inside a linked worktree (not a repository's main checkout).
+pub fn is_linked_worktree(path: &Path) -> bool {
+    let Some(dot_git) = path.ancestors().map(|d| d.join(".git")).find(|g| g.exists()) else { return false };
+    dot_git.is_file() && std::fs::read_to_string(&dot_git).is_ok_and(|t| t.contains("/worktrees/"))
+}
+
+/// Ignored files that are fine to lose with a worktree: build output, dependencies, caches.
+const REGENERABLE: &[&str] = &["target/", "node_modules/", "dist/", "build/", ".ultira/", ".venv/", "venv/", "__pycache__/", ".gradle/", "out/", ".next/", ".cache/", ".DS_Store"];
+
+/// Whether an ignored path (as `git status --ignored` prints it) is build output or a cache.
+fn regenerable(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    let mut parts = trimmed.split('/');
+    let is_dir = path.ends_with('/');
+    let parts_vec: Vec<&str> = parts.by_ref().collect();
+    parts_vec.iter().enumerate().any(|(i, part)| {
+        let last = i + 1 == parts_vec.len();
+        REGENERABLE.iter().any(|r| match r.strip_suffix('/') {
+            Some(dir) => *part == dir && (!last || is_dir),
+            None => last && *part == *r,
+        })
+    })
 }
 
 /// Finds git repositories below each root, up to `max_depth` levels deep.
@@ -133,6 +176,8 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .arg(repo)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Reads must never take index.lock: agents may be committing in the same checkout.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .with_context(|| format!("running git {}", args.join(" ")))?;
     if !out.status.success() {
@@ -145,7 +190,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
 pub fn status(repo: &Path) -> Result<RepoStatus> {
     let mut status = RepoStatus::default();
 
-    for line in git(repo, &["status", "--porcelain=v2", "--branch"])?.lines() {
+    for line in git(repo, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"])?.lines() {
         if let Some(head) = line.strip_prefix("# branch.head ") {
             status.branch = (head != "(detached)").then(|| head.to_string());
         } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
@@ -163,20 +208,21 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         Some(base) => git(repo, &["branch", "--merged", base, "--format=%(refname:short)"]).unwrap_or_default().lines().map(str::to_string).collect(),
         None => HashSet::new(),
     };
-    for line in git(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(upstream:track)%09%(committerdate:unix)", "refs/heads"])?.lines() {
+    for line in git(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(upstream:track)%09%(committerdate:unix)%09%(upstream)", "refs/heads"])?.lines() {
         let mut parts = line.split('\t');
         let Some(name) = parts.next().filter(|n| !n.is_empty()) else { continue };
         let info = BranchInfo {
             merged: merged.contains(name) && status.default_branch.as_deref() != Some(name),
             upstream_gone: parts.next().is_some_and(|t| t.contains("gone")),
             last_commit: parts.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0),
+            has_upstream: parts.next().is_some_and(|u| !u.trim().is_empty()),
         };
         status.branches.push(name.to_string());
         status.branch_info.insert(name.to_string(), info);
     }
     status.worktrees = worktrees(repo)?;
     for wt in status.worktrees.iter_mut().filter(|w| !w.is_main) {
-        wt.dirty_files = git(&wt.path, &["status", "--porcelain"]).map(|s| s.lines().count()).unwrap_or(0);
+        wt.dirty_files = git(&wt.path, &["status", "--porcelain", "--untracked-files=normal"]).map(|s| s.lines().count()).unwrap_or(0);
     }
     Ok(status)
 }
@@ -296,6 +342,23 @@ pub fn exclude(repo: &Path, pattern: &str) -> Result<()> {
 /// whether the branch was deleted.
 pub fn remove_worktree(repo: &Path, path: &Path, delete_branch: bool) -> Result<bool> {
     let branch = worktrees(repo)?.into_iter().find(|w| w.path == path && !w.is_main).context("not a linked worktree of this repository")?.branch;
+    // Our own checks, independent of the user's status config: git's own check honours
+    // `status.showUntrackedFiles=no` and would delete untracked files, and it always deletes
+    // ignored ones (`.env`, local config). Only regenerable ignored files may go.
+    let report = git(path, &["status", "--porcelain", "--untracked-files=all", "--ignored=matching"])?;
+    let changed: Vec<&str> = report.lines().filter(|l| !l.starts_with("!!")).collect();
+    if !changed.is_empty() {
+        bail!("it has {} uncommitted or untracked file(s)", changed.len());
+    }
+    let precious: Vec<&str> = report
+        .lines()
+        .filter_map(|l| l.strip_prefix("!! "))
+        .filter(|f| !regenerable(f))
+        .collect();
+    if !precious.is_empty() {
+        bail!("it has ignored files that would be lost: {}", precious.iter().take(5).copied().collect::<Vec<_>>().join(", "));
+    }
+    // No --force: git's own check stays a second guard against changes made in the meantime.
     git(repo, &["worktree", "remove", &path.to_string_lossy()])?;
     match branch {
         Some(branch) if delete_branch => Ok(git(repo, &["branch", "-d", &branch]).is_ok()),
@@ -469,6 +532,31 @@ mod tests {
         assert!(remove_worktree(&repo, &wt, true).unwrap());
         assert!(!status(&repo).unwrap().branches.contains(&"ABC-3-done".to_string()));
         assert!(remove_worktree(&repo, &repo, false).is_err(), "the main checkout is never removed");
+        assert!(!st.branch_info["ABC-3-done"].has_upstream, "never pushed: 'merged' only means 'no own commits'");
+    }
+
+    #[test]
+    fn removal_respects_untracked_and_precious_ignored_files_whatever_the_config() {
+        let (_tmp, repo) = fixture();
+        sh(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        let wt = agent_worktree(&repo, "ABC-4").unwrap().path().to_path_buf();
+        std::fs::write(wt.join("new.rs"), "fn main() {}").unwrap();
+        assert_eq!(quick_status(&wt).unwrap().0, 1, "untracked file counted despite config");
+        assert!(remove_worktree(&repo, &wt, false).is_err());
+        std::fs::remove_file(wt.join("new.rs")).unwrap();
+        std::fs::write(wt.join(".gitignore"), ".env\ntarget/\n").unwrap();
+        sh(&wt, &["add", ".gitignore"]);
+        sh(&wt, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "ignore"]);
+        std::fs::create_dir_all(wt.join("target")).unwrap();
+        std::fs::write(wt.join("target/out.o"), "x").unwrap();
+        std::fs::write(wt.join(".env"), "SECRET=1").unwrap();
+        let err = remove_worktree(&repo, &wt, false).unwrap_err().to_string();
+        assert!(err.contains(".env"), "{err}");
+        std::fs::remove_file(wt.join(".env")).unwrap();
+        assert!(remove_worktree(&repo, &wt, false).is_ok(), "build output alone doesn't block");
+        assert!(!is_linked_worktree(&repo));
+        assert!(regenerable("target/") && regenerable("app/node_modules/") && regenerable("sub/.DS_Store"));
+        assert!(!regenerable("rebuild.txt") && !regenerable("target") && !regenerable(".env"));
     }
 
     #[test]
