@@ -130,9 +130,15 @@ impl Hub {
         let project_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, path or branch"));
         let settings = SettingsForm::new(&config, window, cx);
         let subscriptions = vec![
-            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
+            cx.subscribe_in(&search, window, |this, search, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    // Home and Settings have no list of their own: searching there shows tickets.
+                    if matches!(this.view, View::Home | View::Settings) && !search.read(cx).value().trim().is_empty() {
+                        this.ticket_open = false;
+                        this.set_view(View::Tickets, cx);
+                    }
                     this.apply_filter(cx);
+                    cx.notify();
                 }
             }),
             cx.subscribe_in(&project_search, window, |this, _, event: &InputEvent, _, cx| {

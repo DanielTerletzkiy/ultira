@@ -256,6 +256,20 @@ impl Hub {
             PrTab::Mine => "Opened by you".to_string(),
             PrTab::Ticket => format!("Linked to {}", ticket.clone().unwrap_or_default()),
         };
+        // The sidebar search filters by title, repository, branches, author and number.
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let shown: Vec<&PullRequest> = found
+            .pull_requests
+            .iter()
+            .filter(|pr| {
+                query.is_empty()
+                    || [Some(pr.title.as_str()), Some(pr.repo.as_str()), pr.source_branch.as_deref(), pr.target_branch.as_deref(), Some(pr.author.as_str())]
+                        .into_iter()
+                        .flatten()
+                        .any(|t| t.to_lowercase().contains(&query))
+                    || query.trim_start_matches('#') == pr.number.to_string()
+            })
+            .collect();
         let list = if self.forges.is_empty() && tab != PrTab::Ticket && found.pull_requests.is_empty() {
             ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see the pull requests you opened and the ones waiting for your review.")
                 .child(ui::primary_button("connect-provider", None, "Connect a provider").mt_2().on_click(cx.listener(|this, _, _, cx| {
@@ -272,12 +286,15 @@ impl Hub {
                 (false, PrTab::Ticket) => ("Nothing yet", "No pull requests are linked to this ticket."),
             };
             ui::empty(IconName::GitPullRequest, t, text).into_any_element()
+        } else if shown.is_empty() {
+            ui::empty(IconName::Search, "No matches", "No pull request matches your search.").into_any_element()
         } else {
-            v_flex().children(found.pull_requests.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true))).into_any_element()
+            v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true))).into_any_element()
         };
+        let count = if shown.len() == found.pull_requests.len() { format!("{}", shown.len()) } else { format!("{} of {}", shown.len(), found.pull_requests.len()) };
         let table = ui::card()
             .flex_shrink_0()
-            .child(ui::card_header(title, format!("{}", found.pull_requests.len())))
+            .child(ui::card_header(title, count))
             .children(found.errors.iter().map(|e| div().px_5().pb_2().text_size(px(13.)).text_color(c(RED)).child(e.clone())))
             .child(list);
 
