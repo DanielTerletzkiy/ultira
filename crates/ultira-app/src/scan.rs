@@ -1,6 +1,7 @@
 //! Builds the project list off the UI thread: discovery, git status and IDE lookups.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::sync::Arc;
 
 use ultira_git::RepoStatus;
@@ -18,6 +19,10 @@ pub struct Project {
     pub preferred: Option<(String, Option<String>)>,
     /// Every other installed IDE, best fit first; `reason` is empty for unranked ones.
     pub alternatives: Vec<Suggestion>,
+    /// Newest of: any IDE opening it, the git index changing (checkout, commit, add).
+    pub last_used: Option<SystemTime>,
+    /// How many IDE history entries point at it (subfolders and worktrees included).
+    pub ide_uses: usize,
 }
 
 impl Project {
@@ -80,7 +85,13 @@ pub fn project(catalog: &Catalog, path: &Path) -> Project {
     }
     alternatives.retain(|s| Some(&s.ide_id) != preferred.as_ref().map(|p| &p.0));
 
+    let usage: Vec<_> = catalog.usage.iter().filter(|u| u.project.starts_with(path)).collect();
+    let ide_last = usage.iter().filter_map(|u| u.last_opened).max();
+    let git_last = std::fs::metadata(path.join(".git/index")).and_then(|m| m.modified()).ok();
+
     Project {
+        last_used: ide_last.max(git_last),
+        ide_uses: usage.len(),
         name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         path: path.to_path_buf(),
         status: ultira_git::status(path).ok(),

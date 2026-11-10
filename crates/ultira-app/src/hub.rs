@@ -25,6 +25,14 @@ pub enum View {
     Settings,
 }
 
+/// Project list order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectSort {
+    LastUsed,
+    MostUsed,
+    Name,
+}
+
 /// Which branches the ticket panel lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchTab {
@@ -46,6 +54,8 @@ pub struct Hub {
     pub(crate) visible: Vec<usize>,
     pub(crate) selected: Option<usize>,
     pub(crate) scanning: bool,
+    pub(crate) project_search: Entity<InputState>,
+    pub(crate) project_sort: ProjectSort,
 
     // Jira
     pub(crate) jira: Option<Arc<Jira>>,
@@ -97,9 +107,15 @@ impl Hub {
         let config = Config::load();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects, tickets, branches"));
         let comment = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this ticket"));
+        let project_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, path or branch"));
         let settings = SettingsForm::new(&config, window, cx);
         let subscriptions = vec![
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.apply_filter(cx);
+                }
+            }),
+            cx.subscribe_in(&project_search, window, |this, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.apply_filter(cx);
                 }
@@ -124,6 +140,8 @@ impl Hub {
             visible: Vec::new(),
             selected: None,
             scanning: false,
+            project_search,
+            project_sort: ProjectSort::LastUsed,
             jira: None,
             me: None,
             query: IssueQuery::Assigned,
@@ -225,6 +243,7 @@ impl Hub {
         let roots = self.roots.clone();
         self.background(cx, move || scan::scan(&roots), |this, (catalog, projects), cx| {
             let selected_path = this.selected_project().map(|p| p.path.clone());
+            crate::projects::set_ide_icons(&catalog);
             this.catalog = catalog;
             this.projects = projects;
             this.scanning = false;
@@ -243,19 +262,30 @@ impl Hub {
     }
 
     pub(crate) fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).value().to_lowercase();
+        let queries: Vec<String> = [self.search.read(cx).value().to_lowercase(), self.project_search.read(cx).value().to_lowercase()]
+            .into_iter()
+            .filter(|q| !q.trim().is_empty())
+            .collect();
         let key = self.context.as_ref().map(|c| c.key.clone());
         let mut visible: Vec<usize> = self
             .projects
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                query.is_empty()
-                    || p.name.to_lowercase().contains(&query)
-                    || p.status.as_ref().is_some_and(|s| s.branches.iter().any(|b| b.to_lowercase().contains(&query)))
+                queries.iter().all(|q| {
+                    p.name.to_lowercase().contains(q)
+                        || p.path.to_string_lossy().to_lowercase().contains(q)
+                        || p.status.as_ref().is_some_and(|s| s.branches.iter().any(|b| b.to_lowercase().contains(q)))
+                })
             })
             .map(|(i, _)| i)
             .collect();
+        let opens = |i: usize| self.config.open_counts.get(&self.projects[i].path.to_string_lossy().to_string()).copied().unwrap_or(0);
+        match self.project_sort {
+            ProjectSort::LastUsed => visible.sort_by_key(|&i| std::cmp::Reverse(self.projects[i].last_used)),
+            ProjectSort::MostUsed => visible.sort_by_key(|&i| std::cmp::Reverse((opens(i), self.projects[i].ide_uses, self.projects[i].last_used))),
+            ProjectSort::Name => visible.sort_by_key(|&i| self.projects[i].name.to_lowercase()),
+        }
         if let Some(key) = &key {
             // Stable sort: projects that already have a branch for the ticket float to the top.
             visible.sort_by_key(|&i| !self.projects[i].has_branch_for(key));
@@ -265,6 +295,19 @@ impl Hub {
             self.selected = self.visible.first().copied();
         }
         cx.notify();
+    }
+
+    pub(crate) fn set_project_sort(&mut self, sort: ProjectSort, cx: &mut Context<Self>) {
+        self.project_sort = sort;
+        self.apply_filter(cx);
+    }
+
+    /// Remembers that a project was opened through Ultira ("most used" sorting).
+    pub(crate) fn count_open(&mut self, path: &std::path::Path) {
+        let Some(project) = self.projects.iter().find(|p| path.starts_with(&p.path)) else { return };
+        let key = project.path.to_string_lossy().to_string();
+        *self.config.open_counts.entry(key).or_default() += 1;
+        self.config.save().ok();
     }
 
     pub(crate) fn selected_project(&self) -> Option<&Project> {

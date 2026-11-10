@@ -148,7 +148,13 @@ impl Hub {
         self.overview_loading = true;
         self.background(
             cx,
-            move || (forges.find(&Query::Mine, &repos), forges.find(&Query::Reviewing, &repos)),
+            move || {
+                let (mut mine, mut reviewing) = (forges.find(&Query::Mine, &repos), forges.find(&Query::Reviewing, &repos));
+                // Approvals, tasks and builds aren't in list responses; fetch them per PR.
+                forges.enrich(&mut mine);
+                forges.enrich(&mut reviewing);
+                (mine, reviewing)
+            },
             |this, (mine, reviewing), _| {
                 this.mine = mine;
                 this.reviewing = reviewing;
@@ -189,6 +195,7 @@ impl Hub {
                     }
                     found.sort();
                 }
+                forges.enrich(&mut found);
                 found
             },
             move |this, found, _| {
@@ -287,7 +294,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> impl IntoEle
         .filter(|s| !s.is_empty())
         .collect();
     ui::table_row(("pr", index), false)
-        .h(px(64.))
+        .py_2()
         .tooltip_text(format!("Open in {}", pr.provider.label()))
         .on_click(move |_, _, cx| cx.open_url(&url))
         .child(ui::icon_tile(pr_icon(pr.state), hex, 34.))
@@ -295,11 +302,13 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> impl IntoEle
             v_flex()
                 .flex_1()
                 .min_w_0()
+                .gap(px(2.))
                 .child(div().text_size(px(15.)).font_medium().text_color(c(TEXT)).truncate().child(pr.title.clone()))
-                .child(ui::faint(details.join("  ·  ")).truncate()),
+                .child(ui::faint(details.join("  ·  ")).truncate())
+                .child(pr_facts(pr)),
         )
         .when(wide, |el| {
-            el.child(h_flex().gap_1().children(pr.reviewers.iter().take(4).map(|r| {
+            el.child(h_flex().gap_1().children(pr.reviewers.iter().take(5).map(|r| {
                 let ring = match r.review {
                     Review::Approved => c(GREEN),
                     Review::ChangesRequested => c(RED),
@@ -307,9 +316,6 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> impl IntoEle
                 };
                 ui::avatar(&r.name, 26.).border_2().border_color(ring)
             })))
-        })
-        .when_some(pr.comments.filter(|n| *n > 0 && wide), |el, n| {
-            el.child(h_flex().gap_1().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(Icon::new(IconName::MessageSquare).xsmall()).child(n.to_string()))
         })
         .child(ui::pill(pr.state.label().to_lowercase(), hex))
 }
@@ -322,4 +328,52 @@ pub(crate) fn status_line(status: Option<&ForgeStatus>) -> impl IntoElement {
         None => (TEXT_FAINT, "Not connected".to_string()),
     };
     h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text)
+}
+
+/// "Daniel Terletzkiy" → "Daniel T." so several names fit on one line.
+fn short_name(name: &str) -> String {
+    let mut parts = name.split_whitespace();
+    match (parts.next(), parts.last()) {
+        (Some(first), Some(last)) => format!("{first} {}.", last.chars().next().unwrap_or_default()),
+        (Some(first), None) => first.to_string(),
+        _ => name.to_string(),
+    }
+}
+
+fn fact(icon: IconName, text: String, hex: u32) -> Div {
+    h_flex().flex_shrink_0().gap_1().text_size(px(12.)).text_color(c(hex)).child(Icon::new(icon).xsmall()).child(text)
+}
+
+/// Review verdicts, tasks, build and comments of a PR, as one line of small facts.
+pub(crate) fn pr_facts(pr: &PullRequest) -> Div {
+    use ultira_forge::BuildState;
+    let approvers: Vec<String> = pr.approvers().into_iter().map(short_name).collect();
+    let blockers: Vec<String> = pr.changes_requested_by().into_iter().map(short_name).collect();
+    let pending = pr.reviewers.len() - approvers.len() - blockers.len();
+    h_flex()
+        .gap_x_3()
+        .gap_y(px(2.))
+        .min_w_0()
+        .overflow_hidden()
+        .when(!approvers.is_empty(), |el| el.child(fact(IconName::CircleCheck, format!("Approved by {}", approvers.join(", ")), GREEN)))
+        .when(!blockers.is_empty(), |el| el.child(fact(IconName::CircleX, format!("Changes requested by {}", blockers.join(", ")), RED)))
+        .when(pending > 0, |el| {
+            el.child(fact(IconName::Clock, format!("{pending} review{} pending", if pending == 1 { "" } else { "s" }), TEXT_MUTED))
+        })
+        .when_some(pr.tasks, |el, t| {
+            el.child(if t.open == 0 {
+                fact(IconName::ListChecks, format!("{} tasks done", t.total), GREEN)
+            } else {
+                fact(IconName::ListTodo, format!("{} of {} tasks open", t.open, t.total), theme::AMBER)
+            })
+        })
+        .when_some(pr.build, |el, b| {
+            el.child(match b.state {
+                BuildState::Passed => fact(IconName::CircleCheck, format!("Build passed {}/{}", b.passed, b.total), GREEN),
+                BuildState::Failed => fact(IconName::CircleX, format!("Build failed {}/{}", b.passed, b.total), RED),
+                BuildState::Running => fact(IconName::LoaderCircle, format!("Build running {}/{}", b.passed, b.total), theme::AMBER),
+                BuildState::Stopped => fact(IconName::CircleSlash, "Build stopped".into(), TEXT_MUTED),
+            })
+        })
+        .when_some(pr.comments.filter(|n| *n > 0), |el, n| el.child(fact(IconName::MessageSquare, n.to_string(), TEXT_MUTED)))
 }

@@ -228,14 +228,21 @@ pub(crate) fn pr_icon(state: PrState) -> IconName {
 fn compact_pr(index: usize, pr: &PullRequest) -> impl IntoElement {
     let url = pr.url.clone();
     side_row(("side-pr", index))
+        .items_start()
+        .py_3()
         .on_click(move |_, _, cx| cx.open_url(&url))
         .child(ui::icon_tile(pr_icon(pr.state), pr_hex(pr.state), 30.))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
+                .gap(px(2.))
                 .child(div().text_size(px(14.)).text_color(c(TEXT)).truncate().child(pr.title.clone()))
-                .child(ui::faint(format!("#{} · {}", pr.number, pr.repo)).truncate()),
+                .child(ui::faint(match (&pr.source_branch, &pr.target_branch) {
+                    (Some(s), Some(t)) => format!("#{} · {s} → {t}", pr.number),
+                    _ => format!("#{} · {}", pr.number, pr.repo),
+                }).truncate())
+                .child(crate::pulls::pr_facts(pr).flex_wrap()),
         )
         .child(ui::pill(pr.state.label().to_lowercase(), pr_hex(pr.state)))
 }

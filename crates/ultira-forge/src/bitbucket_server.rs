@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, parallel};
+use crate::{Build, BuildState, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
 
 pub struct BitbucketServer {
     /// `https://bitbucket.example.com`, without trailing slash.
@@ -54,6 +54,37 @@ impl BitbucketServer {
         );
         parse_pr(&http::post(&self.agent, &url, &self.auth, &body)?)
             .ok_or_else(|| anyhow::anyhow!("unexpected response to create pull request"))
+    }
+
+    /// Adds reviewers' verdicts, open tasks and build status to `pr`.
+    pub fn enrich(&self, pr: &mut PullRequest) -> Result<()> {
+        let (project, repo) = pr.repo.split_once('/').unwrap_or_default();
+        let v = self.get(&format!(
+            "/rest/api/latest/projects/{}/repos/{}/pull-requests/{}",
+            encode(project),
+            encode(repo),
+            pr.number
+        ))?;
+        if let Some(full) = parse_pr(&v) {
+            pr.reviewers = full.reviewers;
+            pr.comments = full.comments.or(pr.comments);
+        }
+        let open = v["properties"]["openTaskCount"].as_u64().unwrap_or(0) as u32;
+        let resolved = v["properties"]["resolvedTaskCount"].as_u64().unwrap_or(0) as u32;
+        if open + resolved > 0 {
+            pr.tasks = Some(Tasks { open, total: open + resolved });
+        }
+        if let Some(commit) = v["fromRef"]["latestCommit"].as_str() {
+            let stats = self.get(&format!("/rest/build-status/1.0/commits/stats/{commit}"))?;
+            let n = |k: &str| stats[k].as_u64().unwrap_or(0) as usize;
+            pr.build = Build::combine(
+                std::iter::repeat_n(BuildState::Passed, n("successful"))
+                    .chain(std::iter::repeat_n(BuildState::Failed, n("failed")))
+                    .chain(std::iter::repeat_n(BuildState::Running, n("inProgress")))
+                    .chain(std::iter::repeat_n(BuildState::Stopped, n("cancelled") + n("unknown"))),
+            );
+        }
+        Ok(())
     }
 
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {
@@ -121,6 +152,8 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
             })
             .collect(),
         comments: v["properties"]["commentCount"].as_u64().map(|c| c as u32),
+        tasks: None,
+        build: None,
     })
 }
 

@@ -18,7 +18,23 @@ fn main() -> anyhow::Result<()> {
         .collect();
     for query in [Query::Mine, Query::Reviewing] {
         match cloud.find(&query, &repos) {
-            Ok(prs) => println!("{query:?}: {} open", prs.len()),
+            Ok(mut prs) => {
+                println!("{query:?}: {} open", prs.len());
+                for pr in prs.iter_mut().take(4) {
+                    match cloud.enrich(pr) {
+                        Ok(()) => println!(
+                            "  #{} approvals={} changes={} pending={} tasks={:?} build={:?}",
+                            pr.number,
+                            pr.approvers().len(),
+                            pr.changes_requested_by().len(),
+                            pr.reviewers.len() - pr.approvers().len() - pr.changes_requested_by().len(),
+                            pr.tasks.map(|t| (t.open, t.total)),
+                            pr.build.map(|b| (b.state, b.passed, b.total)),
+                        ),
+                        Err(err) => println!("  #{} enrich error: {err:#}", pr.number),
+                    }
+                }
+            }
             Err(err) => println!("{query:?} error: {err:#}"),
         }
     }

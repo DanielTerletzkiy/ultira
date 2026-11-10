@@ -185,6 +185,7 @@ mod tests {
             version: None,
             app_path: PathBuf::new(),
             launcher: None,
+            icon: None,
         }
     }
 

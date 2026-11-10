@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef};
+use crate::{Build, BuildState, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
 
 const API: &str = "https://api.github.com";
 
@@ -59,7 +59,54 @@ impl GitHub {
             updated: v["updated_at"].as_str().unwrap_or_default().into(),
             reviewers: Vec::new(),
             comments: Some(0),
+            tasks: None,
+            build: None,
         })
+    }
+
+    /// Adds branches, reviewers' verdicts and check-run results to `pr`.
+    pub fn enrich(&self, pr: &mut PullRequest) -> Result<()> {
+        let base = format!("{API}/repos/{}/pulls/{}", pr.repo, pr.number);
+        let v = http::get(&self.agent, &base, &self.auth)?;
+        pr.source_branch = v["head"]["ref"].as_str().map(str::to_string);
+        pr.target_branch = v["base"]["ref"].as_str().map(str::to_string);
+        let comments = v["comments"].as_u64().unwrap_or(0) + v["review_comments"].as_u64().unwrap_or(0);
+        pr.comments = Some(comments as u32);
+
+        // Latest verdict per reviewer, plus requested reviewers who haven't answered yet.
+        let reviews = http::get(&self.agent, &format!("{base}/reviews?per_page=100"), &self.auth)?;
+        let mut verdicts: Vec<Reviewer> = Vec::new();
+        for r in reviews.as_array().into_iter().flatten() {
+            let (Some(name), Some(state)) = (r["user"]["login"].as_str(), r["state"].as_str()) else { continue };
+            let review = match state {
+                "APPROVED" => Review::Approved,
+                "CHANGES_REQUESTED" => Review::ChangesRequested,
+                _ => continue,
+            };
+            verdicts.retain(|v| v.name != name);
+            verdicts.push(Reviewer { name: name.into(), review });
+        }
+        for r in v["requested_reviewers"].as_array().into_iter().flatten() {
+            if let Some(name) = r["login"].as_str()
+                && !verdicts.iter().any(|v| v.name == name)
+            {
+                verdicts.push(Reviewer { name: name.into(), review: Review::Pending });
+            }
+        }
+        pr.reviewers = verdicts;
+
+        if let Some(sha) = v["head"]["sha"].as_str() {
+            let checks = http::get(&self.agent, &format!("{API}/repos/{}/commits/{sha}/check-runs?per_page=100", pr.repo), &self.auth)?;
+            pr.build = Build::combine(checks["check_runs"].as_array().into_iter().flatten().map(|c| {
+                match (c["status"].as_str(), c["conclusion"].as_str()) {
+                    (Some("completed"), Some("success" | "neutral" | "skipped")) => BuildState::Passed,
+                    (Some("completed"), Some("cancelled")) => BuildState::Stopped,
+                    (Some("completed"), _) => BuildState::Failed,
+                    _ => BuildState::Running,
+                }
+            }));
+        }
+        Ok(())
     }
 
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {
@@ -110,6 +157,8 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
         updated: v["updated_at"].as_str().unwrap_or_default().into(),
         reviewers: Vec::new(),
         comments: v["comments"].as_u64().map(|c| c as u32),
+        tasks: None,
+        build: None,
     })
 }
 

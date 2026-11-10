@@ -481,6 +481,11 @@ pub(crate) fn type_hex(issue_type: &str) -> u32 {
     }
 }
 
+/// Same as [`ago`] for a filesystem/IDE timestamp.
+pub(crate) fn ago_time(time: std::time::SystemTime) -> String {
+    ago(&chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339())
+}
+
 /// "5m ago", "3h ago", "2d ago", or the date for anything older than a week.
 pub(crate) fn ago(iso: &str) -> String {
     let parsed = chrono::DateTime::parse_from_rfc3339(iso).or_else(|_| chrono::DateTime::parse_from_str(iso, "%Y-%m-%dT%H:%M:%S%.f%z"));

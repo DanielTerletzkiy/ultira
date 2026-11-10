@@ -135,6 +135,8 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
             })
             .collect(),
         comments: v["commentCount"].as_u64().map(|c| c as u32),
+        tasks: None,
+        build: None,
     })
 }
 

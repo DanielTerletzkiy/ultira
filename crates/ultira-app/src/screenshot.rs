@@ -159,6 +159,8 @@ fn demo_prs(key: &str) -> ultira_forge::Found {
         updated: updated.into(),
         reviewers: reviewers.into_iter().map(|(name, review)| Reviewer { name: name.into(), review }).collect(),
         comments: Some(n as u32 % 5),
+        tasks: None,
+        build: None,
     };
     let mut found = ultira_forge::Found::default();
     found.merge([
@@ -172,6 +174,14 @@ fn demo_prs(key: &str) -> ultira_forge::Found {
             vec![], "2025-11-10T12:00:00+01:00"),
     ]);
     found.sort();
+    use ultira_forge::{Build, BuildState, Tasks};
+    if let [a, b, c, ..] = found.pull_requests.as_mut_slice() {
+        a.tasks = Some(Tasks { open: 2, total: 5 });
+        a.build = Some(Build { state: BuildState::Passed, passed: 3, total: 3 });
+        b.build = Some(Build { state: BuildState::Failed, passed: 1, total: 3 });
+        c.tasks = Some(Tasks { open: 0, total: 4 });
+        c.build = Some(Build { state: BuildState::Passed, passed: 2, total: 2 });
+    }
     found
 }
 
@@ -190,6 +200,8 @@ fn demo_reviews() -> ultira_forge::Found {
         updated: updated.into(),
         reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending }],
         comments: Some(2),
+        tasks: None,
+        build: None,
     };
     let mut found = ultira_forge::Found::default();
     found.merge([

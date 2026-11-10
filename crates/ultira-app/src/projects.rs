@@ -10,7 +10,7 @@ use gpui_kit::*;
 use ultira_git::Checkout;
 use ultira_ide::{product_name, short_label};
 
-use crate::hub::Hub;
+use crate::hub::{Hub, ProjectSort};
 use crate::scan;
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, TEXT_FAINT, TEXT_MUTED, c};
@@ -20,8 +20,9 @@ const MAX_BRANCHES: usize = 30;
 
 impl Hub {
     pub(crate) fn open_in(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(ide) = self.catalog.ide(ide_id) else { return };
-        self.message = Some(match ultira_ide::open(ide, &path) {
+        let Some(ide) = self.catalog.ide(ide_id).cloned() else { return };
+        self.count_open(&path);
+        self.message = Some(match ultira_ide::open(&ide, &path) {
             Ok(()) => format!("Opening {} in {}", path.display(), ide.name).into(),
             Err(err) => format!("Could not open {}: {err:#}", ide.name).into(),
         });
@@ -74,7 +75,28 @@ impl Hub {
         let worktrees: usize = self.projects.iter().filter_map(|p| p.status.as_ref()).map(|s| s.worktrees.len().saturating_sub(1)).sum();
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
 
+        let sort = |id: &'static str, label: &'static str, value: ProjectSort| {
+            ui::segment(id, label, self.project_sort == value).on_click(cx.listener(move |this, _, _, cx| this.set_project_sort(value, cx)))
+        };
         let header = page_header("Projects", format!("{} repositories in {} folders · {} IDEs installed", self.projects.len(), self.roots.len(), self.catalog.installed.len()))
+            .child(
+                h_flex()
+                    .w(px(300.))
+                    .h(px(34.))
+                    .pl_3()
+                    .rounded(px(8.))
+                    .bg(c(theme::SURFACE))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .child(Icon::new(IconName::Search).small().text_color(c(TEXT_FAINT)))
+                    .child(div().flex_1().child(gpui_kit::component::input::Input::new(&self.project_search).small().appearance(false))),
+            )
+            .child(
+                ui::segmented()
+                    .child(sort("sort-recent", "Last used", ProjectSort::LastUsed))
+                    .child(sort("sort-most", "Most used", ProjectSort::MostUsed))
+                    .child(sort("sort-name", "Name", ProjectSort::Name)),
+            )
             .child(ui::icon_button("rescan", IconName::RefreshCw).tooltip_text("Rescan folders").on_click(cx.listener(|this, _, _, cx| this.rescan(cx))));
 
         let stats = h_flex()
@@ -102,7 +124,8 @@ impl Hub {
                     .child(ui::th("Project").flex_1())
                     .child(ui::th("Branch").w(px(220.)))
                     .child(ui::th("Changes").w(px(90.)))
-                    .child(ui::th("Opens in").w(px(150.))),
+                    .child(ui::th("Opens in").w(px(150.)))
+                    .child(ui::th("Last used").w(px(90.)).text_right()),
             )
             .child(
                 div().flex_1().min_h_0().child(
@@ -157,12 +180,20 @@ impl Hub {
                     .child(div().truncate().child(branch))
                     .when_some(ticket, |el, key| el.child(ui::pill(key, theme::accent()).text_size(px(12.)))),
             )
-            .child(h_flex().w(px(90.)).child(if dirty > 0 { ui::pill(format!("{dirty} files"), AMBER).into_any_element() } else { ui::faint("clean").into_any_element() }))
+            .child(h_flex().w(px(90.)).child(if dirty > 0 { ui::pill(if dirty == 1 { "1 file".to_string() } else { format!("{dirty} files") }, AMBER).into_any_element() } else { ui::faint("clean").into_any_element() }))
             .child(
                 h_flex().w(px(150.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match &ide {
                     Some(id) => el.child(ide_badge(Some(id), project.used_by.is_empty()).size(px(22.)).text_size(px(10.)).rounded(px(6.))).child(product_name(id).to_string()),
                     None => el.child("—"),
                 }),
+            )
+            .child(
+                div()
+                    .w(px(90.))
+                    .text_right()
+                    .text_size(px(13.))
+                    .text_color(c(TEXT_FAINT))
+                    .child(project.last_used.map(crate::tickets::ago_time).unwrap_or_else(|| "—".into())),
             )
     }
 
@@ -400,8 +431,23 @@ fn short_path(path: &Path, repo: &Path) -> String {
 
 /// A JetBrains-style product tile: two letters on the product's brand color.
 /// `suggested` tiles are drawn hollow because the IDE never opened the project.
+/// IDE id → extracted app icon, filled after each scan (see `set_ide_icons`).
+static IDE_ICONS: std::sync::RwLock<std::collections::BTreeMap<String, PathBuf>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+pub(crate) fn set_ide_icons(catalog: &ultira_ide::Catalog) {
+    if let Ok(mut icons) = IDE_ICONS.write() {
+        icons.clear();
+        icons.extend(catalog.installed.iter().filter_map(|ide| Some((ide.id.clone(), ide.icon.clone()?))));
+    }
+}
+
+/// The IDE's real app icon when available, otherwise a JetBrains-style letter tile.
+/// `suggested` (never opened there yet) shows the icon dimmed / the tile hollow.
 pub(crate) fn ide_badge(ide_id: Option<&String>, suggested: bool) -> Div {
     let base = div().size(px(32.)).flex_shrink_0().rounded(px(10.)).flex().items_center().justify_center();
+    if let Some(icon) = ide_id.and_then(|id| IDE_ICONS.read().ok()?.get(id).cloned()) {
+        return base.child(img(icon).size_full().when(suggested, |img| img.opacity(0.45)));
+    }
     let base = base.text_size(px(12.)).font_bold();
     let Some(id) = ide_id else {
         return base.border_1().border_color(c(BORDER)).text_color(c(TEXT_MUTED)).child("?");

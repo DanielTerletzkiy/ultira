@@ -71,6 +71,7 @@ fn toolbox_ides() -> Vec<Ide> {
                 version: t.display_version,
                 launcher: t.launch_command.filter(|c| !c.is_empty()).map(PathBuf::from),
                 app_path: t.install_location,
+                icon: None,
             })
         })
         .filter(|i| i.app_path.exists())
@@ -108,7 +109,7 @@ fn standalone_ides() -> Vec<Ide> {
             which(exe).map(|p| (p.clone(), Some(p)))
         };
         if let Some((app_path, launcher)) = location {
-            found.push(Ide { id: id.into(), name: name.into(), family, version: None, app_path, launcher });
+            found.push(Ide { id: id.into(), name: name.into(), family, version: None, app_path, launcher, icon: None });
         }
     }
     found

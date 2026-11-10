@@ -7,13 +7,18 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, parallel};
+use crate::{Build, BuildState, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
 
 const API: &str = "https://api.bitbucket.org/2.0";
 const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,\
 values.source.branch.name,values.destination.branch.name,values.destination.repository.full_name,\
 values.links.html.href,values.updated_on,values.comment_count,values.participants.role,\
 values.participants.approved,values.participants.state,values.participants.user.display_name";
+
+/// The same fields for a single pull request (no `values.` prefix).
+const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,source.branch.name,destination.branch.name,\
+destination.repository.full_name,links.html.href,updated_on,comment_count,participants.role,participants.approved,\
+participants.state,participants.user.display_name";
 
 pub struct BitbucketCloud {
     auth: String,
@@ -79,6 +84,33 @@ impl BitbucketCloud {
         });
         let url = format!("{API}/repositories/{}/{}/pullrequests", repo.owner, repo.name);
         parse_pr(&http::post(&self.agent, &url, &self.auth, &body)?).context("unexpected response to create pull request")
+    }
+
+    /// Adds reviewers' verdicts, open tasks and build status to `pr`.
+    pub fn enrich(&self, pr: &mut PullRequest) -> Result<()> {
+        let base = format!("{API}/repositories/{}/pullrequests/{}", pr.repo, pr.number);
+        if let Some(full) = parse_pr(&self.get(&format!("{base}?fields={DETAIL_FIELDS}"))?) {
+            pr.reviewers = full.reviewers;
+            pr.comments = full.comments.or(pr.comments);
+            pr.source_branch = full.source_branch.or(pr.source_branch.take());
+            pr.target_branch = full.target_branch.or(pr.target_branch.take());
+        }
+        let tasks = self.get(&format!("{base}/tasks?pagelen=100&fields=values.state"))?;
+        let states: Vec<&str> = tasks["values"].as_array().into_iter().flatten().filter_map(|t| t["state"].as_str()).collect();
+        if !states.is_empty() {
+            let open = states.iter().filter(|s| **s == "UNRESOLVED").count() as u32;
+            pr.tasks = Some(Tasks { open, total: states.len() as u32 });
+        }
+        let statuses = self.get(&format!("{base}/statuses?pagelen=50&fields=values.state"))?;
+        pr.build = Build::combine(statuses["values"].as_array().into_iter().flatten().filter_map(|s| {
+            Some(match s["state"].as_str()? {
+                "SUCCESSFUL" => BuildState::Passed,
+                "FAILED" => BuildState::Failed,
+                "INPROGRESS" => BuildState::Running,
+                _ => BuildState::Stopped,
+            })
+        }));
+        Ok(())
     }
 
     /// Follows `next` links (capped) so long lists aren't cut at one page.
@@ -148,6 +180,8 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
             })
             .collect(),
         comments: v["comment_count"].as_u64().map(|c| c as u32),
+        tasks: None,
+        build: None,
     })
 }
 

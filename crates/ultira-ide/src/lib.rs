@@ -2,6 +2,7 @@
 //! should open a project nobody has opened yet.
 
 mod detect;
+mod icon;
 mod suggest;
 
 use std::collections::HashMap;
@@ -32,6 +33,8 @@ pub struct Ide {
     pub app_path: PathBuf,
     /// Executable that accepts a project path; used outside macOS.
     pub launcher: Option<PathBuf>,
+    /// The app's own icon as a cached PNG (macOS), when it could be extracted.
+    pub icon: Option<PathBuf>,
 }
 
 /// One "IDE X opened project Y" record from an IDE's own recent-projects store.
@@ -55,7 +58,11 @@ impl Catalog {
     pub fn load() -> Self {
         let mut usage = detect::jetbrains_usage();
         usage.extend(detect::vscode_like_usage());
-        Catalog::new(detect::installed(), usage)
+        let mut installed = detect::installed();
+        for ide in &mut installed {
+            ide.icon = icon::png(ide);
+        }
+        Catalog::new(installed, usage)
     }
 
     pub fn new(installed: Vec<Ide>, usage: Vec<Usage>) -> Self {

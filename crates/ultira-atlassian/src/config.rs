@@ -24,6 +24,9 @@ pub struct Config {
     /// Accent colour as `#rrggbb`; `None` uses the default.
     #[serde(default)]
     pub accent: Option<String>,
+    /// How often each project (by path) was opened through Ultira, for "most used" sorting.
+    #[serde(default)]
+    pub open_counts: std::collections::BTreeMap<String, u32>,
 }
 
 impl Default for Config {
@@ -35,6 +38,7 @@ impl Default for Config {
             bitbucket_server_url: None,
             github_use_gh: true,
             accent: None,
+            open_counts: Default::default(),
         }
     }
 }

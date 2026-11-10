@@ -69,6 +69,62 @@ pub struct PullRequest {
     pub updated: String,
     pub reviewers: Vec<Reviewer>,
     pub comments: Option<u32>,
+    /// Open / total review tasks (Bitbucket only).
+    pub tasks: Option<Tasks>,
+    /// Combined CI result for the source commit.
+    pub build: Option<Build>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Tasks {
+    pub open: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildState {
+    Passed,
+    Failed,
+    Running,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Build {
+    pub state: BuildState,
+    pub passed: u32,
+    pub total: u32,
+}
+
+impl Build {
+    /// Folds individual check results into one: any failure fails, anything running is running.
+    pub fn combine(states: impl IntoIterator<Item = BuildState>) -> Option<Build> {
+        let states: Vec<BuildState> = states.into_iter().collect();
+        if states.is_empty() {
+            return None;
+        }
+        let passed = states.iter().filter(|s| **s == BuildState::Passed).count() as u32;
+        let state = if states.contains(&BuildState::Failed) {
+            BuildState::Failed
+        } else if states.contains(&BuildState::Running) {
+            BuildState::Running
+        } else if states.contains(&BuildState::Stopped) {
+            BuildState::Stopped
+        } else {
+            BuildState::Passed
+        };
+        Some(Build { state, passed, total: states.len() as u32 })
+    }
+}
+
+impl PullRequest {
+    pub fn approvers(&self) -> Vec<&str> {
+        self.reviewers.iter().filter(|r| r.review == Review::Approved).map(|r| r.name.as_str()).collect()
+    }
+
+    pub fn changes_requested_by(&self) -> Vec<&str> {
+        self.reviewers.iter().filter(|r| r.review == Review::ChangesRequested).map(|r| r.name.as_str()).collect()
+    }
 }
 
 impl PullRequest {
@@ -159,6 +215,27 @@ impl Forges {
             Provider::GitHub => self.github.as_ref().map(|c| c.create(repo, pr)),
         }
         .unwrap_or_else(|| anyhow::bail!("{} is not connected — connect it in Settings", repo.provider.label()))
+    }
+
+    /// Fills in reviewers' verdicts, tasks and build status for up to 60 PRs, in parallel.
+    /// A PR whose details can't be fetched keeps the data it already had.
+    pub fn enrich(&self, found: &mut Found) {
+        let n = found.pull_requests.len().min(60);
+        let chunk = n.div_ceil(8).max(1);
+        std::thread::scope(|s| {
+            for part in found.pull_requests[..n].chunks_mut(chunk) {
+                s.spawn(move || {
+                    for pr in part {
+                        // Best effort: on failure the PR simply keeps its list data.
+                        let _ = match pr.provider {
+                            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.enrich(pr)),
+                            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.enrich(pr)),
+                            Provider::GitHub => self.github.as_ref().map(|c| c.enrich(pr)),
+                        };
+                    }
+                });
+            }
+        });
     }
 
     pub fn supports(&self, provider: Provider) -> bool {
@@ -262,6 +339,8 @@ mod tests {
             updated: updated.into(),
             reviewers: vec![],
             comments: None,
+            tasks: None,
+            build: None,
         }
     }
 
@@ -284,6 +363,15 @@ mod tests {
         found.sort();
         assert_eq!(found.pull_requests.len(), 2);
         assert_eq!(found.pull_requests[0].state, PrState::Open);
+    }
+
+    #[test]
+    fn combines_build_states() {
+        use BuildState::*;
+        assert_eq!(Build::combine([]), None);
+        assert_eq!(Build::combine([Passed, Passed]), Some(Build { state: Passed, passed: 2, total: 2 }));
+        assert_eq!(Build::combine([Passed, Running]).unwrap().state, Running);
+        assert_eq!(Build::combine([Running, Failed, Passed]).unwrap(), Build { state: Failed, passed: 1, total: 3 });
     }
 
     #[test]
