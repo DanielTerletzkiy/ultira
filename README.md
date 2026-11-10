@@ -49,6 +49,20 @@ hub for all your local projects, wired into Jira and Bitbucket. Rust + [GPUI](ht
   Bitbucket Server or GitHub (or the provider's form in the browser). Needs write scope on the token.
 - **Appearance**: accent colour presets or any hex colour (lime by default), saved in the config file.
 
+## Notifications
+
+Ultira checks every 3 minutes and sends a native notification for new tickets assigned to you, review
+requests, approvals, requested changes, failing/fixed builds, merges, declines and new comments. Clicking a
+ticket notification opens it in Ultira; PR notifications open the PR, with a button to show its ticket.
+Toggle them in Settings → Appearance.
+
+macOS only delivers notifications to apps started from a bundle, so build one:
+
+```bash
+scripts/bundle-macos.sh            # → target/release/Ultira.app
+scripts/bundle-macos.sh --install  # also copies it to ~/Applications
+```
+
 ## Run
 
 ```bash

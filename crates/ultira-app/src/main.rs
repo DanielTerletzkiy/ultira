@@ -3,6 +3,7 @@ mod details;
 mod dialog;
 mod home;
 mod hub;
+mod notify;
 mod projects;
 mod pulls;
 mod scan;
@@ -11,6 +12,7 @@ mod shell;
 mod theme;
 mod tickets;
 mod ui;
+mod watch;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 

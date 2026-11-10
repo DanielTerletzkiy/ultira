@@ -341,6 +341,34 @@ impl Hub {
                         this.apply_accent(crate::theme::DEFAULT_ACCENT, window, cx)
                     }))),
             )
+            .child(ui::label("Notifications"))
+            .child(
+                h_flex()
+                    .id("toggle-notifications")
+                    .gap_3()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.notifications = !this.config.notifications;
+                        this.save_config();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .h(px(24.))
+                            .rounded_full()
+                            .p(px(3.))
+                            .bg(if self.config.notifications { c(GREEN) } else { c(0x4e5058) })
+                            .flex()
+                            .when(self.config.notifications, |el| el.justify_end())
+                            .child(div().size(px(18.)).rounded_full().bg(c(TEXT))),
+                    )
+                    .child(
+                        v_flex()
+                            .child(div().text_size(px(15.)).font_medium().child("System notifications"))
+                            .child(ui::faint("New tickets assigned to you, review requests, approvals, requested changes, builds, merges and comments. Checked every 3 minutes; clicking one opens it. Needs Ultira.app (scripts/bundle-macos.sh).")),
+                    ),
+            )
             .child(ui::label("Preview"))
             .child(
                 h_flex()

@@ -93,6 +93,8 @@ pub struct Hub {
     /// Identifies the latest lookup, so slower stale ones are dropped.
     pub(crate) prs_request: String,
     pub(crate) pr_dialog: Option<PrDialog>,
+    /// What the last background check saw; notifications report the difference.
+    pub(crate) watch: Option<crate::watch::Snapshot>,
 
     pub(crate) settings: SettingsForm,
     pub(crate) settings_section: SettingsSection,
@@ -170,6 +172,7 @@ impl Hub {
             overview_loading: false,
             prs_request: String::new(),
             pr_dialog: None,
+            watch: None,
             settings,
             settings_section: SettingsSection::Jira,
             #[cfg(feature = "screenshot")]
@@ -182,7 +185,7 @@ impl Hub {
             hub.connect_saved(cx);
         }
         hub.connect_forges(cx);
-        hub.start_polling(cx);
+        hub.start_notifications(cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, window, cx);
         hub
@@ -205,30 +208,6 @@ impl Hub {
         })
         .detach();
         cx.notify();
-    }
-
-    /// Keeps tickets and PRs fresh while the window is open, so nothing slips by unnoticed.
-    fn start_polling(&mut self, cx: &mut Context<Self>) {
-        if crate::pulls::demo_mode() {
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(5 * 60)).await;
-                let alive = this
-                    .update(cx, |this, cx| {
-                        if this.jira.is_some() {
-                            this.load_issues(cx);
-                        }
-                        this.load_pr_overview(cx);
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn set_message(&mut self, message: impl Into<SharedString>) {

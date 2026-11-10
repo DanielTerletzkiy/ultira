@@ -27,6 +27,9 @@ pub struct Config {
     /// How often each project (by path) was opened through Ultira, for "most used" sorting.
     #[serde(default)]
     pub open_counts: std::collections::BTreeMap<String, u32>,
+    /// Native notifications for new assignments and PR changes.
+    #[serde(default = "yes")]
+    pub notifications: bool,
 }
 
 impl Default for Config {
@@ -39,6 +42,7 @@ impl Default for Config {
             github_use_gh: true,
             accent: None,
             open_counts: Default::default(),
+            notifications: true,
         }
     }
 }

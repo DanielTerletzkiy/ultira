@@ -100,7 +100,7 @@ impl Hub {
     }
 
     /// Remotes of the scanned projects; with `issue_key`, only projects that have a branch for it.
-    fn repos(&self, issue_key: Option<&str>) -> Vec<RepoRef> {
+    pub(crate) fn repos(&self, issue_key: Option<&str>) -> Vec<RepoRef> {
         let server_host = self.forges.bitbucket_server.as_ref().map(|s| s.host().to_string());
         let mut repos: Vec<RepoRef> = self
             .projects
@@ -155,10 +155,14 @@ impl Hub {
                 forges.enrich(&mut reviewing);
                 (mine, reviewing)
             },
-            |this, (mine, reviewing), _| {
+            |this, (mine, reviewing), cx| {
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.overview_loading = false;
+                // The first full load is the baseline later checks are compared with.
+                if this.watch.is_none() {
+                    this.check_for_changes(cx);
+                }
             },
         );
     }
