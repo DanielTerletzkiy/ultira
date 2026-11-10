@@ -113,6 +113,7 @@ pub struct Hub {
     pub(crate) notified: crate::watch::Ledger,
     /// Your names on the PR providers (plus Jira's), to tell your own activity apart.
     pub(crate) my_names: Vec<String>,
+    pub(crate) mcp_bridge: crate::mcp::Bridge,
     /// Running AI agents, refreshed live (see `agents.rs`).
     pub(crate) agents: Vec<ultira_agents::Agent>,
     pub(crate) agent_sources: Arc<ultira_agents::Agents>,
@@ -222,6 +223,7 @@ impl Hub {
             history: Default::default(),
             notified: crate::watch::Ledger::load(),
             my_names: Vec::new(),
+            mcp_bridge: crate::mcp::Bridge::Off,
             agents: Vec::new(),
             agent_sources: Arc::new(ultira_agents::Agents::detect()),
             agent_watch: None,
@@ -242,6 +244,7 @@ impl Hub {
         hub.connect_forges(cx);
         hub.start_notifications(cx);
         hub.start_agents(cx);
+        hub.start_mcp(cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, window, cx);
         hub

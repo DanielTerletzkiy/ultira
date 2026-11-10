@@ -19,6 +19,25 @@ use crate::tickets::ago;
 use crate::ui::{self, TooltipText};
 
 
+/// Every PR for a ticket: a search of repos with a branch for it, your own PRs for it in any
+/// state (merged ones lose their branch), and Jira's development panel; with details.
+pub(crate) fn find_ticket_prs(jira: Option<&ultira_atlassian::Jira>, forges: &Forges, issue_id: &str, key: &str, repos: &[RepoRef], all_repos: &[RepoRef]) -> Found {
+    let mut found = forges.find(&Query::Issue(key.to_string()), repos);
+    let mine = forges.find(&Query::MineFor(key.to_string()), all_repos);
+    found.merge(mine.pull_requests);
+    found.errors.extend(mine.errors);
+    if let Some(jira) = jira {
+        for app in dev_status::APPLICATION_TYPES {
+            if let Ok(response) = jira.get_json(&dev_status::path(issue_id, app)) {
+                found.merge(dev_status::parse(&response));
+            }
+        }
+    }
+    found.sort();
+    forges.enrich(&mut found);
+    found
+}
+
 /// Quick filters over the PR list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrFilter {
@@ -241,23 +260,7 @@ impl Hub {
         self.prs_loading = true;
         self.background(
             cx,
-            move || {
-                let mut found = forges.find(&Query::Issue(key.clone()), &repos);
-                // Merged PRs lose their branch, and with it the repo above; find yours regardless.
-                let mine = forges.find(&Query::MineFor(key), &all_repos);
-                found.merge(mine.pull_requests);
-                found.errors.extend(mine.errors);
-                if let Some(jira) = jira {
-                    for app in dev_status::APPLICATION_TYPES {
-                        if let Ok(response) = jira.get_json(&dev_status::path(&id, app)) {
-                            found.merge(dev_status::parse(&response));
-                        }
-                    }
-                    found.sort();
-                }
-                forges.enrich(&mut found);
-                found
-            },
+            move || find_ticket_prs(jira.as_deref(), &forges, &id, &key, &repos, &all_repos),
             move |this, found, cx| {
                 if this.prs_request == request {
                     this.prs = found;

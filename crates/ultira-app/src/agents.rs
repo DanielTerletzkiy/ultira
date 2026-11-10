@@ -471,6 +471,34 @@ impl Hub {
             .child(ui::faint(
                 "A working agent that hasn't written anything for this long is marked stalled, and so is one left idle for a day on uncommitted changes. Agents waiting for an answer or a permission count as needing you right away. Ended sessions stay listed as Done for a day with what they left behind.",
             ))
+            .child(ui::label("Let agents use Ultira (MCP)"))
+            .child(ui::muted(match &self.mcp_bridge {
+                crate::mcp::Bridge::Listening => "Running — agents registered below can read your tickets, pull requests, projects and agents, and comment, move tickets or open PRs when you ask them to.".to_string(),
+                crate::mcp::Bridge::Elsewhere => "Another Ultira window already serves agents.".to_string(),
+                crate::mcp::Bridge::Failed(err) => format!("Couldn't start: {err}"),
+                crate::mcp::Bridge::Off => "Off in this build.".to_string(),
+            }))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(c(crate::theme::SURFACE))
+                    .font_family("JetBrains Mono")
+                    .text_size(px(12.))
+                    .child(crate::mcp::claude_add_command()),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(ui::accent_button("mcp-add-claude", Some(IconName::Plus), "Add to Claude Code").on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))))
+                    .child(ui::outline_button("mcp-copy", Some(IconName::Copy), "Copy command").on_click(cx.listener(|this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(crate::mcp::claude_add_command()));
+                        this.set_message("Copied".to_string());
+                        cx.notify();
+                    }))),
+            )
+            .child(ui::faint("Registers Ultira for all your Claude Code sessions (CLI and desktop app). Tool calls go to this running app — agents get no credentials of their own."))
             .child(ui::label("Notify me"))
             .child(h_flex().child(notify))
             .child(ui::faint(

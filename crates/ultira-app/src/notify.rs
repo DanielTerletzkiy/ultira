@@ -124,6 +124,11 @@ impl Hub {
         self.refresh_open_ticket(full, cx);
     }
 
+    /// Re-reads the open ticket now (after an agent commented or moved it).
+    pub(crate) fn refresh_open_ticket_now(&mut self, cx: &mut Context<Self>) {
+        self.refresh_open_ticket(false, cx);
+    }
+
     /// Re-reads the open ticket (status, description, comments) without flicker; on full ticks
     /// also its pull requests, branches and commits.
     fn refresh_open_ticket(&mut self, full: bool, cx: &mut Context<Self>) {

@@ -26,8 +26,11 @@ projects and running AI agents. Use it to read the ticket you are working on (ge
 their review/build state, and to comment or move the ticket when asked. The pinned ticket (current_context) is what \
 the developer is working on right now.";
 
-/// Where the running app listens.
+/// Where the running app listens (`ULTIRA_MCP_SOCKET` overrides it, for tests).
 pub fn socket_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("ULTIRA_MCP_SOCKET") {
+        return PathBuf::from(path);
+    }
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("ultira/mcp.sock")
 }
 

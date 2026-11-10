@@ -7,6 +7,7 @@ mod cleanup;
 mod details;
 mod dialog;
 mod gitwatch;
+mod mcp;
 mod home;
 mod hub;
 mod nav;
@@ -40,6 +41,15 @@ fn window_size() -> Size<Pixels> {
 }
 
 fn main() {
+    // `ultira mcp`: the MCP server agents start (stdio), bridging to the running app.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        let backend = ultira_mcp::SocketBackend { path: ultira_mcp::socket_path() };
+        if let Err(err) = ultira_mcp::serve_stdio(&backend) {
+            eprintln!("ultira mcp: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let accent = ultira_atlassian::Config::load().accent.as_deref().and_then(theme::parse_hex).unwrap_or(theme::DEFAULT_ACCENT);

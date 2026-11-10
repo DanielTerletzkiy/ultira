@@ -1,0 +1,423 @@
+//! The app side of the MCP bridge: a private Unix socket (`ultira_mcp::socket_path`, mode 0600)
+//! that `ultira mcp` forwards agents' tool calls to. Calls are answered from Ultira's live state
+//! and existing connections — agents never touch the keychain, and Jira/Bitbucket see no extra
+//! logins. Socket threads hand each call to the UI thread and wait for the answer.
+
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+
+use gpui_kit::*;
+use serde_json::Value;
+use ultira_atlassian::IssueQuery;
+use ultira_forge::{NewPullRequest, PullRequest, RepoRef};
+
+use crate::brief;
+use crate::hub::Hub;
+
+const POLL: Duration = Duration::from_millis(100);
+/// Long enough for a ticket's PR lookup across providers.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
+
+type Reply = Sender<Result<String, String>>;
+
+pub(crate) struct McpCall {
+    tool: String,
+    args: Value,
+    reply: Reply,
+}
+
+/// Whether the bridge is up, for Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Bridge {
+    Off,
+    Listening,
+    /// Another Ultira already serves the socket.
+    Elsewhere,
+    Failed(String),
+}
+
+impl Hub {
+    pub(crate) fn start_mcp(&mut self, cx: &mut Context<Self>) {
+        // Demo/screenshot runs stay off the real socket unless a test points them elsewhere.
+        if crate::pulls::demo_mode() && std::env::var_os("ULTIRA_MCP_SOCKET").is_none() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel::<McpCall>();
+        self.mcp_bridge = match listen(tx) {
+            Ok(bridge) => bridge,
+            Err(err) => Bridge::Failed(err),
+        };
+        if self.mcp_bridge != Bridge::Listening {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let calls: Vec<McpCall> = rx.try_iter().collect();
+                if calls.is_empty() {
+                    continue;
+                }
+                let alive = this.update(cx, |this, cx| {
+                    for call in calls {
+                        this.answer_mcp(call, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn answer_mcp(&mut self, call: McpCall, cx: &mut Context<Self>) {
+        let McpCall { tool, args, reply } = call;
+        let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        match tool.as_str() {
+            "current_context" => {
+                let _ = reply.send(Ok(self.mcp_context()));
+            }
+            "get_ticket" => {
+                let (Some(jira), Some(key)) = (self.jira.clone(), text("key").map(|k| k.to_uppercase())) else {
+                    let _ = reply.send(Err(no_jira(&self.jira)));
+                    return;
+                };
+                let prs: Vec<PullRequest> = self.prs_mentioning(&key).into_iter().cloned().collect();
+                self.background(
+                    cx,
+                    move || {
+                        let issue = jira.issue(&key).map_err(|e| format!("{e:#}"))?;
+                        let prs: Vec<&PullRequest> = prs.iter().collect();
+                        Ok(brief::ticket_brief(&issue, &prs, None))
+                    },
+                    move |_, result, _| {
+                        let _ = reply.send(result);
+                    },
+                );
+            }
+            "search_tickets" => {
+                let Some(jira) = self.jira.clone() else {
+                    let _ = reply.send(Err(no_jira(&self.jira)));
+                    return;
+                };
+                let jql = text("jql").unwrap_or_else(|| {
+                    let view = text("view").unwrap_or_default().to_lowercase();
+                    IssueQuery::ALL.into_iter().find(|q| q.label().to_lowercase() == view).unwrap_or(IssueQuery::Assigned).jql().to_string()
+                });
+                let filter = text("text").map(|t| t.to_lowercase());
+                self.background(
+                    cx,
+                    move || {
+                        let issues = jira.search(&jql, 50).map_err(|e| format!("{e:#}"))?;
+                        let lines: Vec<String> = issues
+                            .iter()
+                            .filter(|i| filter.as_ref().is_none_or(|f| i.key.to_lowercase().contains(f) || i.summary.to_lowercase().contains(f)))
+                            .map(|i| format!("- {} [{}] ({}) {}", i.key, i.status.name, i.priority.as_deref().unwrap_or("no priority"), i.summary))
+                            .collect();
+                        Ok(if lines.is_empty() { "No tickets match.".into() } else { lines.join("\n") })
+                    },
+                    move |_, result, _| {
+                        let _ = reply.send(result);
+                    },
+                );
+            }
+            "ticket_prs" => {
+                let Some(key) = text("key").map(|k| k.to_uppercase()) else {
+                    let _ = reply.send(Err("Missing `key`.".into()));
+                    return;
+                };
+                let (jira, forges) = (self.jira.clone(), self.forges.clone());
+                let (repos, all_repos) = (self.repos(Some(&key)), self.repos(None));
+                self.background(
+                    cx,
+                    move || {
+                        // The development panel needs the numeric id.
+                        let id = jira.as_ref().and_then(|j| j.issue(&key).ok()).map(|i| i.id).unwrap_or_default();
+                        let found = crate::pulls::find_ticket_prs(jira.as_deref(), &forges, &id, &key, &repos, &all_repos);
+                        Ok(pr_list(&found.pull_requests.iter().collect::<Vec<_>>(), &found.errors, &format!("No pull requests found for {key}.")))
+                    },
+                    move |_, result, _| {
+                        let _ = reply.send(result);
+                    },
+                );
+            }
+            "my_prs" => {
+                let prs: Vec<&PullRequest> = self.mine.pull_requests.iter().filter(|p| p.state.is_open()).collect();
+                let _ = reply.send(Ok(pr_list(&prs, &self.mine.errors, "No open pull requests of yours.")));
+            }
+            "review_queue" => {
+                let prs: Vec<&PullRequest> = self.reviewing.pull_requests.iter().collect();
+                let _ = reply.send(Ok(pr_list(&prs, &self.reviewing.errors, "Nothing is waiting for your review.")));
+            }
+            "list_projects" => {
+                let filter = text("text").map(|t| t.to_lowercase());
+                let lines: Vec<String> = self
+                    .projects
+                    .iter()
+                    .filter(|p| filter.as_ref().is_none_or(|f| p.name.to_lowercase().contains(f) || p.path.to_string_lossy().to_lowercase().contains(f)))
+                    .map(|p| {
+                        let mut line = format!("- {} — {}", p.name, p.path.display());
+                        if let Some(s) = &p.status {
+                            line.push_str(&format!(" · branch {}", s.branch.as_deref().unwrap_or("detached")));
+                            if s.dirty_files > 0 {
+                                line.push_str(&format!(" · {} uncommitted", s.dirty_files));
+                            }
+                            for wt in s.worktrees.iter().filter(|w| !w.is_main) {
+                                line.push_str(&format!("\n  - worktree {} ({})", wt.path.display(), wt.branch.as_deref().unwrap_or("detached")));
+                            }
+                        }
+                        line
+                    })
+                    .collect();
+                let _ = reply.send(Ok(if lines.is_empty() { "No projects match.".into() } else { lines.join("\n") }));
+            }
+            "list_agents" => {
+                let lines: Vec<String> = self
+                    .agents
+                    .iter()
+                    .map(|a| {
+                        let left = crate::agents::outcome(a).map(|(t, _)| format!(" · {t}")).unwrap_or_default();
+                        let ticket = a.issue_key().map(|k| format!(" · {k}")).unwrap_or_default();
+                        format!("- {} [{}] {} — {}{}{}", a.tool.name(), a.state.label(), a.title(), a.cwd.display(), ticket, left)
+                    })
+                    .collect();
+                let _ = reply.send(Ok(if lines.is_empty() { "No agents running.".into() } else { lines.join("\n") }));
+            }
+            "comment_on_ticket" => {
+                let (Some(jira), Some(key), Some(body)) = (self.jira.clone(), text("key").map(|k| k.to_uppercase()), text("text")) else {
+                    let _ = reply.send(Err("Needs Jira, `key` and `text`.".into()));
+                    return;
+                };
+                self.background(
+                    cx,
+                    move || jira.add_comment(&key, &body).map(|_| format!("Commented on {key}.")).map_err(|e| format!("{e:#}")),
+                    move |this, result, cx| {
+                        if result.is_ok() {
+                            this.refresh_open_ticket_now(cx);
+                        }
+                        let _ = reply.send(result);
+                    },
+                );
+            }
+            "transition_ticket" => {
+                let (Some(jira), Some(key)) = (self.jira.clone(), text("key").map(|k| k.to_uppercase())) else {
+                    let _ = reply.send(Err(no_jira(&self.jira)));
+                    return;
+                };
+                let to = text("to").map(|t| t.to_lowercase());
+                self.background(
+                    cx,
+                    move || {
+                        let transitions = jira.transitions(&key).map_err(|e| format!("{e:#}"))?;
+                        let names = || transitions.iter().map(|t| format!("\"{}\" → {}", t.name, t.to.name)).collect::<Vec<_>>().join(", ");
+                        let Some(to) = to else { return Ok(format!("Available transitions for {key}: {}", names())) };
+                        let pick = transitions.iter().find(|t| t.to.name.to_lowercase() == to || t.name.to_lowercase() == to);
+                        let Some(t) = pick else { return Err(format!("No transition to \"{to}\". Available: {}", names())) };
+                        jira.transition(&key, &t.id).map_err(|e| format!("{e:#}"))?;
+                        Ok(format!("{key} moved to {}.", t.to.name))
+                    },
+                    move |this, result, cx| {
+                        if result.is_ok() {
+                            this.refresh_open_ticket_now(cx);
+                            if this.jira.is_some() {
+                                this.load_issues(cx);
+                            }
+                        }
+                        let _ = reply.send(result);
+                    },
+                );
+            }
+            "create_pull_request" => self.mcp_create_pr(&args, reply, cx),
+            other => {
+                let _ = reply.send(Err(format!("Unknown tool {other}")));
+            }
+        }
+    }
+
+    fn mcp_context(&self) -> String {
+        let mut out = String::new();
+        match &self.context {
+            Some(ctx) => {
+                out.push_str(&format!("Working on {} [{}]: {}\n", ctx.key, ctx.status.name, ctx.summary));
+                let prs = self.prs_mentioning(&ctx.key);
+                if !prs.is_empty() {
+                    out.push_str("Pull requests:\n");
+                    for pr in prs {
+                        out.push_str(&brief::pr_line(pr));
+                        out.push('\n');
+                    }
+                }
+                let agents = self.agents_for_ticket(&ctx.key);
+                if !agents.is_empty() {
+                    out.push_str(&format!("Agents on it: {}\n", agents.iter().map(|a| format!("{} ({})", a.title(), a.state.label())).collect::<Vec<_>>().join(", ")));
+                }
+            }
+            None => out.push_str("No ticket pinned as current work.\n"),
+        }
+        if let Some(issue) = self.current_issue().filter(|i| self.context.as_ref().is_none_or(|c| c.key != i.summary.key)) {
+            out.push_str(&format!("Open in Ultira: {} [{}]: {}\n", issue.summary.key, issue.summary.status.name, issue.summary.summary));
+        }
+        out.trim_end().to_string()
+    }
+
+    fn mcp_create_pr(&mut self, args: &Value, reply: Reply, cx: &mut Context<Self>) {
+        let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let wanted = text("project").unwrap_or_default();
+        let Some(project) = self.projects.iter().find(|p| p.path.to_string_lossy() == wanted || p.name == wanted) else {
+            let _ = reply.send(Err(format!("No project \"{wanted}\". Use list_projects for paths.")));
+            return;
+        };
+        let Some(status) = project.status.clone() else {
+            let _ = reply.send(Err(format!("{} isn't a readable git repository.", project.name)));
+            return;
+        };
+        let server_host = self.forges.bitbucket_server.as_ref().map(|s| s.host().to_string());
+        let Some(repo) = status.remote_url.as_deref().and_then(|u| RepoRef::parse(u, server_host.as_deref())) else {
+            let _ = reply.send(Err(format!("{} has no Bitbucket or GitHub remote.", project.name)));
+            return;
+        };
+        let Some(source) = text("branch").or(status.branch.clone()) else {
+            let _ = reply.send(Err("No branch given and the project is on a detached HEAD.".into()));
+            return;
+        };
+        let pr = NewPullRequest {
+            title: text("title").unwrap_or_default(),
+            description: args["description"].as_str().unwrap_or_default().to_string(),
+            target_branch: text("target").or(status.default_branch.clone()).unwrap_or_else(|| "main".into()),
+            source_branch: source,
+            draft: args["draft"].as_bool().unwrap_or(false),
+        };
+        let (path, forges) = (project.path.clone(), self.forges.clone());
+        self.background(
+            cx,
+            move || {
+                if ultira_git::unpushed(&path, &pr.source_branch) != Some(0) {
+                    ultira_git::push(&path, &pr.source_branch).map_err(|e| format!("{e:#}"))?;
+                }
+                forges.create(&repo, &pr).map_err(|e| format!("{e:#}"))
+            },
+            move |this, result, cx| {
+                let _ = reply.send(result.map(|pr| {
+                    let line = brief::pr_line(&pr);
+                    this.prs.merge([pr]);
+                    this.load_pr_overview(cx);
+                    format!("Opened:\n{line}")
+                }));
+            },
+        );
+    }
+}
+
+/// `claude mcp add` arguments registering this executable (user scope: every project).
+pub(crate) fn claude_add_args() -> Vec<String> {
+    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "ultira".into());
+    ["mcp", "add", "--scope", "user", "ultira", "--", &exe, "mcp"].map(String::from).to_vec()
+}
+
+pub(crate) fn claude_add_command() -> String {
+    let quote = |a: &String| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() };
+    format!("claude {}", claude_add_args().iter().map(quote).collect::<Vec<_>>().join(" "))
+}
+
+/// The Claude Code CLI: GUI apps don't get the shell's PATH, so look where installers put it.
+fn claude_cli() -> Option<std::path::PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    [home.join(".local/bin/claude"), home.join(".claude/local/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into()]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+impl Hub {
+    /// Registers Ultira with Claude Code (replacing an older registration, e.g. another path).
+    pub(crate) fn add_to_claude(&mut self, cx: &mut Context<Self>) {
+        let Some(cli) = claude_cli() else {
+            self.set_message("Claude Code CLI not found — copy the command and run it in a terminal".to_string());
+            cx.notify();
+            return;
+        };
+        self.background(
+            cx,
+            move || {
+                let _ = std::process::Command::new(&cli).args(["mcp", "remove", "--scope", "user", "ultira"]).output();
+                let out = std::process::Command::new(&cli).args(claude_add_args()).output().map_err(|e| e.to_string())?;
+                if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+            },
+            |this, result, cx| {
+                this.set_message(match result {
+                    Ok(()) => "Added to Claude Code — new sessions can use Ultira's tools".to_string(),
+                    Err(err) => format!("Couldn't add to Claude Code: {err}"),
+                });
+                cx.notify();
+            },
+        );
+    }
+}
+
+fn no_jira(jira: &Option<std::sync::Arc<ultira_atlassian::Jira>>) -> String {
+    if jira.is_none() { "Jira isn't connected in Ultira.".into() } else { "Missing argument.".into() }
+}
+
+fn pr_list(prs: &[&PullRequest], errors: &[String], empty: &str) -> String {
+    let mut out: Vec<String> = prs.iter().map(|pr| brief::pr_line(pr)).collect();
+    if out.is_empty() {
+        out.push(empty.to_string());
+    }
+    out.extend(errors.iter().map(|e| format!("(lookup problem: {e})")));
+    out.join("\n")
+}
+
+/// Binds the socket and serves it on background threads.
+#[cfg(unix)]
+fn listen(tx: Sender<McpCall>) -> Result<Bridge, String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let path = ultira_mcp::socket_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    if path.exists() {
+        // Someone answering means another Ultira is running; otherwise it's a leftover.
+        if UnixStream::connect(&path).is_ok() {
+            return Ok(Bridge::Elsewhere);
+        }
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx = tx.clone();
+            std::thread::spawn(move || serve(stream, tx));
+        }
+    });
+    Ok(Bridge::Listening)
+}
+
+#[cfg(not(unix))]
+fn listen(_tx: Sender<McpCall>) -> Result<Bridge, String> {
+    Ok(Bridge::Off)
+}
+
+#[cfg(unix)]
+fn serve(stream: std::os::unix::net::UnixStream, tx: Sender<McpCall>) {
+    let Ok(mut writer) = stream.try_clone() else { return };
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { return };
+        let result = match serde_json::from_str::<Value>(&line) {
+            Ok(request) => {
+                let (reply, answer): (Reply, Receiver<Result<String, String>>) = mpsc::channel();
+                let call = McpCall { tool: request["tool"].as_str().unwrap_or_default().to_string(), args: request["args"].clone(), reply };
+                if tx.send(call).is_err() {
+                    return;
+                }
+                answer.recv_timeout(ANSWER_TIMEOUT).unwrap_or_else(|_| Err("Ultira didn't answer in time.".into()))
+            }
+            Err(e) => Err(format!("bad request: {e}")),
+        };
+        if writer.write_all(ultira_mcp::encode_reply(&result).as_bytes()).is_err() {
+            return;
+        }
+    }
+}

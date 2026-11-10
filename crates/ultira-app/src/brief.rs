@@ -14,7 +14,7 @@ pub(crate) struct Where<'a> {
     pub repo: &'a str,
 }
 
-pub(crate) fn ticket_brief(issue: &Issue, prs: &[&PullRequest], place: &Where) -> String {
+pub(crate) fn ticket_brief(issue: &Issue, prs: &[&PullRequest], place: Option<&Where>) -> String {
     let s = &issue.summary;
     let mut md = format!("# {} {}\n\n", s.key, s.summary);
     let mut facts = vec![
@@ -27,12 +27,14 @@ pub(crate) fn ticket_brief(issue: &Issue, prs: &[&PullRequest], place: &Where) -
     if !issue.labels.is_empty() {
         facts.push(format!("- Labels: {}", issue.labels.join(", ")));
     }
-    facts.push(format!(
-        "- Repository: {} · branch `{}`{}",
-        place.repo,
-        place.branch,
-        place.base.map(|b| format!(" (base `{b}`)")).unwrap_or_default()
-    ));
+    if let Some(place) = place {
+        facts.push(format!(
+            "- Repository: {} · branch `{}`{}",
+            place.repo,
+            place.branch,
+            place.base.map(|b| format!(" (base `{b}`)")).unwrap_or_default()
+        ));
+    }
     md.push_str(&facts.join("\n"));
 
     let description = ultira_adf::to_markdown(&issue.description);
@@ -42,34 +44,8 @@ pub(crate) fn ticket_brief(issue: &Issue, prs: &[&PullRequest], place: &Where) -
     if !prs.is_empty() {
         md.push_str("\n\n## Pull requests\n\n");
         for pr in prs {
-            let mut notes = vec![pr.state.label().to_lowercase()];
-            let approvers = pr.approvers();
-            if !approvers.is_empty() {
-                notes.push(format!("approved by {}", approvers.join(", ")));
-            }
-            let blockers = pr.changes_requested_by();
-            if !blockers.is_empty() {
-                notes.push(format!("changes requested by {}", blockers.join(", ")));
-            }
-            if let Some(tasks) = pr.tasks.filter(|t| t.open > 0) {
-                notes.push(format!("{} open task{}", tasks.open, if tasks.open == 1 { "" } else { "s" }));
-            }
-            if let Some(build) = pr.build {
-                notes.push(
-                    match build.state {
-                        BuildState::Passed => "build passed",
-                        BuildState::Failed => "build failed",
-                        BuildState::Running => "build running",
-                        BuildState::Stopped => "build stopped",
-                    }
-                    .into(),
-                );
-            }
-            let branches = match (&pr.source_branch, &pr.target_branch) {
-                (Some(from), Some(to)) => format!(" `{from}` → `{to}`"),
-                _ => String::new(),
-            };
-            md.push_str(&format!("- [{} #{}]({}) {}{branches} — {}\n", pr.repo, pr.number, pr.url, pr.title, notes.join(", ")));
+            md.push_str(&pr_line(pr));
+            md.push('\n');
         }
     }
 
@@ -83,6 +59,39 @@ pub(crate) fn ticket_brief(issue: &Issue, prs: &[&PullRequest], place: &Where) -
         }
     }
     md.trim_end().to_string() + "\n"
+}
+
+/// One Markdown list item per PR: link, title, branches, then state, approvals, requested
+/// changes, open tasks and build.
+pub(crate) fn pr_line(pr: &PullRequest) -> String {
+    let mut notes = vec![pr.state.label().to_lowercase()];
+    let approvers = pr.approvers();
+    if !approvers.is_empty() {
+        notes.push(format!("approved by {}", approvers.join(", ")));
+    }
+    let blockers = pr.changes_requested_by();
+    if !blockers.is_empty() {
+        notes.push(format!("changes requested by {}", blockers.join(", ")));
+    }
+    if let Some(tasks) = pr.tasks.filter(|t| t.open > 0) {
+        notes.push(format!("{} open task{}", tasks.open, if tasks.open == 1 { "" } else { "s" }));
+    }
+    if let Some(build) = pr.build {
+        notes.push(
+            match build.state {
+                BuildState::Passed => "build passed",
+                BuildState::Failed => "build failed",
+                BuildState::Running => "build running",
+                BuildState::Stopped => "build stopped",
+            }
+            .into(),
+        );
+    }
+    let branches = match (&pr.source_branch, &pr.target_branch) {
+        (Some(from), Some(to)) => format!(" `{from}` → `{to}`"),
+        _ => String::new(),
+    };
+    format!("- [{} #{}]({}) {}{branches} — {}", pr.repo, pr.number, pr.url, pr.title, notes.join(", "))
 }
 
 /// The first message: short, because the brief carries the details.
@@ -103,7 +112,7 @@ mod tests {
     fn brief_has_ticket_facts_description_and_place() {
         let json: serde_json::Value = serde_json::from_str(include_str!("../../ultira-atlassian/tests/fixtures/issue.json")).unwrap();
         let issue = ultira_atlassian::issue_from_json(&json, "https://acme.atlassian.net/browse/X").unwrap();
-        let md = ticket_brief(&issue, &[], &Where { branch: "FFMTF-1-x", base: Some("main"), repo: "acme/app" });
+        let md = ticket_brief(&issue, &[], Some(&Where { branch: "FFMTF-1-x", base: Some("main"), repo: "acme/app" }));
         assert!(md.starts_with(&format!("# {} {}", issue.summary.key, issue.summary.summary)));
         assert!(md.contains("## Description"));
         assert!(md.contains("branch `FFMTF-1-x` (base `main`)"));

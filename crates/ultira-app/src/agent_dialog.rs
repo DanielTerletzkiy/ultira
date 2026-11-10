@@ -87,7 +87,7 @@ impl Hub {
         let branch = self.agent_branch(project, &key);
         let base = p.status.as_ref().and_then(|s| s.default_branch.clone());
         let prs = self.prs_mentioning(&key);
-        let md = brief::ticket_brief(issue, &prs, &brief::Where { branch: &branch, base: base.as_deref(), repo: &p.name });
+        let md = brief::ticket_brief(issue, &prs, Some(&brief::Where { branch: &branch, base: base.as_deref(), repo: &p.name }));
         let prompt = dialog.prompt.read(cx).value().trim().to_string();
         let name = format!("{key} {}", issue.summary.summary);
         let target = dialog.target;
