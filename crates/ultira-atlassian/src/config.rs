@@ -1,4 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -100,35 +102,97 @@ impl Config {
     }
 }
 
-fn entry(jira: &JiraConfig) -> Result<keyring::Entry> {
-    Ok(keyring::Entry::new(KEYCHAIN_SERVICE, &jira.keychain_user())?)
+// All tokens live in ONE keychain item (service "ultira", account "tokens") holding a JSON map,
+// read once per process. macOS asks for keychain access per item and per code signature, so a
+// single item means a single prompt (and "Always Allow" covers every token).
+const VAULT_ACCOUNT: &str = "tokens";
+
+#[derive(Default)]
+struct Vault {
+    secrets: BTreeMap<String, String>,
+    /// Accounts already looked up and absent, so they don't hit the keychain again.
+    missing: BTreeSet<String>,
+}
+
+static VAULT: Mutex<Option<Vault>> = Mutex::new(None);
+
+fn vault_entry() -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new(KEYCHAIN_SERVICE, VAULT_ACCOUNT)?)
+}
+
+fn with_vault<R>(f: impl FnOnce(&mut Vault) -> R) -> R {
+    let mut guard = VAULT.lock().unwrap_or_else(|e| e.into_inner());
+    let vault = guard.get_or_insert_with(|| Vault {
+        secrets: vault_entry()
+            .ok()
+            .and_then(|e| e.get_password().ok())
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default(),
+        missing: BTreeSet::new(),
+    });
+    f(vault)
+}
+
+fn save(vault: &Vault) -> Result<()> {
+    vault_entry()?.set_password(&serde_json::to_string(&vault.secrets)?).context("saving to the keychain")
+}
+
+/// Tokens stored by older versions in one item each: moved into the vault on first use.
+fn take_legacy(account: &str) -> Option<String> {
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account).ok()?;
+    let secret = entry.get_password().ok()?;
+    let _ = entry.delete_credential();
+    Some(secret)
+}
+
+pub fn load_secret(account: &str) -> Option<String> {
+    with_vault(|vault| {
+        if let Some(secret) = vault.secrets.get(account) {
+            return Some(secret.clone());
+        }
+        if vault.missing.contains(account) {
+            return None;
+        }
+        match take_legacy(account) {
+            Some(secret) => {
+                vault.secrets.insert(account.to_string(), secret.clone());
+                save(vault).ok();
+                Some(secret)
+            }
+            None => {
+                vault.missing.insert(account.to_string());
+                None
+            }
+        }
+    })
+}
+
+pub fn store_secret(account: &str, secret: &str) -> Result<()> {
+    with_vault(|vault| {
+        vault.missing.remove(account);
+        vault.secrets.insert(account.to_string(), secret.trim().to_string());
+        save(vault)
+    })
+}
+
+pub fn delete_secret(account: &str) -> Result<()> {
+    let _ = take_legacy(account);
+    with_vault(|vault| {
+        vault.missing.insert(account.to_string());
+        if vault.secrets.remove(account).is_some() { save(vault) } else { Ok(()) }
+    })
 }
 
 pub fn store_token(jira: &JiraConfig, token: &str) -> Result<()> {
-    entry(jira)?.set_password(token.trim()).context("saving the API token to the keychain")
+    store_secret(&jira.keychain_user(), token)
 }
 
 pub fn load_token(jira: &JiraConfig) -> Option<String> {
-    entry(jira).ok()?.get_password().ok()
+    load_secret(&jira.keychain_user())
 }
 
 pub fn delete_token(jira: &JiraConfig) -> Result<()> {
     delete_secret(&jira.keychain_user())
-}
-
-pub fn store_secret(account: &str, secret: &str) -> Result<()> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, account)?.set_password(secret.trim()).context("saving to the keychain")
-}
-
-pub fn load_secret(account: &str) -> Option<String> {
-    keyring::Entry::new(KEYCHAIN_SERVICE, account).ok()?.get_password().ok()
-}
-
-pub fn delete_secret(account: &str) -> Result<()> {
-    match keyring::Entry::new(KEYCHAIN_SERVICE, account)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(err) => Err(err.into()),
-    }
 }
 
 #[cfg(test)]

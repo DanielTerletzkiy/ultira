@@ -45,8 +45,17 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
-# Ad-hoc signature: enough for local use and for the notification center.
-codesign --force --deep --sign - "$app" 2>/dev/null
+# Signing identity. The keychain remembers "Always Allow" per code signature: an ad-hoc signature
+# changes with every build (so macOS asks again after each rebuild), a certificate stays the same.
+# Create "Ultira Local Signing" once in Keychain Access (see README) to make the answer stick.
+identity="Ultira Local Signing"
+if security find-identity -p codesigning 2>/dev/null | grep -q "\"$identity\""; then
+  codesign --force --deep --sign "$identity" "$app"
+  echo "Signed with \"$identity\" (keychain access is remembered across rebuilds)."
+else
+  codesign --force --deep --sign - "$app" 2>/dev/null
+  echo "Signed ad-hoc: macOS will ask for keychain access once after each rebuild."
+fi
 
 if [[ "${1:-}" == "--install" ]]; then
   mkdir -p ~/Applications
