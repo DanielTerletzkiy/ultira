@@ -77,6 +77,15 @@ pub fn scan(roots: &[PathBuf]) -> (Arc<Catalog>, Vec<Project>) {
     (catalog, projects)
 }
 
+/// Folder name; submodules are prefixed with their superproject (`infra › repos/fvk`).
+fn display_name(path: &Path) -> String {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    match ultira_git::superproject(path) {
+        Some(parent) => format!("{} › {}", display_name(&parent), path.strip_prefix(&parent).map(|r| r.to_string_lossy().into_owned()).unwrap_or_else(|_| name(path))),
+        None => name(path),
+    }
+}
+
 pub fn project(catalog: &Catalog, path: &Path) -> Project {
     let preferred = catalog.preferred(path).map(|(ide, s)| (ide.id.clone(), s.map(|s| s.reason)));
     let mut alternatives = catalog.suggest(path);
@@ -97,7 +106,7 @@ pub fn project(catalog: &Catalog, path: &Path) -> Project {
         icon,
         last_used: ide_last.max(git_last),
         ide_uses: usage.len(),
-        name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        name: display_name(path),
         path: path.to_path_buf(),
         status: ultira_git::status(path).ok(),
         languages: ultira_ide::detect_languages(path),

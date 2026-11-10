@@ -93,6 +93,8 @@ pub struct Hub {
     pub(crate) forges: Forges,
     pub(crate) forge_status: Vec<ForgeStatus>,
     pub(crate) pr_tab: PrTab,
+    pub(crate) pr_filter: crate::pulls::PrFilter,
+    pub(crate) pr_search: Entity<InputState>,
     pub(crate) prs: Found,
     pub(crate) prs_loading: bool,
     /// Open PRs you authored / waiting for your review, refreshed in the background.
@@ -129,6 +131,7 @@ impl Hub {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects, tickets, branches"));
         let comment = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this ticket"));
         let project_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, path or branch"));
+        let pr_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search title, repo, branch, author, #"));
         let settings = SettingsForm::new(&config, window, cx);
         let subscriptions = vec![
             cx.subscribe_in(&search, window, |this, search, event: &InputEvent, _, cx| {
@@ -139,6 +142,11 @@ impl Hub {
                         this.set_view(View::Tickets, cx);
                     }
                     this.apply_filter(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&pr_search, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
             }),
@@ -191,6 +199,8 @@ impl Hub {
             forges: Forges::default(),
             forge_status: Vec::new(),
             pr_tab: PrTab::Reviewing,
+            pr_filter: crate::pulls::PrFilter::All,
+            pr_search,
             prs: Found::default(),
             prs_loading: false,
             mine: Found::default(),

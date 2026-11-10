@@ -110,12 +110,15 @@ impl Hub {
                     .child(ui::primary_button("home-connect-jira", None, "Open settings").mt_2().on_click(cx.listener(|this, _, _, cx| this.set_view(View::Settings, cx)))),
             );
         }
-        // In progress first, then to do, then done.
+        // In progress first, then to do, then done; most urgent first within each.
         let mut issues: Vec<_> = self.issues.iter().collect();
-        issues.sort_by_key(|i| match i.status.category {
-            StatusCategory::InProgress => 0,
-            StatusCategory::ToDo => 1,
-            StatusCategory::Done => 2,
+        issues.sort_by_key(|i| {
+            let status = match i.status.category {
+                StatusCategory::InProgress => 0,
+                StatusCategory::ToDo => 1,
+                StatusCategory::Done => 2,
+            };
+            (status, crate::tickets::priority_rank(i.priority.as_deref()))
         });
         let rows: Vec<AnyElement> = issues
             .into_iter()
@@ -138,6 +141,8 @@ impl Hub {
                                     .text_size(px(13.))
                                     .text_color(c(TEXT_FAINT))
                                     .child(issue.key.clone())
+                                    .child("·")
+                                    .child(crate::tickets::priority_badge(issue.priority.as_deref()).text_size(px(13.)))
                                     .child("·")
                                     .child(ago(&issue.updated))
                                     .when(pinned, |el| el.child(ui::dot(theme::accent(), 6.)).child(div().text_color(c(TEXT_MUTED)).child("working on"))),

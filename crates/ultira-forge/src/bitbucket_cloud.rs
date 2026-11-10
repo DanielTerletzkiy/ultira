@@ -70,10 +70,14 @@ impl BitbucketCloud {
                 );
                 self.all_pages(url, 2)
             }),
-            Query::Reviewing => parallel(repos, |repo| {
-                let q = format!("state=\"OPEN\" AND reviewers.uuid=\"{uuid}\"");
-                self.repo_prs(repo, &q, "&state=OPEN")
-            }),
+            Query::Reviewing => {
+                let prs = parallel(repos, |repo| {
+                    let q = format!("state=\"OPEN\" AND reviewers.uuid=\"{uuid}\"");
+                    self.repo_prs(repo, &q, "&state=OPEN")
+                })?;
+                // Don't trust the filter alone: your own PRs must never ask you for a review.
+                Ok(reviewing_only(prs, &self.me()?.1))
+            }
             Query::Issue(key) => parallel(repos, |repo| {
                 let q = format!("source.branch.name ~ \"{key}\" OR title ~ \"{key}\"");
                 self.repo_prs(repo, &q, "&state=OPEN&state=MERGED&state=DECLINED")
@@ -196,6 +200,14 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
 }
 
 
+/// PRs where `me` (display name) is a reviewer and not the author.
+fn reviewing_only(prs: Vec<PullRequest>, me: &str) -> Vec<PullRequest> {
+    if me.is_empty() {
+        return prs;
+    }
+    prs.into_iter().filter(|pr| pr.author != me && pr.reviewers.iter().any(|r| r.name == me)).collect()
+}
+
 /// Distinct workspaces of `repos`.
 fn workspaces(repos: &[RepoRef]) -> Vec<String> {
     let mut workspaces: Vec<String> = repos.iter().map(|r| r.owner.clone()).collect();
@@ -231,5 +243,8 @@ mod tests {
         assert_eq!(pr.reviewers.iter().map(|r| r.review).collect::<Vec<_>>(), [Review::Approved, Review::ChangesRequested]);
         assert!(pr.mentions("FFMTF-2070"));
         assert_eq!(prs[1].state, PrState::Declined);
+        // Daniel wrote #100: never "waiting for Daniel's review"; Alex is a reviewer on it.
+        assert!(reviewing_only(prs.clone(), "Daniel Terletzkiy").is_empty());
+        assert_eq!(reviewing_only(prs, "Alex").len(), 1);
     }
 }

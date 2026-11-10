@@ -48,6 +48,35 @@ impl RepoStatus {
 ///
 /// Linked worktrees (a `.git` *file*) are skipped: they are reported through
 /// [`RepoStatus::worktrees`] of their main repository instead.
+/// Submodules of `repo` (recursively, from its `.gitmodules`) that are checked out on a branch.
+fn submodules(repo: &Path, found: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>) {
+    let Ok(text) = std::fs::read_to_string(repo.join(".gitmodules")) else { return };
+    for line in text.lines() {
+        let Some(rel) = line.trim().strip_prefix("path").map(str::trim_start).and_then(|r| r.strip_prefix('=')) else { continue };
+        let dir = repo.join(rel.trim());
+        // Uninitialised submodules are empty folders without `.git`; vendored ones sit on a
+        // detached HEAD. Only submodules checked out on a branch are worked in.
+        if dir.join(".git").exists()
+            && head_branch(&dir).is_some()
+            && let Ok(canonical) = dir.canonicalize()
+            && seen.insert(canonical)
+        {
+            found.push(dir.clone());
+            submodules(&dir, found, seen);
+        }
+    }
+}
+
+/// The repository `path` is a submodule of, if it is one (its `.git` file points into the
+/// parent's `.git/modules`).
+pub fn superproject(path: &Path) -> Option<PathBuf> {
+    let link = std::fs::read_to_string(path.join(".git")).ok()?;
+    if !link.trim().strip_prefix("gitdir:")?.contains("/modules/") {
+        return None;
+    }
+    path.ancestors().skip(1).find(|dir| dir.join(".git").exists()).map(Path::to_path_buf)
+}
+
 pub fn discover(roots: &[PathBuf], max_depth: usize) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
@@ -64,6 +93,7 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, found: &mut Vec<PathBuf>, se
         if let Ok(canonical) = dir.canonicalize()
             && seen.insert(canonical) {
                 found.push(dir.to_path_buf());
+                submodules(dir, found, seen);
             }
         return;
     }
@@ -382,6 +412,21 @@ mod tests {
         sh(&repo, &["worktree", "add", "-q", "-b", "wt", root.join("app-wt").to_str().unwrap()]);
         let found = discover(&[root], 2);
         assert_eq!(found, vec![repo]);
+    }
+
+    #[test]
+    fn discovers_submodules() {
+        let (_tmp, repo) = fixture();
+        let root = repo.parent().unwrap().to_path_buf();
+        let lib = root.join("lib-src");
+        std::fs::create_dir(&lib).unwrap();
+        sh(&lib, &["init", "-q", "-b", "main"]);
+        sh(&lib, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
+        sh(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib.to_str().unwrap(), "repos/lib"]);
+        let found = discover(std::slice::from_ref(&repo), 0);
+        assert_eq!(found, vec![repo.clone(), repo.join("repos/lib")]);
+        assert_eq!(superproject(&repo.join("repos/lib")), Some(repo.clone()));
+        assert_eq!(superproject(&repo), None);
     }
 
     #[test]

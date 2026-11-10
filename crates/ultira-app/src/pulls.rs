@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -17,6 +18,55 @@ use crate::theme::{self, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED, c};
 use crate::tickets::ago;
 use crate::ui::{self, TooltipText};
 
+
+/// Quick filters over the PR list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrFilter {
+    All,
+    /// You're a reviewer and haven't approved yet.
+    NotApprovedByMe,
+    Approved,
+    ChangesRequested,
+    BuildFailing,
+    OpenTasks,
+}
+
+impl PrFilter {
+    const ALL: [PrFilter; 6] =
+        [PrFilter::All, PrFilter::NotApprovedByMe, PrFilter::Approved, PrFilter::ChangesRequested, PrFilter::BuildFailing, PrFilter::OpenTasks];
+
+    fn label(self) -> &'static str {
+        match self {
+            PrFilter::All => "All",
+            PrFilter::NotApprovedByMe => "Not approved by me",
+            PrFilter::Approved => "Approved",
+            PrFilter::ChangesRequested => "Changes requested",
+            PrFilter::BuildFailing => "Build failing",
+            PrFilter::OpenTasks => "Open tasks",
+        }
+    }
+
+    fn matches(self, pr: &PullRequest, me: Option<&str>) -> bool {
+        match self {
+            PrFilter::All => true,
+            PrFilter::NotApprovedByMe => me.is_some_and(|me| pr.reviewers.iter().any(|r| r.name == me && r.review != Review::Approved)),
+            PrFilter::Approved => pr.reviewers.iter().any(|r| r.review == Review::Approved),
+            PrFilter::ChangesRequested => pr.reviewers.iter().any(|r| r.review == Review::ChangesRequested),
+            PrFilter::BuildFailing => pr.build.is_some_and(|b| b.state == ultira_forge::BuildState::Failed),
+            PrFilter::OpenTasks => pr.tasks.is_some_and(|t| t.open > 0),
+        }
+    }
+}
+
+/// Free-text match on title, repository, branches, author and `#number`.
+fn pr_matches_text(pr: &PullRequest, query: &str) -> bool {
+    query.is_empty()
+        || [Some(pr.title.as_str()), Some(pr.repo.as_str()), pr.source_branch.as_deref(), pr.target_branch.as_deref(), Some(pr.author.as_str())]
+            .into_iter()
+            .flatten()
+            .any(|t| t.to_lowercase().contains(query))
+        || query.trim_start_matches('#') == pr.number.to_string()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrTab {
@@ -256,20 +306,39 @@ impl Hub {
             PrTab::Mine => "Opened by you".to_string(),
             PrTab::Ticket => format!("Linked to {}", ticket.clone().unwrap_or_default()),
         };
-        // The sidebar search filters by title, repository, branches, author and number.
-        let query = self.search.read(cx).value().trim().to_lowercase();
-        let shown: Vec<&PullRequest> = found
-            .pull_requests
-            .iter()
-            .filter(|pr| {
-                query.is_empty()
-                    || [Some(pr.title.as_str()), Some(pr.repo.as_str()), pr.source_branch.as_deref(), pr.target_branch.as_deref(), Some(pr.author.as_str())]
-                        .into_iter()
-                        .flatten()
-                        .any(|t| t.to_lowercase().contains(&query))
-                    || query.trim_start_matches('#') == pr.number.to_string()
-            })
-            .collect();
+        // The list's own search box and the sidebar search both narrow it down.
+        let queries = [self.pr_search.read(cx).value().trim().to_lowercase(), self.search.read(cx).value().trim().to_lowercase()];
+        let me = self.me.as_ref().map(|u| u.name.as_str());
+        let texted: Vec<&PullRequest> = found.pull_requests.iter().filter(|pr| queries.iter().all(|q| pr_matches_text(pr, q))).collect();
+        let filters: Vec<PrFilter> = PrFilter::ALL.into_iter().filter(|f| *f != PrFilter::NotApprovedByMe || (tab == PrTab::Reviewing && me.is_some())).collect();
+        let filter = if filters.contains(&self.pr_filter) { self.pr_filter } else { PrFilter::All };
+        let shown: Vec<&PullRequest> = texted.iter().copied().filter(|pr| filter.matches(pr, me)).collect();
+        let chips = h_flex().px_5().pb_3().gap_2().flex_wrap().children(filters.iter().map(|&f| {
+            let n = texted.iter().filter(|pr| f.matches(pr, me)).count();
+            let active = f == filter;
+            h_flex()
+                .id(SharedString::from(format!("pr-filter-{}", f.label())))
+                .h(px(28.))
+                .px_3()
+                .gap_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(px(13.))
+                .border_1()
+                .map(|el| {
+                    if active {
+                        el.bg(c(theme::accent())).border_color(c(theme::accent())).text_color(c(theme::on_accent()))
+                    } else {
+                        el.border_color(c(theme::BORDER)).text_color(c(TEXT_MUTED)).hover(|h| h.bg(c(theme::HOVER)))
+                    }
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.pr_filter = f;
+                    cx.notify();
+                }))
+                .child(f.label())
+                .child(div().opacity(0.7).child(n.to_string()))
+        }));
         let list = if self.forges.is_empty() && tab != PrTab::Ticket && found.pull_requests.is_empty() {
             ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see the pull requests you opened and the ones waiting for your review.")
                 .child(ui::primary_button("connect-provider", None, "Connect a provider").mt_2().on_click(cx.listener(|this, _, _, cx| {
@@ -287,14 +356,17 @@ impl Hub {
             };
             ui::empty(IconName::GitPullRequest, t, text).into_any_element()
         } else if shown.is_empty() {
-            ui::empty(IconName::Search, "No matches", "No pull request matches your search.").into_any_element()
+            ui::empty(IconName::Search, "No matches", "No pull request matches your search and filter.").into_any_element()
         } else {
             v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true))).into_any_element()
         };
         let count = if shown.len() == found.pull_requests.len() { format!("{}", shown.len()) } else { format!("{} of {}", shown.len(), found.pull_requests.len()) };
         let table = ui::card()
             .flex_shrink_0()
-            .child(ui::card_header(title, count))
+            .child(ui::card_header(title, count).child(
+                div().w(px(280.)).child(Input::new(&self.pr_search).small().prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_MUTED))).cleanable(true)),
+            ))
+            .child(chips)
             .children(found.errors.iter().map(|e| div().px_5().pb_2().text_size(px(13.)).text_color(c(RED)).child(e.clone())))
             .child(list);
 
