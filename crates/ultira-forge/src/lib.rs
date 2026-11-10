@@ -151,8 +151,55 @@ impl PullRequest {
     }
 
     /// Stable identity across providers and lookups, for de-duplication.
+    /// The PR's URL without scheme, `www.`, query, fragment, trailing slash or sub-page
+    /// (`/diff`, `/overview`), lowercased: the same PR from different sources compares equal.
     pub fn identity(&self) -> String {
-        self.url.trim_end_matches('/').to_lowercase()
+        let url = self.url.trim().to_lowercase();
+        let url = url.split(['?', '#']).next().unwrap_or_default();
+        let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let url = url.strip_prefix("www.").unwrap_or(url);
+        // Cut after the number: `…/pull-requests/114/diff` → `…/pull-requests/114`.
+        for marker in ["/pull-requests/", "/pullrequests/", "/pull/"] {
+            if let Some(at) = url.find(marker) {
+                let start = at + marker.len();
+                let digits = url[start..].find(|c: char| !c.is_ascii_digit()).map_or(url.len(), |n| start + n);
+                return url[..digits].to_string();
+            }
+        }
+        url.trim_end_matches('/').to_string()
+    }
+
+    /// Whether `other` is this PR seen through another source whose URL doesn't match (a renamed
+    /// repository, a mirror): same provider, number and title, and no conflicting branches.
+    pub fn same_as(&self, other: &PullRequest) -> bool {
+        if self.identity() == other.identity() {
+            return true;
+        }
+        let branches_agree = match (&self.source_branch, &other.source_branch) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        };
+        self.provider == other.provider && self.number == other.number && self.title.trim() == other.title.trim() && !self.title.trim().is_empty() && branches_agree
+    }
+
+    /// Fills what this copy lacks from another copy of the same PR.
+    fn absorb(&mut self, other: PullRequest) {
+        self.source_branch = self.source_branch.take().or(other.source_branch);
+        self.target_branch = self.target_branch.take().or(other.target_branch);
+        self.author_avatar = self.author_avatar.take().or(other.author_avatar);
+        if self.author.is_empty() {
+            self.author = other.author;
+        }
+        if self.repo.is_empty() {
+            self.repo = other.repo;
+        }
+        if !self.details && (other.details || self.reviewers.is_empty()) {
+            self.reviewers = other.reviewers;
+            self.tasks = other.tasks;
+            self.build = other.build;
+            self.comments = other.comments.or(self.comments);
+            self.details = other.details;
+        }
     }
 }
 
@@ -199,8 +246,9 @@ pub struct Found {
 impl Found {
     pub fn merge(&mut self, prs: impl IntoIterator<Item = PullRequest>) {
         for pr in prs {
-            if !self.pull_requests.iter().any(|p| p.identity() == pr.identity()) {
-                self.pull_requests.push(pr);
+            match self.pull_requests.iter_mut().find(|p| p.same_as(&pr)) {
+                Some(existing) => existing.absorb(pr),
+                None => self.pull_requests.push(pr),
             }
         }
     }
@@ -381,12 +429,35 @@ pub(crate) fn parallel<T: Sync, R: Send>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_same_pr_from_two_sources_is_merged() {
+        let mut found = Found::default();
+        let mut search = pr("https://bitbucket.org/check24/fvk/pull-requests/114", PrState::Open, "2026-11-10");
+        search.title = "FFMTF-2070 provision".into();
+        search.source_branch = Some("FFMTF-2070-provision".into());
+        search.target_branch = None;
+        let mut panel = pr("http://www.bitbucket.org/Check24/fvk/pull-requests/114/diff?x=1", PrState::Open, "2026-11-10");
+        panel.title = "FFMTF-2070 provision".into();
+        panel.target_branch = None;
+        let mut renamed = pr("https://bitbucket.org/check24/archive-fvk/pull-requests/114", PrState::Open, "2026-11-10");
+        renamed.title = "FFMTF-2070 provision ".into();
+        renamed.source_branch = None;
+        renamed.target_branch = Some("main".into());
+        let mut other = pr("https://bitbucket.org/check24/other/pull-requests/114", PrState::Open, "2026-11-10");
+        other.title = "Something else".into();
+        found.merge([search, panel, renamed, other]);
+        let seen: Vec<(String, u64, String)> = found.pull_requests.iter().map(|p| (p.identity(), p.number, p.title.clone())).collect();
+        assert_eq!(found.pull_requests.len(), 2, "{seen:?}");
+        assert_eq!(found.pull_requests[0].target_branch.as_deref(), Some("main"), "details filled from the duplicate");
+    }
+
     fn pr(url: &str, state: PrState, updated: &str) -> PullRequest {
         PullRequest {
             provider: Provider::GitHub,
             details: false,
             repo: "o/r".into(),
-            number: 1,
+            // The trailing number of the URL, like real PR links.
+            number: url.trim_end_matches('/').rsplit(['/', '?']).find_map(|p| p.parse().ok()).unwrap_or(1),
             title: "ABC-12 fix".into(),
             state,
             author: "me".into(),

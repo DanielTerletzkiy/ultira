@@ -1,0 +1,393 @@
+//! Keyboard shortcuts that follow the page you're on. One table drives both the key bindings
+//! and the `?` cheat sheet, so they never disagree.
+//!
+//! The root view carries the key context `Ultira` plus `page = …`; single-key shortcuts also
+//! require `!Input`, so they never fire while you type in a text field (Escape leaves the field).
+
+use gpui_kit::component::{StyledExt, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::hub::{Hub, View};
+use crate::pulls::PrTab;
+use crate::theme::{BORDER, CARD, TEXT_FAINT, TEXT_MUTED, c};
+use crate::ui;
+
+actions!(
+    ultira,
+    [
+        GoHome,
+        GoTickets,
+        GoPulls,
+        GoProjects,
+        GoSettings,
+        FocusSearch,
+        FocusPageSearch,
+        Refresh,
+        Dismiss,
+        ToggleShortcuts,
+        Next,
+        Prev,
+        OpenSelected,
+        PinTicket,
+        OpenInBrowser,
+        StartAgent,
+        FocusComment,
+        OpenInIde,
+        TabReview,
+        TabMine,
+        TabTicket,
+        NextFilter,
+    ]
+);
+
+/// Where a shortcut applies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Everywhere, even while typing (modifier keys).
+    Always,
+    /// Everywhere, but not while typing.
+    Anywhere,
+    /// On these pages, not while typing.
+    Pages(&'static [&'static str]),
+}
+
+struct Shortcut {
+    binding: KeyBinding,
+    keys: &'static str,
+    label: &'static str,
+    scope: Scope,
+}
+
+const LISTS: &[&str] = &["tickets", "pulls", "projects"];
+
+fn table() -> Vec<Shortcut> {
+    macro_rules! s {
+        ($keys:literal, $shown:literal, $action:expr, $scope:expr, $label:literal) => {{
+            let scope: Scope = $scope;
+            let context = match scope {
+                Scope::Always => "Ultira".to_string(),
+                Scope::Anywhere => "Ultira && !Input".to_string(),
+                Scope::Pages(pages) => format!("Ultira && !Input && ({})", pages.iter().map(|p| format!("page == {p}")).collect::<Vec<_>>().join(" || ")),
+            };
+            Shortcut { binding: KeyBinding::new($keys, $action, Some(&context)), keys: $shown, label: $label, scope }
+        }};
+    }
+    vec![
+        s!("cmd-1", "⌘1", GoHome, Scope::Always, "Home"),
+        s!("cmd-2", "⌘2", GoTickets, Scope::Always, "Tickets"),
+        s!("cmd-3", "⌘3", GoPulls, Scope::Always, "Pull requests"),
+        s!("cmd-4", "⌘4", GoProjects, Scope::Always, "Projects"),
+        s!("cmd-,", "⌘,", GoSettings, Scope::Always, "Settings"),
+        s!("cmd-k", "⌘K", FocusSearch, Scope::Always, "Search"),
+        s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
+        s!("escape", "Esc", Dismiss, Scope::Always, "Leave field · close · back to the list"),
+        s!("shift-/", "?", ToggleShortcuts, Scope::Anywhere, "Show these shortcuts"),
+        s!("/", "/", FocusPageSearch, Scope::Pages(LISTS), "Filter this list"),
+        s!("j", "J", Next, Scope::Pages(LISTS), "Next row"),
+        s!("down", "↓", Next, Scope::Pages(LISTS), "Next row"),
+        s!("k", "K", Prev, Scope::Pages(LISTS), "Previous row"),
+        s!("up", "↑", Prev, Scope::Pages(LISTS), "Previous row"),
+        s!("enter", "⏎", OpenSelected, Scope::Pages(LISTS), "Open the selected row"),
+        s!("o", "O", OpenInIde, Scope::Pages(&["projects", "project"]), "Open in the preferred IDE"),
+        s!("1", "1", TabReview, Scope::Pages(&["pulls"]), "Waiting for your review"),
+        s!("2", "2", TabMine, Scope::Pages(&["pulls"]), "Opened by you"),
+        s!("3", "3", TabTicket, Scope::Pages(&["pulls"]), "Linked to the open ticket"),
+        s!("f", "F", NextFilter, Scope::Pages(&["pulls"]), "Next quick filter"),
+        s!("w", "W", PinTicket, Scope::Pages(&["tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
+        s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),
+        s!("a", "A", StartAgent, Scope::Pages(&["ticket"]), "Start an agent on this ticket"),
+        s!("c", "C", FocusComment, Scope::Pages(&["ticket"]), "Write a comment"),
+    ]
+}
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys(table().into_iter().map(|s| s.binding));
+}
+
+impl Hub {
+    /// `page` key of the root key context.
+    pub(crate) fn page_id(&self) -> &'static str {
+        match self.view {
+            View::Home => "home",
+            View::Tickets if self.ticket_open && self.current_issue().is_some() => "ticket",
+            View::Tickets => "tickets",
+            View::PullRequests => "pulls",
+            View::Projects if self.project_open && self.selected.is_some() => "project",
+            View::Projects => "projects",
+            View::Settings => "settings",
+        }
+    }
+
+    pub(crate) fn key_context(&self) -> KeyContext {
+        let mut context = KeyContext::default();
+        context.add("Ultira");
+        context.set("page", self.page_id());
+        context
+    }
+
+    /// After moving to another page (a click on a row or the rail), the page takes focus so its
+    /// shortcuts work — unless you're typing in a search field, which carries over on purpose.
+    pub(crate) fn refocus_on_page_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.page_id();
+        if self.focused_page == page {
+            return;
+        }
+        self.focused_page = page;
+        let searching = [&self.search, &self.pr_search, &self.project_search].iter().any(|input| input.read(cx).focus_handle(cx).contains_focused(window, cx));
+        if !searching {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    /// Wires every shortcut action onto the root element.
+    pub(crate) fn on_shortcuts(&self, root: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        root.on_action(cx.listener(|this, _: &GoHome, _, cx| this.go_to(View::Home, cx)))
+            .on_action(cx.listener(|this, _: &GoTickets, _, cx| this.go_to(View::Tickets, cx)))
+            .on_action(cx.listener(|this, _: &GoPulls, _, cx| this.go_to(View::PullRequests, cx)))
+            .on_action(cx.listener(|this, _: &GoProjects, _, cx| this.go_to(View::Projects, cx)))
+            .on_action(cx.listener(|this, _: &GoSettings, _, cx| this.go_to(View::Settings, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |s, cx| s.focus(window, cx))))
+            .on_action(cx.listener(|this, _: &FocusPageSearch, window, cx| {
+                let input = match this.view {
+                    View::PullRequests => this.pr_search.clone(),
+                    View::Projects => this.project_search.clone(),
+                    _ => this.search.clone(),
+                };
+                input.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh_page(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleShortcuts, _, cx| {
+                this.shortcuts_open = !this.shortcuts_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Next, _, cx| this.move_cursor(1, cx)))
+            .on_action(cx.listener(|this, _: &Prev, _, cx| this.move_cursor(-1, cx)))
+            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_cursor(cx)))
+            .on_action(cx.listener(|this, _: &PinTicket, _, cx| {
+                let target = this.current_issue().filter(|_| this.ticket_open).map(|i| i.summary.clone()).or_else(|| {
+                    let key = this.selected_issue.clone()?;
+                    this.issues.iter().find(|i| i.key == key).cloned()
+                });
+                if let Some(issue) = target {
+                    let pinned = this.context.as_ref().is_some_and(|c| c.key == issue.key);
+                    this.set_context((!pinned).then_some(issue), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| {
+                if let Some(issue) = this.current_issue() {
+                    cx.open_url(&issue.url);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &StartAgent, window, cx| this.open_agent_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusComment, window, cx| this.comment.update(cx, |s, cx| s.focus(window, cx))))
+            .on_action(cx.listener(|this, _: &OpenInIde, _, cx| {
+                if let Some(project) = this.selected_project() {
+                    let (ide, path) = (project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default(), project.path.clone());
+                    this.open_in(&ide, path, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TabReview, _, cx| this.set_pr_tab(PrTab::Reviewing, cx)))
+            .on_action(cx.listener(|this, _: &TabMine, _, cx| this.set_pr_tab(PrTab::Mine, cx)))
+            .on_action(cx.listener(|this, _: &TabTicket, _, cx| {
+                if this.current_issue().is_some() {
+                    this.set_pr_tab(PrTab::Ticket, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NextFilter, _, cx| {
+                this.pr_filter = this.pr_filter.next();
+                cx.notify();
+            }))
+    }
+
+    /// Switches view; pressing the current one again goes back to its list.
+    fn go_to(&mut self, view: View, cx: &mut Context<Self>) {
+        if self.view == view {
+            self.ticket_open = false;
+            self.project_open = false;
+        }
+        self.set_view(view, cx);
+    }
+
+    fn refresh_page(&mut self, cx: &mut Context<Self>) {
+        match self.page_id() {
+            "ticket" => self.refresh_open_ticket_now(cx),
+            "tickets" if self.jira.is_some() => self.load_issues(cx),
+            "pulls" => {
+                self.load_pr_overview(cx);
+                self.load_prs(cx);
+            }
+            "projects" | "project" => self.rescan(cx),
+            "home" => {
+                if self.jira.is_some() {
+                    self.load_issues(cx);
+                }
+                self.load_pr_overview(cx);
+                self.load_prs(cx);
+                self.refresh_agents(cx);
+            }
+            _ => {}
+        }
+        self.set_message("Refreshing…".to_string());
+        cx.notify();
+    }
+
+    /// Escape: close what's open, else leave the text field, else go back to the list.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_open {
+            self.shortcuts_open = false;
+        } else if self.agent_dialog.is_some() {
+            self.agent_dialog = None;
+        } else if self.pr_dialog.is_some() {
+            self.pr_dialog = None;
+        } else if self.confirm_remove.is_some() {
+            self.confirm_remove = None;
+        } else if !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        } else if self.ticket_open && self.view == View::Tickets {
+            self.ticket_open = false;
+        } else if self.project_open && self.view == View::Projects {
+            self.project_open = false;
+        }
+        cx.notify();
+    }
+
+    /// j/k on the list pages.
+    fn move_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
+        let step = |at: Option<usize>, len: usize| -> Option<usize> {
+            if len == 0 {
+                return None;
+            }
+            Some(match at {
+                None => if by > 0 { 0 } else { len - 1 },
+                Some(i) => i.saturating_add_signed(by).min(len - 1),
+            })
+        };
+        match self.view {
+            View::Tickets => {
+                let keys: Vec<String> = self.filtered_issues(cx).iter().map(|i| i.key.clone()).collect();
+                let at = self.selected_issue.as_ref().and_then(|k| keys.iter().position(|x| x == k));
+                if let Some(i) = step(at, keys.len()) {
+                    self.selected_issue = Some(keys[i].clone());
+                }
+            }
+            View::Projects => {
+                let at = self.selected.and_then(|s| self.visible.iter().position(|v| *v == s));
+                if let Some(i) = step(at, self.visible.len()) {
+                    self.selected = Some(self.visible[i]);
+                }
+            }
+            View::PullRequests => {
+                let len = self.shown_prs(cx).len();
+                self.pr_cursor = step(self.pr_cursor, len);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn open_cursor(&mut self, cx: &mut Context<Self>) {
+        match self.view {
+            View::Tickets => {
+                if let Some(key) = self.selected_issue.clone() {
+                    self.open_ticket(key, cx);
+                }
+            }
+            View::Projects => {
+                if let Some(index) = self.selected {
+                    self.open_project(index, cx);
+                }
+            }
+            View::PullRequests => {
+                if let Some(url) = self.pr_cursor.and_then(|i| self.shown_prs(cx).get(i).map(|p| p.url.clone())) {
+                    cx.open_url(&url);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `?`: the shortcuts for this page, then the ones that work everywhere.
+    pub(crate) fn render_shortcuts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.shortcuts_open {
+            return None;
+        }
+        let page = self.page_id();
+        let mut here: Vec<(String, &str)> = Vec::new();
+        let mut everywhere: Vec<(String, &str)> = Vec::new();
+        for s in table() {
+            // Two keys for one thing (j / ↓): show them together once.
+            let list = match s.scope {
+                Scope::Pages(pages) if pages.contains(&page) => &mut here,
+                Scope::Pages(_) => continue,
+                _ => &mut everywhere,
+            };
+            match list.iter_mut().find(|(_, label)| *label == s.label) {
+                Some(entry) => entry.0 = format!("{} {}", entry.0, s.keys),
+                None => list.push((s.keys.to_string(), s.label)),
+            }
+        }
+        let section = |title: &str, rows: Vec<(String, &str)>| {
+            v_flex().gap_2().child(ui::section_label(title)).children(rows.into_iter().map(|(keys, label)| {
+                h_flex()
+                    .gap_3()
+                    .child(h_flex().w(px(110.)).flex_shrink_0().gap_1().children(keys.split(' ').map(ui::kbd)))
+                    .child(div().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(label.to_string()))
+            }))
+        };
+        Some(
+            div()
+                .id("shortcuts-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui_kit::black().opacity(0.6))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.shortcuts_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    v_flex()
+                        .id("shortcuts")
+                        .w(px(520.))
+                        .p_5()
+                        .gap_5()
+                        .rounded(px(14.))
+                        .bg(c(CARD))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(h_flex().child(div().flex_1().text_size(px(20.)).font_bold().child("Keyboard shortcuts")).child(ui::kbd("Esc")))
+                        .when(!here.is_empty(), |el| el.child(section("On this page", here)))
+                        .child(section("Everywhere", everywhere))
+                        .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child("Single keys pause while you type in a field — Esc leaves it.")),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Scope, table};
+
+    #[test]
+    fn no_key_is_bound_twice_on_the_same_page() {
+        let shortcuts = table();
+        for (i, a) in shortcuts.iter().enumerate() {
+            for b in &shortcuts[i + 1..] {
+                if a.keys != b.keys {
+                    continue;
+                }
+                let clash = match (a.scope, b.scope) {
+                    (Scope::Pages(x), Scope::Pages(y)) => x.iter().any(|p| y.contains(p)),
+                    _ => true,
+                };
+                assert!(!clash, "{} is bound to both '{}' and '{}'", a.keys, a.label, b.label);
+            }
+        }
+    }
+}

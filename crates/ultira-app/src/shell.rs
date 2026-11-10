@@ -369,6 +369,10 @@ impl Hub {
                     .child(div().text_size(px(14.)).font_semibold().truncate().child(name))
                     .child(div().text_size(px(12.)).text_color(c(TEXT_MUTED)).truncate().child(status)),
             )
+            .child(ui::ghost_icon("shortcuts", IconName::Keyboard).tooltip_text("Keyboard shortcuts (?)").on_click(cx.listener(|this, _, _, cx| {
+                this.shortcuts_open = true;
+                cx.notify();
+            })))
             .child(ui::ghost_icon("refresh", IconName::RefreshCw).tooltip_text("Refresh everything").on_click(cx.listener(|this, _, _, cx| {
                 this.rescan(cx);
                 if this.jira.is_some() {
@@ -424,6 +428,8 @@ impl Render for Hub {
         }
 
         self.record_page();
+        self.refocus_on_page_change(window, cx);
+        self.sync_status_select(window, cx);
         let page = match self.view {
             View::Home => self.render_home_page(cx),
             View::Tickets if self.ticket_open && self.current_issue().is_some() => self.render_ticket_page(cx),
@@ -434,7 +440,20 @@ impl Render for Hub {
             View::Settings => self.render_settings_page(window, cx),
         };
 
-        div()
+        let root = div()
+            .id("ultira-root")
+            .key_context(self.key_context())
+            .track_focus(&self.focus)
+            // Clicking where nothing takes focus gives it to the page, so its shortcuts work.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if window.focused(cx).is_none() {
+                        window.focus(&this.focus, cx);
+                    }
+                }),
+            );
+        self.on_shortcuts(root, cx)
             .relative()
             .size_full()
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, _, cx| this.go(-1, cx)))
@@ -456,5 +475,6 @@ impl Render for Hub {
             )
             .when_some(self.render_pr_dialog(cx), |el, dialog| el.child(dialog))
             .when_some(self.render_agent_dialog(cx), |el, dialog| el.child(dialog))
+            .when_some(self.render_shortcuts(cx), |el, sheet| el.child(sheet))
     }
 }

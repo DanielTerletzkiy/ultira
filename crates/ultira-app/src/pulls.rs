@@ -54,6 +54,12 @@ impl PrFilter {
     const ALL: [PrFilter; 6] =
         [PrFilter::All, PrFilter::NotApprovedByMe, PrFilter::Approved, PrFilter::ChangesRequested, PrFilter::BuildFailing, PrFilter::OpenTasks];
 
+    /// The next chip (F on the PR page).
+    pub(crate) fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
     fn label(self) -> &'static str {
         match self {
             PrFilter::All => "All",
@@ -185,6 +191,7 @@ impl Hub {
 
     pub(crate) fn set_pr_tab(&mut self, tab: PrTab, cx: &mut Context<Self>) {
         self.pr_tab = tab;
+        self.pr_cursor = None;
         cx.notify();
     }
 
@@ -199,12 +206,13 @@ impl Hub {
 
     /// Every known PR that mentions `key`, across the ticket, mine and reviewing lists.
     pub(crate) fn prs_mentioning(&self, key: &str) -> Vec<&PullRequest> {
-        let mut seen = std::collections::HashSet::new();
-        [&self.prs, &self.mine, &self.reviewing]
-            .into_iter()
-            .flat_map(|f| f.pull_requests.iter())
-            .filter(|p| p.mentions(key) && seen.insert(p.identity()))
-            .collect()
+        let mut out: Vec<&PullRequest> = Vec::new();
+        for pr in [&self.prs, &self.mine, &self.reviewing].into_iter().flat_map(|f| f.pull_requests.iter()) {
+            if pr.mentions(key) && !out.iter().any(|seen| seen.same_as(pr)) {
+                out.push(pr);
+            }
+        }
+        out
     }
 
     /// Opened-by-me and waiting-for-review lists; kept fresh in the background for every screen.
@@ -271,6 +279,28 @@ impl Hub {
         );
     }
 
+    /// The current PR tab narrowed by the list's search box and the sidebar search.
+    fn texted_prs(&self, cx: &App) -> Vec<&PullRequest> {
+        let queries = [self.pr_search.read(cx).value().trim().to_lowercase(), self.search.read(cx).value().trim().to_lowercase()];
+        self.prs_for(self.pr_tab).pull_requests.iter().filter(|pr| queries.iter().all(|q| pr_matches_text(pr, q))).collect()
+    }
+
+    /// Chips offered on this tab ("Not approved by me" only where you review).
+    fn pr_filters(&self) -> Vec<PrFilter> {
+        PrFilter::ALL.into_iter().filter(|f| *f != PrFilter::NotApprovedByMe || (self.pr_tab == PrTab::Reviewing && self.me.is_some())).collect()
+    }
+
+    fn active_pr_filter(&self) -> PrFilter {
+        if self.pr_filters().contains(&self.pr_filter) { self.pr_filter } else { PrFilter::All }
+    }
+
+    /// Exactly the rows the PR list shows, in order (also what the keyboard cursor walks).
+    pub(crate) fn shown_prs(&self, cx: &App) -> Vec<&PullRequest> {
+        let me = self.me.as_ref().map(|u| u.name.as_str());
+        let filter = self.active_pr_filter();
+        self.texted_prs(cx).into_iter().filter(|pr| filter.matches(pr, me)).collect()
+    }
+
     pub(crate) fn render_prs_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let ticket = self.current_issue().map(|i| i.summary.key.clone());
         let tab = self.pr_tab;
@@ -309,13 +339,12 @@ impl Hub {
             PrTab::Mine => "Opened by you".to_string(),
             PrTab::Ticket => format!("Linked to {}", ticket.clone().unwrap_or_default()),
         };
-        // The list's own search box and the sidebar search both narrow it down.
-        let queries = [self.pr_search.read(cx).value().trim().to_lowercase(), self.search.read(cx).value().trim().to_lowercase()];
         let me = self.me.as_ref().map(|u| u.name.as_str());
-        let texted: Vec<&PullRequest> = found.pull_requests.iter().filter(|pr| queries.iter().all(|q| pr_matches_text(pr, q))).collect();
-        let filters: Vec<PrFilter> = PrFilter::ALL.into_iter().filter(|f| *f != PrFilter::NotApprovedByMe || (tab == PrTab::Reviewing && me.is_some())).collect();
-        let filter = if filters.contains(&self.pr_filter) { self.pr_filter } else { PrFilter::All };
-        let shown: Vec<&PullRequest> = texted.iter().copied().filter(|pr| filter.matches(pr, me)).collect();
+        let texted = self.texted_prs(cx);
+        let filters = self.pr_filters();
+        let filter = self.active_pr_filter();
+        let shown = self.shown_prs(cx);
+        let cursor = self.pr_cursor;
         let chips = h_flex().px_5().pb_3().gap_2().flex_wrap().children(filters.iter().map(|&f| {
             let n = texted.iter().filter(|pr| f.matches(pr, me)).count();
             let active = f == filter;
@@ -361,7 +390,7 @@ impl Hub {
         } else if shown.is_empty() {
             ui::empty(IconName::Search, "No matches", "No pull request matches your search and filter.").into_any_element()
         } else {
-            v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true))).into_any_element()
+            v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true).when(cursor == Some(i), |el| el.bg(c(theme::SELECTED))))).into_any_element()
         };
         let count = if shown.len() == found.pull_requests.len() { format!("{}", shown.len()) } else { format!("{} of {}", shown.len(), found.pull_requests.len()) };
         let table = ui::card()
@@ -384,7 +413,7 @@ impl Hub {
 }
 
 /// A PR row: state tile, title + details, reviewers, comments, state pill.
-pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> impl IntoElement {
+pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> Stateful<Div> {
     let url = pr.url.clone();
     let hex = pr_hex(pr.state);
     let branches = match (&pr.source_branch, &pr.target_branch) {

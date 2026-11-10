@@ -17,6 +17,8 @@ mod pulls;
 mod scan;
 mod settings;
 mod shell;
+mod shortcuts;
+mod status_select;
 mod theme;
 mod tickets;
 mod ui;
@@ -55,6 +57,7 @@ fn main() {
         let accent = ultira_atlassian::Config::load().accent.as_deref().and_then(theme::parse_hex).unwrap_or(theme::DEFAULT_ACCENT);
         theme::init(cx, accent);
         nav::bind_keys(cx);
+        shortcuts::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

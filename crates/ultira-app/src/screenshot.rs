@@ -26,6 +26,26 @@ impl Screenshot {
             return;
         }
         self.frames_after_load += 1;
+        // `ULTIRA_KEYS="cmd-3 j j"` replays keystrokes through the real key dispatch first.
+        if self.frames_after_load == 4
+            && let Ok(keys) = std::env::var("ULTIRA_KEYS")
+        {
+            let keys: Vec<String> = keys.split_whitespace().map(str::to_string).collect();
+            window.on_next_frame(move |window, cx| {
+                for key in keys {
+                    // Dev-only, once per run: the parser wants 'static text.
+                    let key: &'static str = Box::leak(key.into_boxed_str());
+                    let stroke = Keystroke::parse(key).map_err(|e| e.to_string());
+                    match stroke {
+                        Ok(stroke) => {
+                            let handled = window.dispatch_keystroke(stroke, cx);
+                            eprintln!("key {key}: {}", if handled { "handled" } else { "not handled" });
+                        }
+                        Err(err) => eprintln!("key {key}: {err}"),
+                    }
+                }
+            });
+        }
         if self.frames_after_load != 12 {
             return;
         }

@@ -150,7 +150,7 @@ impl Hub {
         self.load_issues(cx);
     }
 
-    fn filtered_issues(&self, cx: &App) -> Vec<&IssueSummary> {
+    pub(crate) fn filtered_issues(&self, cx: &App) -> Vec<&IssueSummary> {
         let q = self.search.read(cx).value().to_lowercase();
         let mut issues: Vec<&IssueSummary> = self
             .issues

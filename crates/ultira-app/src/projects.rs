@@ -153,7 +153,7 @@ impl Hub {
         let ticket = self.context.as_ref().filter(|c| project.has_branch_for(&c.key)).map(|c| c.key.clone()).or_else(|| ultira_git::issue_key(&branch));
         let ide = project.used_by.first().or(project.preferred.as_ref().map(|p| &p.0)).cloned();
         let dirty = project.dirty_files();
-        ui::table_row(("project", index), false)
+        ui::table_row(("project", index), self.selected == Some(index))
             .h(px(60.))
             .on_click(cx.listener(move |this, _, _, cx| this.open_project(index, cx)))
             .child(

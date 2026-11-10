@@ -77,6 +77,14 @@ pub struct Hub {
     pub(crate) issue: Option<Issue>,
     pub(crate) issue_loading: bool,
     pub(crate) transitions: Vec<Transition>,
+    pub(crate) status_select: Option<crate::status_select::StatusSelect>,
+    /// The root view's focus: page shortcuts apply while it (not a text field) has focus.
+    pub(crate) focus: FocusHandle,
+    /// Page the focus was last placed for (see `refocus_on_page_change`).
+    pub(crate) focused_page: &'static str,
+    pub(crate) shortcuts_open: bool,
+    /// Keyboard cursor in the PR list.
+    pub(crate) pr_cursor: Option<usize>,
     pub(crate) comment: Entity<InputState>,
     /// The ticket every action is scoped to; `None` shows everything.
     pub(crate) context: Option<IssueSummary>,
@@ -196,6 +204,11 @@ impl Hub {
             issue: None,
             issue_loading: false,
             transitions: Vec::new(),
+            status_select: None,
+            focus: cx.focus_handle(),
+            focused_page: "",
+            shortcuts_open: false,
+            pr_cursor: None,
             comment,
             context: None,
             ticket_open: false,
@@ -245,6 +258,7 @@ impl Hub {
         hub.start_notifications(cx);
         hub.start_agents(cx);
         hub.start_mcp(cx);
+        window.focus(&hub.focus, cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, window, cx);
         hub

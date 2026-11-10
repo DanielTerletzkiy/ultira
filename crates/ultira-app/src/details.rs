@@ -16,7 +16,6 @@ impl Hub {
     pub(crate) fn render_ticket_side(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(issue) = self.current_issue() else { return div().into_any_element() };
         let s = &issue.summary;
-        let key = s.key.clone();
         let prop = |label: &'static str, value: AnyElement| {
             h_flex()
                 .flex_shrink_0()
@@ -37,19 +36,7 @@ impl Hub {
 
         let details = ui::card()
             .flex_shrink_0()
-            .child(ui::card_header("Details", "").child(ui::dot_pill(s.status.name.clone(), theme::status_hex(s.status.category))))
-            .when(!self.transitions.is_empty(), |el| {
-                el.child(
-                    h_flex().px_5().pb_3().gap_2().flex_wrap().children(self.transitions.iter().filter(|t| t.to.name != s.status.name).map(|t| {
-                        let (k, id, name) = (key.clone(), t.id.clone(), t.name.clone());
-                        ui::outline_button(SharedString::from(format!("tr-{}", t.id)), Some(IconName::ArrowRight), t.name.clone())
-                            .h(px(28.))
-                            .text_size(px(13.))
-                            .tooltip_text(format!("Move to {}", t.to.name))
-                            .on_click(cx.listener(move |this, _, _, cx| this.run_transition(k.clone(), id.clone(), name.clone(), cx)))
-                    })),
-                )
-            })
+            .child(ui::card_header("Details", "").child(self.render_status_select(&s.status.name, theme::status_hex(s.status.category))))
             .child(
                 v_flex()
                     .pb_3()
