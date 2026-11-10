@@ -60,7 +60,7 @@ pub fn parse_branches(response: &Value) -> Vec<RemoteBranch> {
         .flatten()
         .flat_map(|d| d["branches"].as_array().into_iter().flatten())
         .filter_map(|b| {
-            let repo = b["repository"]["name"].as_str().unwrap_or_default().to_string();
+            let repo = b["url"].as_str().and_then(repo_from_url).unwrap_or_else(|| b["repository"]["name"].as_str().unwrap_or_default().to_string());
             Some(RemoteBranch {
                 name: b["name"].as_str()?.into(),
                 url: b["url"].as_str().unwrap_or_default().into(),
@@ -98,6 +98,24 @@ pub fn parse(response: &Value) -> Vec<PullRequest> {
         .collect()
 }
 
+/// `owner/name` of the repository a PR or branch link points into, like the providers' own APIs
+/// name it (Jira's `repositoryName` can be a bare or display name): `bitbucket.org/ws/repo/…`,
+/// `github.com/owner/repo/…`, Bitbucket Data Center's `…/projects/KEY/repos/slug/…` and
+/// `…/users/name/repos/slug/…` (`~name/slug`).
+fn repo_from_url(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest).split(['?', '#']).next()?;
+    let mut segments = rest.split('/').filter(|s| !s.is_empty());
+    let host = segments.next()?.to_lowercase();
+    let path: Vec<&str> = segments.collect();
+    match host.trim_start_matches("www.") {
+        "bitbucket.org" | "github.com" => (path.len() >= 2).then(|| format!("{}/{}", path[0], path[1])),
+        _ => path.windows(4).find(|w| matches!(w[0], "projects" | "users") && w[2] == "repos").map(|w| {
+            let owner = if w[0] == "users" { format!("~{}", w[1]) } else { w[1].to_string() };
+            format!("{owner}/{}", w[3])
+        }),
+    }
+}
+
 fn parse_pr(v: &Value) -> Option<PullRequest> {
     let url = v["url"].as_str()?.to_string();
     let provider = if url.contains("github.com") {
@@ -117,7 +135,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
     Some(PullRequest {
         provider,
         details: false,
-        repo: v["repositoryName"].as_str().unwrap_or_default().into(),
+        repo: repo_from_url(&url).unwrap_or_else(|| v["repositoryName"].as_str().unwrap_or_default().into()),
         number: number.parse().ok()?,
         title: v["name"].as_str().unwrap_or_default().into(),
         state,
@@ -158,8 +176,27 @@ mod tests {
         let prs = parse(&v);
         assert_eq!(prs.len(), 1);
         assert_eq!((prs[0].number, prs[0].state, prs[0].provider), (100, PrState::Merged, Provider::BitbucketCloud));
+        assert_eq!(prs[0].repo, "check24/fvk-infrastructure");
         assert_eq!(prs[0].reviewers[0].review, Review::Approved);
         assert!(path("77229", "bitbucket").contains("issueId=77229&applicationType=bitbucket"));
+    }
+
+    #[test]
+    fn repository_from_links() {
+        assert_eq!(repo_from_url("https://bitbucket.check24.de/projects/VVTHV/repos/hhv-core/pull-requests/42/overview").as_deref(), Some("VVTHV/hhv-core"));
+        assert_eq!(repo_from_url("https://bitbucket.check24.de/users/daniel.terletzkiy/repos/dots/pull-requests/3").as_deref(), Some("~daniel.terletzkiy/dots"));
+        assert_eq!(repo_from_url("https://git.example.com/bitbucket/projects/AB/repos/x/browse?at=refs/heads/y").as_deref(), Some("AB/x"));
+        assert_eq!(repo_from_url("https://bitbucket.org/check24/fvk/branch/FFMTF-2070-go-live").as_deref(), Some("check24/fvk"));
+        assert_eq!(repo_from_url("https://www.github.com/o/r/pull/12#discussion").as_deref(), Some("o/r"));
+        assert_eq!(repo_from_url("https://bitbucket.org/check24"), None);
+        assert_eq!(repo_from_url("https://gitlab.example.com/a/b/-/merge_requests/1"), None);
+
+        // A display name from Jira is replaced by the repository the link points into.
+        let v = serde_json::json!({ "detail": [{ "pullRequests": [{
+            "id": "#42", "name": "x", "url": "https://bitbucket.check24.de/projects/VVTHV/repos/hhv-core/pull-requests/42",
+            "status": "OPEN", "repositoryName": "HHV Core"
+        }]}]});
+        assert_eq!(parse(&v)[0].repo, "VVTHV/hhv-core");
     }
 
     #[test]

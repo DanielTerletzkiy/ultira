@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use crate::theme::{self, AMBER, BORDER, CARD, HOVER, SELECTED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, WHITE, c, tint};
 
-/// Plain-text tooltip on any interactive element.
+/// Plain-text tooltip on any interactive element; `\n` breaks lines.
 pub trait TooltipText {
     fn tooltip_text(self, text: impl Into<SharedString>) -> Self;
 }
@@ -16,7 +16,11 @@ pub trait TooltipText {
 impl TooltipText for Stateful<Div> {
     fn tooltip_text(self, text: impl Into<SharedString>) -> Self {
         let text: SharedString = text.into();
-        self.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx))
+        self.tooltip(move |window, cx| {
+            let text = text.clone();
+            // Tooltips are laid out without a width limit, so long text never wraps on its own.
+            gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(px(360.)).child(text.clone())).build(window, cx)
+        })
     }
 }
 

@@ -5,7 +5,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_forge::{PrState, PullRequest};
+use ultira_agents::State;
+use ultira_forge::{PrState, PullRequest, RepoRef, same_repo};
+use ultira_git::{NewWorktreeReason, Plan};
 
 use crate::hub::{BranchTab, Hub, View};
 use crate::theme::{self, BLUE, BORDER, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
@@ -103,14 +105,36 @@ impl Hub {
         v_flex()
             .pb_2()
             .children(rows.into_iter().enumerate().map(|(n, (project, branch))| {
-                let name = self.projects[project].name.clone();
-                let pr = self.prs.pull_requests.iter().find(|p| p.source_branch.as_deref() == Some(branch.as_str()));
+                let p = &self.projects[project];
+                let name = p.name.clone();
+                let pr = self.prs.pull_requests.iter().find(|pr| pr.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(pr, project));
+                let (place, tip) = self.branch_place(project, &branch);
                 let (open_branch, pr_branch) = (branch.clone(), branch.clone());
                 side_row(("local-branch", n))
                     .child(ui::icon_tile(IconName::GitBranch, theme::accent(), 30.))
-                    .child(v_flex().flex_1().min_w_0().child(div().text_size(px(14.)).font_medium().truncate().child(name)).child(ui::faint(branch.clone()).truncate()))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(14.)).font_medium().truncate().child(name))
+                            .child(ui::faint(format!("{branch} · {place}")).truncate()),
+                    )
                     .map(|el| match pr {
-                        Some(pr) => el.child(ui::pill(format!("#{}", pr.number), pr_hex(pr.state))),
+                        Some(pr) => {
+                            let url = pr.url.clone();
+                            let tip = format!("Pull request #{} · {} · {}\nClick to open it in {}", pr.number, pr_state_label(pr.state), pr.title, pr.provider.label());
+                            el.child(
+                                div()
+                                    .id(("local-pr", n))
+                                    .cursor_pointer()
+                                    .child(ui::pill(format!("#{}", pr.number), pr_hex(pr.state)))
+                                    .tooltip_text(tip)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.open_url(&url);
+                                    }),
+                            )
+                        }
                         None => el.child(
                             ui::ghost_icon(("create-pr", n), IconName::GitPullRequestCreate).tooltip_text("Create pull request").on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -120,11 +144,73 @@ impl Hub {
                     })
                     .child(
                         ui::ghost_icon(("open-local", n), IconName::FolderOpen)
-                            .tooltip_text("Open in IDE")
+                            .tooltip_text(tip)
                             .on_click(cx.listener(move |this, _, _, cx| this.open_branch(project, open_branch.clone(), cx))),
                     )
             }))
             .into_any_element()
+    }
+
+    /// Where `branch` lives in the project, and what the open button will do about it.
+    pub(crate) fn branch_place(&self, project: usize, branch: &str) -> (String, String) {
+        let p = &self.projects[project];
+        let ide = p.preferred.as_ref().map_or("your IDE", |(id, _)| ultira_ide::product_name(id));
+        let Some(status) = p.status.as_ref() else { return ("".into(), format!("Open in {ide}")) };
+        let current = status.branch.clone().unwrap_or_else(|| "a detached HEAD".into());
+        let agents = self.main_checkout_agents(project);
+        match status.checkout_plan(branch, agents.iter().any(|a| a.state != State::Idle)) {
+            Plan::Current => ("checked out".into(), format!("Open {} in {ide}", p.name)),
+            Plan::InWorktree(path) => {
+                let agent = self.agents.iter().find(|a| a.state != State::Done && a.cwd.starts_with(&path));
+                let place = match agent {
+                    Some(a) => format!("{} works on it in a worktree", a.tool.name()),
+                    None if path.components().any(|c| c.as_os_str() == ".claude") => "in a Claude Code worktree".into(),
+                    None => "in a worktree".into(),
+                };
+                let tip = format!("Opens the worktree in {ide}\n{}\nRemove it to switch {} to {branch}", crate::projects::short_home(&path), p.name);
+                (place, tip)
+            }
+            Plan::Switch => {
+                let (place, tip) = (format!("switches from {current}"), format!("Switch {} from {current} to {branch} and open it in {ide}", p.name));
+                // Any agent left in the main checkout is idle (a busy one keeps it as it is).
+                match agents.first() {
+                    Some(a) => (format!("{place}, where {} is idle", a.tool.name()), format!("{tip}\n{} is idle there and will continue on {branch}", a.tool.name())),
+                    None => (place, tip),
+                }
+            }
+            Plan::NewWorktree(reason) => (
+                "opens in a new worktree".into(),
+                format!("{}, so {branch} opens in a new worktree next to it, in {ide}", self.worktree_reason(project, reason)),
+            ),
+        }
+    }
+
+    /// Why a branch gets a new worktree instead of the project's main checkout, as a clause.
+    pub(crate) fn worktree_reason(&self, project: usize, reason: NewWorktreeReason) -> String {
+        let p = &self.projects[project];
+        match reason {
+            NewWorktreeReason::LocalChanges => format!("{} has uncommitted changes on {}", p.name, p.branch().unwrap_or("a detached HEAD")),
+            NewWorktreeReason::OperationInProgress(what) => format!("{} is in the middle of {what}", p.name),
+            NewWorktreeReason::UnsavedDetachedCommits => format!("{} is on a detached HEAD with commits no branch has", p.name),
+            NewWorktreeReason::MainCheckoutBusy => {
+                let agent = self.main_checkout_agents(project).into_iter().find(|a| a.state != State::Idle);
+                format!("{} is busy in {}", agent.map_or("an agent", |a| a.tool.name()), p.name)
+            }
+            NewWorktreeReason::UntrackedInTheWay => format!("{} has untracked or ignored files the branch would overwrite", p.name),
+        }
+    }
+
+    /// The project's repository on its forge, from its `origin` remote.
+    pub(crate) fn project_repo(&self, project: usize) -> Option<RepoRef> {
+        let server = self.forges.bitbucket_server.as_ref().map(|s| s.host().to_string());
+        RepoRef::parse(self.projects[project].status.as_ref()?.remote_url.as_deref()?, server.as_deref())
+    }
+
+    /// The PR belongs to this project's repository, not just to a branch of the same name
+    /// (see [`PullRequest::in_repo`]).
+    pub(crate) fn pr_in_project(&self, pr: &PullRequest, project: usize) -> bool {
+        let others = (0..self.projects.len()).filter(|&i| i != project).filter_map(|i| self.project_repo(i));
+        self.project_repo(project).is_some_and(|repo| pr.in_repo(&repo, others))
     }
 
     /// Branches and commits Jira's development panel knows about (pushed to Bitbucket / GitHub).
@@ -136,11 +222,8 @@ impl Hub {
             .when(self.remote_branches.is_empty(), |el| el.child(div().px_5().pb_3().child(ui::faint("No branches linked in Jira yet."))))
             .children(self.remote_branches.iter().enumerate().map(|(n, b)| {
                 let url = b.url.clone();
-                let pr = self.prs.pull_requests.iter().find(|p| p.source_branch.as_deref() == Some(b.name.as_str()));
-                let repo_name = b.repo.rsplit('/').next().unwrap_or_default().to_string();
-                let local = self.projects.iter().position(|p| {
-                    !repo_name.is_empty() && p.status.as_ref().and_then(|s| s.remote_url.as_deref()).is_some_and(|u| u.trim_end_matches(".git").ends_with(&repo_name))
-                });
+                let pr = self.prs.pull_requests.iter().find(|p| p.source_branch.as_deref() == Some(b.name.as_str()) && same_repo(&p.repo, &b.repo));
+                let local = (0..self.projects.len()).find(|&i| self.project_repo(i).is_some_and(|r| same_repo(&b.repo, &r.full_name())));
                 let create_url = b.create_pr_url.clone();
                 let branch = b.name.clone();
                 side_row(("server-branch", n))
@@ -197,6 +280,15 @@ impl Hub {
 
 fn side_row(id: impl Into<ElementId>) -> Stateful<Div> {
     h_flex().id(id).flex_shrink_0().min_h(px(50.)).px_5().gap_3().cursor_pointer().hover(|el| el.bg(c(theme::HOVER)))
+}
+
+fn pr_state_label(state: PrState) -> &'static str {
+    match state {
+        PrState::Open => "open",
+        PrState::Draft => "draft",
+        PrState::Merged => "merged",
+        PrState::Declined => "declined",
+    }
 }
 
 pub(crate) fn pr_hex(state: PrState) -> u32 {

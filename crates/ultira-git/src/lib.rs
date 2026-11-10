@@ -44,6 +44,13 @@ pub struct RepoStatus {
     pub branch: Option<String>,
     pub default_branch: Option<String>,
     pub dirty_files: usize,
+    /// Modified, staged or conflicted tracked files (`dirty_files` minus untracked ones).
+    pub tracked_changes: usize,
+    /// A rebase, am, merge, cherry-pick, revert or bisect under way in the main checkout.
+    pub operation: Option<Operation>,
+    /// Commits only a detached HEAD has (no branch, remote or tag): a switch would orphan them.
+    /// 1 when they couldn't be counted, to stay on the safe side.
+    pub detached_commits: usize,
     pub ahead: u32,
     pub behind: u32,
     pub remote_url: Option<String>,
@@ -58,8 +65,28 @@ impl RepoStatus {
         self.dirty_files > 0
     }
 
+    /// What [`checkout_branch`] will do for `branch`, without doing it. `keep_main`: the main
+    /// checkout is in use (an agent works there) and must stay as it is.
+    pub fn checkout_plan(&self, branch: &str, keep_main: bool) -> Plan {
+        if let Some(wt) = self.worktree_for(branch) {
+            return if wt.is_main { Plan::Current } else { Plan::InWorktree(wt.path.clone()) };
+        }
+        let reason = match &self.operation {
+            // Being rebased or bisected there: git counts it as checked out.
+            Some(op) if op.branch.as_deref() == Some(branch) => return Plan::Current,
+            Some(op) => NewWorktreeReason::OperationInProgress(op.what),
+            None if self.tracked_changes > 0 => NewWorktreeReason::LocalChanges,
+            None if self.detached_commits > 0 => NewWorktreeReason::UnsavedDetachedCommits,
+            None if keep_main => NewWorktreeReason::MainCheckoutBusy,
+            None => return Plan::Switch,
+        };
+        Plan::NewWorktree(reason)
+    }
+
+    /// The worktree `branch` is checked out in. One whose folder was deleted by hand holds
+    /// nothing: [`checkout_branch`] drops git's record of it.
     pub fn worktree_for(&self, branch: &str) -> Option<&Worktree> {
-        self.worktrees.iter().find(|w| w.branch.as_deref() == Some(branch))
+        self.worktrees.iter().find(|w| !w.missing && w.branch.as_deref() == Some(branch))
     }
 }
 
@@ -173,6 +200,10 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, found: &mut Vec<PathBuf>, se
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
+    git_env(repo, args, &[])
+}
+
+fn git_env(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -180,6 +211,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         // Reads must never take index.lock: agents may be committing in the same checkout.
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .envs(env.iter().copied())
         .output()
         .with_context(|| format!("running git {}", args.join(" ")))?;
     if !out.status.success() {
@@ -201,7 +233,15 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
             status.behind = parts.next().and_then(|b| b.trim_start_matches('-').parse().ok()).unwrap_or(0);
         } else if !line.starts_with('#') && !line.is_empty() {
             status.dirty_files += 1;
+            if !line.starts_with("? ") {
+                status.tracked_changes += 1;
+            }
         }
+    }
+    status.operation = git_dir(repo).and_then(|dir| operation(&dir));
+    if status.branch.is_none() {
+        let orphans = git(repo, &["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"]);
+        status.detached_commits = orphans.ok().and_then(|n| n.trim().parse().ok()).unwrap_or(1);
     }
 
     status.remote_url = git(repo, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string());
@@ -227,6 +267,33 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         wt.dirty_files = git(&wt.path, &["status", "--porcelain", "--untracked-files=normal"]).map(|s| s.lines().count()).unwrap_or(0);
     }
     Ok(status)
+}
+
+/// What git is in the middle of in the checkout with this git dir, from the files it keeps
+/// meanwhile.
+fn operation(git_dir: &Path) -> Option<Operation> {
+    const MARKERS: [(&str, &str, Option<&str>); 7] = [
+        ("rebase-merge", "a rebase", Some("rebase-merge/head-name")),
+        // `git am` keeps its state where `git rebase --apply` does.
+        ("rebase-apply/applying", "an am session", None),
+        ("rebase-apply", "a rebase", Some("rebase-apply/head-name")),
+        ("MERGE_HEAD", "a merge", None),
+        ("CHERRY_PICK_HEAD", "a cherry-pick", None),
+        ("REVERT_HEAD", "a revert", None),
+        ("BISECT_LOG", "a bisect", Some("BISECT_START")),
+    ];
+    let Some((_, what, branch_file)) = MARKERS.into_iter().find(|(marker, ..)| git_dir.join(marker).exists()) else {
+        // Between the picks of a cherry-pick or revert of several commits only the todo list is
+        // left, and git still refuses to switch.
+        let todo = std::fs::read_to_string(git_dir.join("sequencer/todo")).ok()?;
+        let what = if todo.split_whitespace().next()? == "revert" { "a revert" } else { "a cherry-pick" };
+        return Some(Operation { what, branch: None });
+    };
+    let branch = branch_file
+        .and_then(|file| std::fs::read_to_string(git_dir.join(file)).ok())
+        .map(|name| name.trim().trim_start_matches("refs/heads/").to_string())
+        .filter(|name| !name.is_empty());
+    Some(Operation { what, branch })
 }
 
 fn default_branch(repo: &Path) -> Option<String> {
@@ -259,73 +326,126 @@ pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
     Ok(list)
 }
 
+/// Something git is in the middle of in a checkout. Switching branches would break into it
+/// (git refuses to, except while bisecting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operation {
+    /// "a rebase", "an am session", "a merge", "a cherry-pick", "a revert" or "a bisect".
+    pub what: &'static str,
+    /// The branch being rebased or bisected.
+    pub branch: Option<String>,
+}
+
+/// What opening a branch will do (see [`RepoStatus::checkout_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// It's in the main checkout already.
+    Current,
+    /// Checked out in this linked worktree; git allows a branch in one place only.
+    InWorktree(PathBuf),
+    /// The main checkout switches to it and untracked files come along — unless they'd be
+    /// overwritten (or ignored ones the branch tracks): then git refuses and it gets a new
+    /// worktree after all ([`NewWorktreeReason::UntrackedInTheWay`]).
+    Switch,
+    /// The main checkout stays as it is, and the branch gets a worktree of its own.
+    NewWorktree(NewWorktreeReason),
+}
+
+/// Why a branch opens in a new worktree instead of the main checkout switching to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewWorktreeReason {
+    /// Uncommitted changes to tracked files.
+    LocalChanges,
+    /// A rebase, merge, … is under way ([`Operation::what`]).
+    OperationInProgress(&'static str),
+    /// It's on a detached HEAD with commits no branch has, which a switch would orphan.
+    UnsavedDetachedCommits,
+    /// The caller keeps the main checkout as it is: an agent works there.
+    MainCheckoutBusy,
+    /// Git refused to switch: untracked or ignored files would have been overwritten.
+    UntrackedInTheWay,
+}
+
 /// Where a branch should be opened, and what had to happen to get there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checkout {
     /// The branch is already checked out at this path (main checkout or a worktree).
     AlreadyThere(PathBuf),
-    /// The main checkout was clean and was switched to the branch.
+    /// The main checkout was switched to the branch.
     Switched(PathBuf),
-    /// The main checkout had local changes, so a new worktree was created for the branch.
-    NewWorktree(PathBuf),
+    /// A new worktree was created for the branch, and why the main checkout didn't switch.
+    NewWorktree(PathBuf, NewWorktreeReason),
 }
 
 impl Checkout {
     pub fn path(&self) -> &Path {
         match self {
-            Checkout::AlreadyThere(p) | Checkout::Switched(p) | Checkout::NewWorktree(p) => p,
+            Checkout::AlreadyThere(p) | Checkout::Switched(p) | Checkout::NewWorktree(p, _) => p,
         }
     }
 }
 
-/// Makes `branch` available on disk without ever discarding or stashing work:
-/// reuse an existing worktree, switch a clean checkout, or add a sibling worktree
-/// at `<repo>.worktrees/<branch>`. A branch that doesn't exist yet is created from
-/// the default branch.
-pub fn checkout_branch(repo: &Path, branch: &str) -> Result<Checkout> {
+/// Makes `branch` available on disk without ever discarding or stashing work, as
+/// [`RepoStatus::checkout_plan`] predicts: reuse where it's checked out, switch the main
+/// checkout, or add a sibling worktree at `<repo>.worktrees/<branch>`. A branch that doesn't
+/// exist yet is created from the default branch.
+pub fn checkout_branch(repo: &Path, branch: &str, keep_main: bool) -> Result<Checkout> {
     let status = status(repo)?;
-    if let Some(wt) = status.worktree_for(branch) {
-        return Ok(Checkout::AlreadyThere(wt.path.clone()));
-    }
-    let exists = status.branches.iter().any(|b| b == branch);
-    let base = status.default_branch.clone().unwrap_or_else(|| "HEAD".into());
-
-    if !status.is_dirty() {
-        if exists {
-            git(repo, &["switch", branch])?;
-        } else {
-            git(repo, &["switch", "-c", branch, &base])?;
-        }
-        return Ok(Checkout::Switched(repo.to_path_buf()));
-    }
-
+    let planned = match status.checkout_plan(branch, keep_main) {
+        Plan::Current => return Ok(Checkout::AlreadyThere(repo.to_path_buf())),
+        Plan::InWorktree(path) => return Ok(Checkout::AlreadyThere(path)),
+        Plan::Switch => None,
+        Plan::NewWorktree(reason) => Some(reason),
+    };
     let path = worktree_path(repo, branch);
-    let path_str = path.to_string_lossy();
-    if exists {
-        git(repo, &["worktree", "add", &path_str, branch])?;
-    } else {
-        git(repo, &["worktree", "add", "-b", branch, &path_str, &base])?;
+    // A worktree whose folder was deleted by hand still holds its branch and path in git's
+    // records; dropping them loses nothing.
+    for stale in status.worktrees.iter().filter(|w| w.missing && (w.branch.as_deref() == Some(branch) || w.path == path)) {
+        git(repo, &["worktree", "remove", &stale.path.to_string_lossy()])?;
     }
-    Ok(Checkout::NewWorktree(path))
+    let base = status.default_branch.clone().unwrap_or_else(|| "HEAD".into());
+    let new_from = (!status.branches.iter().any(|b| b == branch)).then_some(base.as_str());
+    let reason = match planned {
+        Some(reason) => reason,
+        None => {
+            if switch(repo, branch, new_from)? {
+                return Ok(Checkout::Switched(repo.to_path_buf()));
+            }
+            NewWorktreeReason::UntrackedInTheWay
+        }
+    };
+    let path_str = path.to_string_lossy();
+    match new_from {
+        None => git(repo, &["worktree", "add", &path_str, branch])?,
+        Some(base) => git(repo, &["worktree", "add", "-b", branch, &path_str, base])?,
+    };
+    Ok(Checkout::NewWorktree(path, reason))
+}
+
+/// Switches the main checkout to `branch`, created from `new_from` if given. Ignored files the
+/// branch tracks (`.env`, local config) are never overwritten: `Ok(false)` when git refuses
+/// because untracked or ignored files are in the way, which leaves everything as it was. Any
+/// other failure (a lock, a hook) is an error.
+fn switch(repo: &Path, branch: &str, new_from: Option<&str>) -> Result<bool> {
+    let head = || git_dir(repo).and_then(|dir| std::fs::read_to_string(dir.join("HEAD")).ok());
+    let before = head();
+    let mut args = vec!["switch", "--no-overwrite-ignore"];
+    match new_from {
+        Some(base) => args.extend(["-c", branch, base]),
+        None => args.push(branch),
+    }
+    // English messages, to tell that refusal apart.
+    let Err(err) = git_env(repo, &args, &[("LC_ALL", "C")]) else { return Ok(true) };
+    let message = err.to_string();
+    let in_the_way = message.contains("untracked working tree files would be") || message.contains("would lose untracked files");
+    if in_the_way && head() == before { Ok(false) } else { Err(err) }
 }
 
 /// A checkout of `branch` for an AI agent: wherever it is already checked out, else a new
-/// sibling worktree. Unlike [`checkout_branch`] it never switches an existing checkout, so an
-/// agent can't pull the branch out from under you or another agent.
+/// sibling worktree. It never switches the main checkout, so an agent can't pull the branch out
+/// from under you or another agent.
 pub fn agent_worktree(repo: &Path, branch: &str) -> Result<Checkout> {
-    let status = status(repo)?;
-    if let Some(wt) = status.worktree_for(branch) {
-        return Ok(Checkout::AlreadyThere(wt.path.clone()));
-    }
-    let path = worktree_path(repo, branch);
-    let path_str = path.to_string_lossy();
-    if status.branches.iter().any(|b| b == branch) {
-        git(repo, &["worktree", "add", &path_str, branch])?;
-    } else {
-        let base = status.default_branch.clone().unwrap_or_else(|| "HEAD".into());
-        git(repo, &["worktree", "add", "-b", branch, &path_str, &base])?;
-    }
-    Ok(Checkout::NewWorktree(path))
+    checkout_branch(repo, branch, true)
 }
 
 /// Adds `pattern` to the repository's local ignore list (`info/exclude`, shared by all
@@ -407,17 +527,20 @@ pub fn worktree_path(repo: &Path, branch: &str) -> PathBuf {
 /// The checked-out branch of the repository or worktree containing `path`, read straight from
 /// `HEAD` (no `git` process), so it is cheap enough to call often. `None` when detached.
 pub fn head_branch(path: &Path) -> Option<String> {
-    let dot_git = path.ancestors().map(|dir| dir.join(".git")).find(|g| g.exists())?;
-    // In a linked worktree `.git` is a file pointing at the real git dir.
-    let git_dir = if dot_git.is_file() {
-        let text = std::fs::read_to_string(&dot_git).ok()?;
-        let target = PathBuf::from(text.strip_prefix("gitdir:")?.trim());
-        if target.is_absolute() { target } else { dot_git.parent()?.join(target) }
-    } else {
-        dot_git
-    };
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = std::fs::read_to_string(git_dir(path)?.join("HEAD")).ok()?;
     head.trim().strip_prefix("ref: refs/heads/").map(str::to_string)
+}
+
+/// The git dir of the repository or worktree containing `path`, found without running git.
+fn git_dir(path: &Path) -> Option<PathBuf> {
+    let dot_git = path.ancestors().map(|dir| dir.join(".git")).find(|g| g.exists())?;
+    if !dot_git.is_file() {
+        return Some(dot_git);
+    }
+    // In a linked worktree or a submodule `.git` is a file pointing at the real git dir.
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let target = PathBuf::from(text.strip_prefix("gitdir:")?.trim());
+    Some(if target.is_absolute() { target } else { dot_git.parent()?.join(target) })
 }
 
 /// Extracts a Jira-style issue key (`ABC-123`) from a branch name.
@@ -464,12 +587,16 @@ mod tests {
         assert!(ok, "git {args:?}");
     }
 
+    fn commit(dir: &Path, message: &str) {
+        sh(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", message]);
+    }
+
     #[test]
     fn agent_worktree_never_switches_and_exclude_is_idempotent() {
         let (_tmp, repo) = fixture();
         let before = head_branch(&repo);
         let first = agent_worktree(&repo, "ABC-9-agent").unwrap();
-        assert!(matches!(first, Checkout::NewWorktree(_)));
+        assert!(matches!(first, Checkout::NewWorktree(..)));
         assert_eq!(head_branch(&repo), before, "main checkout untouched");
         assert!(matches!(agent_worktree(&repo, "ABC-9-agent").unwrap(), Checkout::AlreadyThere(p) if p == first.path()));
         exclude(first.path(), ".ultira/").unwrap();
@@ -576,6 +703,152 @@ mod tests {
     }
 
     #[test]
+    fn untracked_files_dont_block_a_switch() {
+        let (_tmp, repo) = fixture();
+        std::fs::write(repo.join("scratch.txt"), "x").unwrap();
+        let st = status(&repo).unwrap();
+        assert_eq!((st.dirty_files, st.tracked_changes), (1, 0));
+        assert_eq!(st.checkout_plan("ABC-6", false), Plan::Switch);
+        assert_eq!(checkout_branch(&repo, "ABC-6", false).unwrap(), Checkout::Switched(repo.clone()));
+        assert!(repo.join("scratch.txt").exists(), "untracked file carried over");
+        assert_eq!(status(&repo).unwrap().checkout_plan("ABC-6", false), Plan::Current);
+        let wt = agent_worktree(&repo, "ABC-7").unwrap().path().to_path_buf();
+        assert_eq!(status(&repo).unwrap().checkout_plan("ABC-7", false), Plan::InWorktree(wt));
+    }
+
+    #[test]
+    fn ignored_files_a_branch_tracks_are_never_overwritten() {
+        let (_tmp, repo) = fixture();
+        // main tracks .env; on `local` it's ignored and holds your own secret.
+        std::fs::write(repo.join(".env"), "SECRET=main").unwrap();
+        sh(&repo, &["add", ".env"]);
+        commit(&repo, "env");
+        sh(&repo, &["switch", "-q", "-c", "local"]);
+        sh(&repo, &["rm", "-q", "--cached", ".env"]);
+        commit(&repo, "untrack env");
+        exclude(&repo, ".env").unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=mine").unwrap();
+        let st = status(&repo).unwrap();
+        assert_eq!((st.dirty_files, st.checkout_plan("main", false)), (0, Plan::Switch));
+        // An existing branch (`git switch`) and a new one from main (`git switch -c`).
+        for branch in ["main", "ABC-8"] {
+            let co = checkout_branch(&repo, branch, false).unwrap();
+            assert_eq!(co, Checkout::NewWorktree(worktree_path(&repo, branch), NewWorktreeReason::UntrackedInTheWay));
+            assert_eq!(std::fs::read_to_string(co.path().join(".env")).unwrap(), "SECRET=main");
+            assert_eq!(std::fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=mine");
+            assert_eq!(head_branch(&repo).as_deref(), Some("local"));
+        }
+    }
+
+    #[test]
+    fn a_failed_switch_is_an_error_not_a_worktree() {
+        let (_tmp, repo) = fixture();
+        // Someone (an agent) is committing in the main checkout.
+        std::fs::write(repo.join(".git/index.lock"), "").unwrap();
+        assert_eq!(status(&repo).unwrap().checkout_plan("ABC-1", false), Plan::Switch);
+        let err = format!("{:#}", checkout_branch(&repo, "ABC-1", false).unwrap_err());
+        assert!(err.contains("index.lock"), "{err}");
+        let st = status(&repo).unwrap();
+        assert_eq!((st.branch.as_deref(), st.worktrees.len()), (Some("main"), 1), "no switch, no worktree");
+        assert!(!st.branches.contains(&"ABC-1".to_string()));
+    }
+
+    #[test]
+    fn rebase_in_progress_keeps_the_main_checkout() {
+        let (_tmp, repo) = fixture();
+        commit(&repo, "two");
+        // The exec after the first pick fails, so the rebase stops there.
+        let rebase = Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t", "rebase", "-q", "-x", "false", "HEAD~1"]).output().unwrap();
+        assert!(!rebase.status.success() && repo.join(".git/rebase-merge").exists());
+        let st = status(&repo).unwrap();
+        assert_eq!(st.operation, Some(Operation { what: "a rebase", branch: Some("main".into()) }));
+        assert_eq!(st.checkout_plan("main", false), Plan::Current, "the branch being rebased is there");
+        let reason = NewWorktreeReason::OperationInProgress("a rebase");
+        assert_eq!(st.checkout_plan("ABC-2", false), Plan::NewWorktree(reason));
+        assert_eq!(checkout_branch(&repo, "ABC-2", false).unwrap(), Checkout::NewWorktree(worktree_path(&repo, "ABC-2"), reason));
+        assert!(repo.join(".git/rebase-merge").exists(), "rebase left alone");
+    }
+
+    #[test]
+    fn a_cherry_pick_stopped_between_picks_keeps_the_main_checkout() {
+        let (_tmp, repo) = fixture();
+        let edit = |file: &str, text: &str, message: &str| {
+            std::fs::write(repo.join(file), text).unwrap();
+            sh(&repo, &["add", file]);
+            commit(&repo, message);
+        };
+        edit("f", "1", "f1");
+        sh(&repo, &["switch", "-q", "-c", "side"]);
+        edit("f", "2", "f2");
+        edit("g", "3", "g");
+        sh(&repo, &["switch", "-q", "main"]);
+        edit("f", "X", "fX");
+        // The first of two picks conflicts and is committed by hand instead of `--continue`: only
+        // the todo list is left, and git won't switch.
+        let pick = Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t", "cherry-pick", "side~1", "side"]).output().unwrap();
+        assert!(!pick.status.success());
+        edit("f", "resolved", "f2, resolved");
+        assert!(!repo.join(".git/CHERRY_PICK_HEAD").exists() && repo.join(".git/sequencer").exists());
+        let reason = NewWorktreeReason::OperationInProgress("a cherry-pick");
+        assert_eq!(status(&repo).unwrap().checkout_plan("ABC-1", false), Plan::NewWorktree(reason));
+        assert_eq!(checkout_branch(&repo, "ABC-1", false).unwrap(), Checkout::NewWorktree(worktree_path(&repo, "ABC-1"), reason));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sequencer")).unwrap();
+        std::fs::write(dir.path().join("sequencer/todo"), "revert 58d9920 f2\n").unwrap();
+        assert_eq!(operation(dir.path()).unwrap().what, "a revert");
+        std::fs::create_dir(dir.path().join("rebase-apply")).unwrap();
+        std::fs::write(dir.path().join("rebase-apply/applying"), "").unwrap();
+        assert_eq!(operation(dir.path()).unwrap().what, "an am session", "not a rebase");
+    }
+
+    #[test]
+    fn commits_only_a_detached_head_has_are_never_left_behind() {
+        let (_tmp, repo) = fixture();
+        sh(&repo, &["switch", "-q", "--detach"]);
+        commit(&repo, "on no branch");
+        std::fs::write(repo.join("scratch.txt"), "x").unwrap();
+        let st = status(&repo).unwrap();
+        assert_eq!((st.branch.as_deref(), st.tracked_changes, st.detached_commits), (None, 0, 1));
+        let reason = NewWorktreeReason::UnsavedDetachedCommits;
+        assert_eq!(st.checkout_plan("main", false), Plan::NewWorktree(reason));
+        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(checkout_branch(&repo, "main", false).unwrap(), Checkout::NewWorktree(worktree_path(&repo, "main"), reason));
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]).unwrap(), head);
+        // Once a branch has them, switching away is safe.
+        sh(&repo, &["branch", "kept"]);
+        let st = status(&repo).unwrap();
+        assert_eq!((st.detached_commits, st.checkout_plan("ABC-3", false)), (0, Plan::Switch));
+    }
+
+    #[test]
+    fn a_busy_main_checkout_stays_put() {
+        let (_tmp, repo) = fixture();
+        let reason = NewWorktreeReason::MainCheckoutBusy;
+        assert_eq!(status(&repo).unwrap().checkout_plan("ABC-1", true), Plan::NewWorktree(reason));
+        assert_eq!(checkout_branch(&repo, "ABC-1", true).unwrap(), Checkout::NewWorktree(worktree_path(&repo, "ABC-1"), reason));
+        assert_eq!(head_branch(&repo).as_deref(), Some("main"));
+        assert_eq!(checkout_branch(&repo, "main", true).unwrap(), Checkout::AlreadyThere(repo.clone()), "nothing to switch");
+    }
+
+    #[test]
+    fn a_worktree_deleted_by_hand_no_longer_holds_its_branch() {
+        let (_tmp, repo) = fixture();
+        for branch in ["ABC-5", "ABC-6"] {
+            std::fs::remove_dir_all(agent_worktree(&repo, branch).unwrap().path()).unwrap();
+        }
+        assert_eq!(status(&repo).unwrap().checkout_plan("ABC-5", false), Plan::Switch);
+        assert_eq!(checkout_branch(&repo, "ABC-5", false).unwrap(), Checkout::Switched(repo.clone()));
+        // With local changes it gets a worktree again, where the deleted one was.
+        std::fs::write(repo.join("dirty.txt"), "x").unwrap();
+        sh(&repo, &["add", "dirty.txt"]);
+        let path = worktree_path(&repo, "ABC-6");
+        assert_eq!(checkout_branch(&repo, "ABC-6", false).unwrap(), Checkout::NewWorktree(path.clone(), NewWorktreeReason::LocalChanges));
+        assert!(path.join(".git").is_file());
+        assert!(status(&repo).unwrap().worktrees.iter().all(|w| !w.missing), "stale records dropped");
+    }
+
+    #[test]
     fn worktree_deleted_by_hand_is_flagged_and_removable() {
         let (_tmp, repo) = fixture();
         let wt = agent_worktree(&repo, "ABC-5").unwrap().path().to_path_buf();
@@ -605,13 +878,17 @@ mod tests {
     #[test]
     fn clean_repo_switches_dirty_repo_gets_worktree() {
         let (_tmp, repo) = fixture();
-        assert_eq!(checkout_branch(&repo, "ABC-1").unwrap(), Checkout::Switched(repo.clone()));
+        assert_eq!(checkout_branch(&repo, "ABC-1", false).unwrap(), Checkout::Switched(repo.clone()));
         assert_eq!(status(&repo).unwrap().branch.as_deref(), Some("ABC-1"));
-        assert_eq!(checkout_branch(&repo, "ABC-1").unwrap(), Checkout::AlreadyThere(repo.clone()));
+        assert_eq!(checkout_branch(&repo, "ABC-1", false).unwrap(), Checkout::AlreadyThere(repo.clone()));
 
+        // A tracked change (staged new file) keeps the checkout where it is.
         std::fs::write(repo.join("dirty.txt"), "x").unwrap();
-        let co = checkout_branch(&repo, "feature/ABC-2").unwrap();
-        assert_eq!(co, Checkout::NewWorktree(worktree_path(&repo, "feature/ABC-2")));
+        sh(&repo, &["add", "dirty.txt"]);
+        let reason = NewWorktreeReason::LocalChanges;
+        assert_eq!(status(&repo).unwrap().checkout_plan("feature/ABC-2", false), Plan::NewWorktree(reason));
+        let co = checkout_branch(&repo, "feature/ABC-2", false).unwrap();
+        assert_eq!(co, Checkout::NewWorktree(worktree_path(&repo, "feature/ABC-2"), reason));
         assert!(co.path().join(".git").is_file());
         let st = status(&repo).unwrap();
         assert_eq!(st.dirty_files, 1);

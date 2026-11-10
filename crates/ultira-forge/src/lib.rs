@@ -150,6 +150,20 @@ impl PullRequest {
             .any(|text| mentions_key(text, issue_key))
     }
 
+    /// Whether the PR is in `repo` (a branch name alone can exist in many repositories). The same
+    /// name under another owner (a fork's upstream) or without one counts too, unless one of the
+    /// `others` (the other local repositories) is that repository, or without an owner has that
+    /// name as well.
+    pub fn in_repo(&self, repo: &RepoRef, mut others: impl Iterator<Item = RepoRef>) -> bool {
+        if self.provider != repo.provider || !same_repo(self.repo.rsplit('/').next().unwrap_or_default(), &repo.name) {
+            return false;
+        }
+        if self.repo.contains('/') && same_repo(&self.repo, &repo.full_name()) {
+            return true;
+        }
+        !others.any(|r| r.provider == self.provider && same_repo(&self.repo, &r.full_name()))
+    }
+
     /// Stable identity across providers and lookups, for de-duplication.
     /// The PR's URL without scheme, `www.`, query, fragment, trailing slash or sub-page
     /// (`/diff`, `/overview`), lowercased: the same PR from different sources compares equal.
@@ -175,14 +189,12 @@ impl PullRequest {
 
     /// Whether `other` is this PR seen through another source whose URL doesn't match (Jira's
     /// development panel, a renamed repository): same provider, number and title, plus either the
-    /// same repository name or the same source branch. PR numbers repeat across repositories
-    /// (and bots reuse titles), so number and title alone never suffice.
+    /// same repository or the same source branch. PR numbers repeat across repositories (and bots
+    /// reuse titles), so number and title alone never suffice.
     pub fn same_as(&self, other: &PullRequest) -> bool {
         if self.identity() == other.identity() {
             return true;
         }
-        let repo_name = |r: &str| r.rsplit('/').next().unwrap_or(r).to_lowercase();
-        let same_repo = !self.repo.is_empty() && repo_name(&self.repo) == repo_name(&other.repo);
         let same_branch = matches!((&self.source_branch, &other.source_branch), (Some(a), Some(b)) if a == b);
         let branches_conflict = matches!((&self.source_branch, &other.source_branch), (Some(a), Some(b)) if a != b);
         self.provider == other.provider
@@ -190,7 +202,7 @@ impl PullRequest {
             && !self.title.trim().is_empty()
             && self.title.trim() == other.title.trim()
             && !branches_conflict
-            && (same_repo || same_branch)
+            && (same_repo(&self.repo, &other.repo) || same_branch)
     }
 
     /// Fills what this copy lacks from another copy of the same PR.
@@ -212,6 +224,20 @@ impl PullRequest {
             self.details = other.details;
         }
     }
+}
+
+/// Whether two `owner/name` repository paths (any case) are the same repository: `acme/api` and
+/// `other/api` are not. One without an owner (Jira's development panel can omit it) can only be
+/// compared by name. Empty never matches.
+pub fn same_repo(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().to_lowercase(), b.trim().to_lowercase());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.contains('/') && b.contains('/') {
+        return a == b;
+    }
+    a.rsplit('/').next() == b.rsplit('/').next()
 }
 
 /// `ABC-12` in `feature/ABC-12-x` but not in `ABC-123`.
@@ -539,6 +565,33 @@ mod tests {
         let mut fresh = Found::default();
         fresh.keep_failed_from(&previous);
         assert!(fresh.pull_requests.is_empty() && !fresh.carried);
+    }
+
+    #[test]
+    fn same_repo_tells_owners_apart() {
+        assert!(same_repo("VVTHV/hhv-core", "vvthv/HHV-core"));
+        assert!(!same_repo("acme/api", "other/api"), "same name, another owner");
+        assert!(same_repo("api", "acme/api"), "no owner: by name");
+        assert!(!same_repo("acme/api", "acme/api-docs"));
+        assert!(!same_repo("", "") && !same_repo("", "acme/api"));
+    }
+
+    #[test]
+    fn a_pr_is_only_in_its_own_repository() {
+        let repo = |url: &str| RepoRef::parse(url, None).unwrap();
+        let (acme, other, fork) = (repo("git@github.com:acme/api.git"), repo("git@github.com:other/api.git"), repo("git@github.com:me/api.git"));
+        let mut p = pr("https://github.com/other/api/pull/110", PrState::Open, "");
+        p.repo = "other/api".into();
+        assert!(p.in_repo(&other, [acme.clone()].into_iter()));
+        assert!(!p.in_repo(&acme, [other.clone()].into_iter()), "same name, but the other local project is that repository");
+        assert!(p.in_repo(&fork, [acme.clone()].into_iter()), "a fork, its upstream not cloned");
+        assert!(!p.in_repo(&repo("git@github.com:other/web.git"), std::iter::empty()));
+        p.repo = "api".into();
+        assert!(p.in_repo(&acme, std::iter::empty()), "no owner, one candidate");
+        assert!(!p.in_repo(&acme, [other.clone()].into_iter()), "no owner, two candidates");
+        p.repo = "other/api".into();
+        p.provider = Provider::BitbucketCloud;
+        assert!(!p.in_repo(&other, std::iter::empty()), "another provider");
     }
 
     #[test]

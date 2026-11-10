@@ -272,6 +272,22 @@ impl Hub {
         self.agents.iter().filter(|a| self.agent_project(a) == Some(index)).collect()
     }
 
+    /// Live agents in the project's main checkout itself, not in one of its worktrees.
+    pub(crate) fn main_checkout_agents(&self, index: usize) -> Vec<&Agent> {
+        let p = &self.projects[index];
+        let worktrees = p.status.as_ref().map_or(&[][..], |s| &s.worktrees);
+        self.agents
+            .iter()
+            .filter(|a| a.state != State::Done && in_main_checkout(&a.cwd, &p.path, worktrees) && self.agent_project(a) == Some(index))
+            .collect()
+    }
+
+    /// An agent works, waits for you or stalled in the main checkout, so opening a branch must
+    /// not switch it out from under the agent. An idle one is only mentioned.
+    pub(crate) fn main_checkout_busy(&self, index: usize) -> bool {
+        self.main_checkout_agents(index).iter().any(|a| a.state != State::Idle)
+    }
+
     pub(crate) fn agents_needing_you(&self) -> Vec<&Agent> {
         // Done sessions are history, never "needs you".
         self.agents.iter().filter(|a| matches!(a.state, State::NeedsInput | State::Stalled)).collect()
@@ -538,6 +554,13 @@ fn tool_icon(tool: Tool) -> IconName {
     }
 }
 
+/// Whether `dir` is in the main checkout at `main` rather than in one of its linked `worktrees`
+/// (Claude Code keeps those inside it, in `.claude/worktrees`): the innermost checkout around a
+/// folder is the one it belongs to.
+fn in_main_checkout(dir: &Path, main: &Path, worktrees: &[ultira_git::Worktree]) -> bool {
+    dir.starts_with(main) && !worktrees.iter().any(|w| !w.is_main && w.path.starts_with(main) && dir.starts_with(&w.path))
+}
+
 /// Screenshot demo: a few agents spread over the scanned projects.
 pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
     let now = SystemTime::now();
@@ -567,3 +590,22 @@ pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
     ]
 }
 
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::in_main_checkout;
+
+    #[test]
+    fn worktrees_inside_the_main_checkout_are_not_part_of_it() {
+        let wt = |path: &str, is_main| ultira_git::Worktree { path: PathBuf::from(path), branch: None, is_main, dirty_files: 0, missing: false };
+        let worktrees = [wt("/p/app", true), wt("/p/app/.claude/worktrees/x", false), wt("/p/app.worktrees/y", false)];
+        let main = Path::new("/p/app");
+        assert!(in_main_checkout(Path::new("/p/app"), main, &worktrees));
+        assert!(in_main_checkout(Path::new("/p/app/src/deep"), main, &worktrees));
+        assert!(in_main_checkout(Path::new("/p/app/.claude"), main, &worktrees));
+        assert!(!in_main_checkout(Path::new("/p/app/.claude/worktrees/x/src"), main, &worktrees));
+        assert!(!in_main_checkout(Path::new("/p/app.worktrees/y"), main, &worktrees));
+        assert!(!in_main_checkout(Path::new("/p/application"), main, &worktrees));
+    }
+}

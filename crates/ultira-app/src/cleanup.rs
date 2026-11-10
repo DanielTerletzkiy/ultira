@@ -76,7 +76,7 @@ impl Hub {
         let pr_merged = [&self.prs, &self.mine]
             .iter()
             .flat_map(|f| f.pull_requests.iter())
-            .any(|pr| pr.state == PrState::Merged && pr.source_branch.as_deref() == Some(branch));
+            .any(|pr| pr.state == PrState::Merged && pr.source_branch.as_deref() == Some(branch) && self.pr_in_project(pr, project));
         pr_merged || (info.merged && info.has_upstream)
     }
 

@@ -152,8 +152,9 @@ impl Hub {
                 let p = &self.projects[i];
                 let has_branch = p.has_branch_for(&key);
                 let branch = self.agent_branch(i, &key);
-                let worktree = p.status.as_ref().and_then(|s| s.worktree_for(&branch)).is_some();
-                let note = match (has_branch, worktree) {
+                // As `agent_worktree` will do it: never switching the main checkout.
+                let reused = p.status.as_ref().is_some_and(|s| matches!(s.checkout_plan(&branch, true), ultira_git::Plan::Current | ultira_git::Plan::InWorktree(_)));
+                let note = match (has_branch, reused) {
                     (true, true) => format!("{branch} · checked out, reused"),
                     (true, false) => format!("{branch} · new worktree"),
                     (false, _) => format!("new branch {branch} · new worktree"),

@@ -35,12 +35,13 @@ impl Hub {
         let Some((ide_id, _)) = project.preferred.clone() else { return };
         let repo = project.path.clone();
         let catalog = self.catalog.clone();
+        let keep_main = self.main_checkout_busy(index);
         self.set_message(format!("Preparing {branch}…"));
         let work_branch = branch.clone();
         self.background(
             cx,
             move || {
-                let result = ultira_git::checkout_branch(&repo, &work_branch);
+                let result = ultira_git::checkout_branch(&repo, &work_branch, keep_main);
                 (result, scan::project(&catalog, &repo))
             },
             move |this, (result, refreshed), cx| {
@@ -48,9 +49,9 @@ impl Hub {
                 match result {
                     Ok(checkout) => {
                         let how = match &checkout {
-                            Checkout::AlreadyThere(_) => "already checked out",
-                            Checkout::Switched(_) => "switched",
-                            Checkout::NewWorktree(_) => "new worktree, main checkout has changes",
+                            Checkout::AlreadyThere(_) => "already checked out".to_string(),
+                            Checkout::Switched(_) => "switched".to_string(),
+                            Checkout::NewWorktree(_, reason) => format!("new worktree, as {}", this.worktree_reason(index, *reason)),
                         };
                         this.open_in(&ide_id, checkout.path().to_path_buf(), cx);
                         this.set_message(format!("{branch}: {how}"));
@@ -260,7 +261,8 @@ impl Hub {
                 let current = status.branch.as_deref() == Some(branch);
                 let worktree = status.worktree_for(branch).filter(|w| !w.is_main).is_some();
                 let is_default = status.default_branch.as_deref() == Some(branch);
-                let has_pr = self.prs.pull_requests.iter().any(|p| p.source_branch.as_deref() == Some(branch.as_str()));
+                let has_pr = self.prs.pull_requests.iter().any(|p| p.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(p, index));
+                let open_tip = self.branch_place(index, branch).1;
                 let (b, pr_branch) = (branch.clone(), branch.clone());
                 ui::table_row(("branch", i), false)
                     .min_h(px(48.))
@@ -298,7 +300,7 @@ impl Hub {
                             })
                             .child(
                                 ui::ghost_icon(("open-branch", i), IconName::FolderOpen)
-                                    .tooltip_text(open_tooltip(current || worktree, status.is_dirty()))
+                                    .tooltip_text(open_tip)
                                     .on_click(cx.listener(move |this, _, _, cx| this.open_branch(index, b.clone(), cx))),
                             ),
                     )
@@ -397,12 +399,8 @@ impl Hub {
                 ("Create branch", name.clone(), format!("{name} from {base}"))
             }
         };
-        let hint = if status.is_dirty() && status.worktree_for(&branch).is_none() && status.branch.as_deref() != Some(&branch) {
-            let files = if status.dirty_files == 1 { "file stays" } else { "files stay" };
-            format!("{hint} · opens in a new worktree, your {} changed {files} untouched", status.dirty_files)
-        } else {
-            hint
-        };
+        // Same plan as the button's action, so the card never promises something else.
+        let (place, tip) = self.branch_place(index, &branch);
         Some(
             ui::card()
                 .flex_shrink_0()
@@ -419,25 +417,16 @@ impl Hub {
                                 .min_w_0()
                                 .gap_1()
                                 .child(h_flex().gap_2().child(ui::dot_pill("Working on", GREEN)).child(div().font_semibold().truncate().child(format!("{} {}", ctx.key, ctx.summary))))
-                                .child(ui::faint(hint).truncate()),
+                                .child(ui::faint(format!("{hint} · {place}")).truncate()),
                         )
                         .child(
                             ui::accent_button("context-branch", Some(if existing.is_empty() { IconName::GitBranchPlus } else { IconName::GitBranch }), label)
+                                .tooltip_text(tip)
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_branch(index, branch.clone(), cx))),
                         ),
                 )
                 .into_any_element(),
         )
-    }
-}
-
-fn open_tooltip(on_disk: bool, dirty: bool) -> &'static str {
-    if on_disk {
-        "Open"
-    } else if dirty {
-        "Open in a new worktree (keeps your changes untouched)"
-    } else {
-        "Switch to branch and open"
     }
 }
 
