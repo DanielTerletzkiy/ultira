@@ -11,5 +11,6 @@ serde.workspace = true
 serde_json.workspace = true
 dirs.workspace = true
 base64 = "0.22"
+chrono = "0.4"
 ureq = { version = "3", features = ["json"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }

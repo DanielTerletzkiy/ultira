@@ -114,6 +114,10 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
     .into_iter()
     .map(|(id, name, to, category)| ultira_atlassian::Transition { id: id.into(), name: name.into(), to: ultira_atlassian::Status { name: to.into(), category } })
     .collect();
+    hub.hidden_spaces = vec![
+        ultira_atlassian::HiddenSpace { key: "ACAD".into(), name: "Academy".into(), last_activity: Some("2026-06-11".into()) },
+        ultira_atlassian::HiddenSpace { key: "OLD".into(), name: "Office IT".into(), last_activity: None },
+    ];
     hub.prs = demo_prs(&issue.summary.key);
     hub.mine = demo_prs(&issue.summary.key);
     hub.mine.pull_requests.retain(|p| p.state.is_open());

@@ -174,7 +174,8 @@ impl Hub {
         self.background(
             cx,
             move || {
-                let assigned = jira.and_then(|j| j.search(IssueQuery::Assigned.jql(), 100).ok());
+                // Unfiltered: a ticket handed to you in a quiet space is still news.
+                let assigned = jira.and_then(|j| j.search_all(IssueQuery::Assigned.jql(), 100).ok());
                 let mut mine = forges.find(&Query::Mine, &repos);
                 let mut reviewing = forges.find_with(&Query::Reviewing, &repos, full);
                 if !full {

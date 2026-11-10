@@ -104,7 +104,10 @@ impl Hub {
                     let _ = reply.send(Err(no_jira(&self.jira)));
                     return;
                 };
-                let jql = text("jql").unwrap_or_else(|| {
+                // An agent's own JQL gets every match; the built-in views hide quiet spaces like the app.
+                let explicit = text("jql");
+                let all = explicit.is_some();
+                let jql = explicit.unwrap_or_else(|| {
                     let view = text("view").unwrap_or_default().to_lowercase();
                     IssueQuery::ALL.into_iter().find(|q| q.label().to_lowercase() == view).unwrap_or(IssueQuery::Assigned).jql().to_string()
                 });
@@ -112,7 +115,7 @@ impl Hub {
                 self.background(
                     cx,
                     move || {
-                        let issues = jira.search(&jql, 50).map_err(|e| format!("{e:#}"))?;
+                        let issues = if all { jira.search_all(&jql, 50) } else { jira.search(&jql, 50) }.map_err(|e| format!("{e:#}"))?;
                         let lines: Vec<String> = issues
                             .iter()
                             .filter(|i| filter.as_ref().is_none_or(|f| i.key.to_lowercase().contains(f) || i.summary.to_lowercase().contains(f)))

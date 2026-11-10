@@ -73,6 +73,8 @@ pub struct Hub {
     pub(crate) issues: Vec<IssueSummary>,
     pub(crate) issues_loading: bool,
     pub(crate) jira_error: Option<SharedString>,
+    /// Jira spaces whose tickets are left out (archived or quiet), as of the last ticket load.
+    pub(crate) hidden_spaces: Vec<ultira_atlassian::HiddenSpace>,
     pub(crate) selected_issue: Option<String>,
     pub(crate) issue: Option<Issue>,
     pub(crate) issue_loading: bool,
@@ -203,6 +205,7 @@ impl Hub {
             issues: Vec::new(),
             issues_loading: false,
             jira_error: None,
+            hidden_spaces: Vec::new(),
             selected_issue: None,
             issue: None,
             issue_loading: false,

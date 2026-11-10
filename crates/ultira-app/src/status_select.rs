@@ -14,15 +14,22 @@ use crate::theme::{self, HOVER, SELECTED, TEXT, TEXT_FAINT, c};
 
 /// Open state of the status menu and its keyboard cursor.
 pub(crate) struct StatusMenu {
-    pub(crate) open: bool,
+    /// The ticket the menu is open for.
+    open: Option<String>,
     cursor: usize,
     /// Focused while open, so the list gets the arrow keys.
     focus: FocusHandle,
+    /// The list has had focus since opening (focus arrives a frame after the open).
+    had_focus: bool,
 }
 
 impl StatusMenu {
     pub(crate) fn new(cx: &mut App) -> Self {
-        Self { open: false, cursor: 0, focus: cx.focus_handle() }
+        Self { open: None, cursor: 0, focus: cx.focus_handle(), had_focus: false }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.is_some()
     }
 }
 
@@ -109,14 +116,36 @@ impl Hub {
         }
     }
 
+    /// Opening or closing through the popover itself, which hands focus back where it was.
     fn set_status_menu(&mut self, open: bool, cx: &mut Context<Self>) {
-        // Closing counts as a dialog closing: the page takes focus back (see refocus_on_page_change).
-        self.status_menu.open = open;
+        self.status_menu.open = if open { self.current_issue().map(|i| i.summary.key.clone()) } else { None };
         self.status_menu.cursor = 0;
+        self.status_menu.had_focus = false;
         cx.notify();
     }
 
+    /// Closes the menu when it can't be shown any more (another page or ticket, no transitions
+    /// left — the popover is just gone then, without telling anyone) or focus moved out of it.
+    /// Called every render, before the `Modal` context is worked out.
+    pub(crate) fn settle_status_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.status_menu.open.clone() else { return };
+        let shown = self.page_id() == "ticket" && self.current_issue().is_some_and(|i| i.summary.key == key) && !self.status_options().is_empty();
+        let focused = self.status_menu.focus.contains_focused(window, cx);
+        self.status_menu.had_focus |= focused;
+        if shown && (focused || !self.status_menu.had_focus) {
+            return;
+        }
+        self.set_status_menu(false, cx);
+        // Gone with its page: the page takes focus. Focus moved elsewhere (Tab): leave it there.
+        if !shown {
+            window.focus(&self.focus, cx);
+        }
+    }
+
     fn pick_status(&mut self, transition: Transition, cx: &mut Context<Self>) {
+        if !self.status_menu.is_open() {
+            return;
+        }
         self.set_status_menu(false, cx);
         // The ticket open *now*, not when the menu was drawn.
         if let Some(key) = self.current_issue().map(|i| i.summary.key.clone()) {
@@ -128,7 +157,7 @@ impl Hub {
         let last = options.len().saturating_sub(1);
         let cursor = self.status_menu.cursor.min(last);
         match key {
-            "down" | "j" | "tab" => self.status_menu.cursor = if cursor == last { 0 } else { cursor + 1 },
+            "down" | "j" => self.status_menu.cursor = if cursor == last { 0 } else { cursor + 1 },
             "up" | "k" => self.status_menu.cursor = if cursor == 0 { last } else { cursor - 1 },
             "enter" => {
                 if let Some(o) = options.get(cursor) {
@@ -148,7 +177,7 @@ impl Hub {
         if options.is_empty() {
             return crate::ui::dot_pill(label, hex).into_any_element();
         }
-        let open = self.status_menu.open;
+        let open = self.status_menu.is_open();
         let cursor = self.status_menu.cursor.min(options.len() - 1);
         let hub = cx.entity().downgrade();
         let toggle = hub.clone();

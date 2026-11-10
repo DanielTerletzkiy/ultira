@@ -28,6 +28,7 @@ impl Hub {
 
     pub(crate) fn connect(&mut self, config: &JiraConfig, token: &str, cx: &mut Context<Self>) {
         let jira = Arc::new(Jira::new(config, token));
+        jira.set_dormant_days(self.config.dormant_days);
         self.jira = Some(jira.clone());
         self.me = None;
         self.jira_error = None;
@@ -62,8 +63,9 @@ impl Hub {
         let Some(jira) = self.jira.clone() else { return };
         let query = self.query;
         self.issues_loading = true;
-        self.background(cx, move || jira.search(query.jql(), 50), move |this, result, cx| {
+        self.background(cx, move || (jira.search(query.jql(), 50), jira.hidden_spaces()), move |this, (result, hidden), cx| {
             this.issues_loading = false;
+            this.hidden_spaces = hidden;
             if this.query != query {
                 return;
             }
@@ -81,6 +83,17 @@ impl Hub {
                 Err(err) => this.jira_error = Some(format!("{err:#}").into()),
             }
         });
+    }
+
+    /// Settings → Jira: hide spaces without ticket activity for `days` (0: only archived ones).
+    pub(crate) fn set_dormant_days(&mut self, days: u32, cx: &mut Context<Self>) {
+        self.config.dormant_days = days;
+        self.save_config();
+        if let Some(jira) = &self.jira {
+            jira.set_dormant_days(days);
+        }
+        self.load_issues(cx);
+        cx.notify();
     }
 
     pub(crate) fn select_issue(&mut self, key: String, cx: &mut Context<Self>) {

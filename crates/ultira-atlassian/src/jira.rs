@@ -1,7 +1,7 @@
 //! Jira Cloud REST v3 (descriptions and comments as ADF).
 
-use std::collections::HashSet;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -109,16 +109,39 @@ pub struct Transition {
     pub to: Status,
 }
 
-/// How long the list of archived spaces is trusted before asking again.
-const ARCHIVED_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long the list of spaces is trusted before asking again.
+const SPACES_TTL: Duration = Duration::from_secs(60 * 60);
+/// After a failed refresh, keep using the old list this long before trying again.
+const SPACES_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// A Jira project ("space") whose tickets Ultira leaves out of every list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenSpace {
+    pub key: String,
+    pub name: String,
+    /// `None`: archived or trashed; otherwise the date of the space's last ticket update.
+    pub last_activity: Option<String>,
+}
+
+/// What Ultira needs to know about a space to decide whether to hide it.
+#[derive(Debug, Clone)]
+struct Space {
+    key: String,
+    name: String,
+    archived: bool,
+    /// Last update of any ticket in the space.
+    last_update: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
 
 /// Blocking client; call it from a background thread.
 pub struct Jira {
     site: String,
     auth: String,
     agent: ureq::Agent,
-    /// Keys of archived (or trashed) projects, and when they were fetched.
-    archived: Mutex<Option<(Instant, HashSet<String>)>>,
+    /// Archived and live spaces with their last activity, and when they were fetched.
+    spaces: Mutex<Option<(Instant, Vec<Space>)>>,
+    /// Spaces without ticket activity for this many days are hidden; 0 hides only archived ones.
+    dormant_days: AtomicU32,
 }
 
 impl Jira {
@@ -129,7 +152,7 @@ impl Jira {
             .http_status_as_error(false)
             .build()
             .into();
-        Jira { site: config.site.clone(), auth: format!("Basic {credentials}"), agent, archived: Mutex::new(None) }
+        Jira { site: config.site.clone(), auth: format!("Basic {credentials}"), agent, spaces: Mutex::new(None), dormant_days: AtomicU32::new(0) }
     }
 
     pub fn issue_url(&self, key: &str) -> String {
@@ -179,40 +202,70 @@ impl Jira {
         user(&self.get("/rest/api/3/myself")?).context("unexpected /myself response")
     }
 
-    /// Tickets matching `jql`, minus those in archived spaces (nobody works on those).
+    /// Tickets matching `jql`, minus those in archived or dormant spaces (see [`Jira::hidden_spaces`]).
+    /// For what you browse; watchers and explicit queries use [`Jira::search_all`].
     pub fn search(&self, jql: &str, max: u32) -> Result<Vec<IssueSummary>> {
-        let body = json!({ "jql": jql, "fields": LIST_FIELDS, "maxResults": max });
-        let mut issues = parse_search(&self.post("/rest/api/3/search/jql", &body)?)?;
-        let archived = self.archived_projects();
-        issues.retain(|i| !archived.contains(project_key(&i.key)));
+        let mut issues = self.search_all(jql, max)?;
+        let hidden = self.hidden_spaces();
+        issues.retain(|i| !hidden.iter().any(|h| h.key == project_key(&i.key)));
         Ok(issues)
     }
 
-    /// Keys of archived and trashed projects ("spaces"), cached for an hour. A failed lookup
-    /// (e.g. no permission to list them) hides nothing and is retried with the next cache miss.
-    pub fn archived_projects(&self) -> HashSet<String> {
-        let mut cache = self.archived.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, keys)) = cache.as_ref()
-            && at.elapsed() < ARCHIVED_TTL
+    /// Every ticket matching `jql`, whatever its space.
+    pub fn search_all(&self, jql: &str, max: u32) -> Result<Vec<IssueSummary>> {
+        let body = json!({ "jql": jql, "fields": LIST_FIELDS, "maxResults": max });
+        parse_search(&self.post("/rest/api/3/search/jql", &body)?)
+    }
+
+    /// Hide spaces without ticket activity for `days` (0: only archived ones). Takes effect on
+    /// the next search; the cached space list stays valid.
+    pub fn set_dormant_days(&self, days: u32) {
+        self.dormant_days.store(days, Ordering::Relaxed);
+    }
+
+    /// Spaces whose tickets are left out: archived or trashed ones, and live ones where no ticket
+    /// changed for the configured number of days.
+    pub fn hidden_spaces(&self) -> Vec<HiddenSpace> {
+        hidden(&self.spaces(), self.dormant_days.load(Ordering::Relaxed), chrono::Utc::now())
+    }
+
+    /// All spaces, cached for an hour. When a refresh fails the previous list stays in use (and
+    /// is retried a few minutes later), so hidden tickets don't flicker back; with nothing cached
+    /// yet, nothing is hidden.
+    fn spaces(&self) -> Vec<Space> {
+        let mut cache = self.spaces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, spaces)) = cache.as_ref()
+            && at.elapsed() < SPACES_TTL
         {
-            return keys.clone();
+            return spaces.clone();
         }
-        let mut keys = HashSet::new();
-        let mut start = 0;
+        // Archived tickets rarely reach search anyway, so that list is a bonus, not a requirement.
+        let archived = self.project_pages("status=archived&status=deleted").unwrap_or_default();
+        let Some(live) = self.project_pages("expand=insight") else {
+            let stale = cache.as_ref().map(|(_, spaces)| spaces.clone()).unwrap_or_default();
+            if !stale.is_empty() {
+                *cache = Some((Instant::now() - SPACES_TTL + SPACES_RETRY, stale.clone()));
+            }
+            return stale;
+        };
+        let spaces: Vec<Space> = archived.iter().map(|p| space(p, true)).chain(live.iter().map(|p| space(p, false))).collect();
+        *cache = Some((Instant::now(), spaces.clone()));
+        spaces
+    }
+
+    /// Every page of `/project/search` with the given query; `None` if any page fails, so a
+    /// partial list is never trusted for an hour.
+    fn project_pages(&self, query: &str) -> Option<Vec<Value>> {
+        let mut all = Vec::new();
         loop {
-            let Ok(page) = self.get(&format!("/rest/api/3/project/search?status=archived&status=deleted&maxResults=100&startAt={start}")) else {
-                // Try again next time rather than trusting a partial list for an hour.
-                return keys;
-            };
+            let page = self.get(&format!("/rest/api/3/project/search?{query}&maxResults=100&startAt={}", all.len())).ok()?;
             let values = page["values"].as_array().cloned().unwrap_or_default();
-            keys.extend(values.iter().filter_map(|p| p["key"].as_str().map(str::to_string)));
-            start += values.len();
-            if values.is_empty() || page["isLast"].as_bool().unwrap_or(true) {
-                break;
+            let done = values.is_empty() || page["isLast"].as_bool().unwrap_or(true);
+            all.extend(values);
+            if done {
+                return Some(all);
             }
         }
-        *cache = Some((Instant::now(), keys.clone()));
-        keys
     }
 
     pub fn issue(&self, key: &str) -> Result<Issue> {
@@ -241,6 +294,36 @@ impl Jira {
         self.post(&format!("/rest/api/3/issue/{key}/comment"), &json!({ "body": ultira_adf::doc_from_text(text) }))?;
         Ok(())
     }
+}
+
+fn space(p: &Value, archived: bool) -> Space {
+    let last_update = p["insight"]["lastIssueUpdateTime"].as_str().and_then(|t| chrono::DateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f%#z").ok());
+    Space {
+        key: p["key"].as_str().unwrap_or_default().to_string(),
+        name: p["name"].as_str().unwrap_or_default().to_string(),
+        archived: archived || p["archived"].as_bool().unwrap_or(false),
+        last_update,
+    }
+}
+
+/// Archived spaces, plus live ones quiet for `dormant_days` (when not 0). A live space without
+/// any ticket update has no tickets to hide.
+fn hidden(spaces: &[Space], dormant_days: u32, now: chrono::DateTime<chrono::Utc>) -> Vec<HiddenSpace> {
+    let cutoff = now - chrono::Duration::days(i64::from(dormant_days));
+    let mut hidden: Vec<HiddenSpace> = spaces
+        .iter()
+        .filter_map(|s| {
+            let last_activity = match (s.archived, s.last_update) {
+                (true, _) => None,
+                (false, Some(last)) if dormant_days > 0 && last < cutoff => Some(last.format("%Y-%m-%d").to_string()),
+                _ => return None,
+            };
+            Some(HiddenSpace { key: s.key.clone(), name: s.name.clone(), last_activity })
+        })
+        .collect();
+    hidden.sort_by(|a, b| a.key.cmp(&b.key));
+    hidden.dedup_by(|a, b| a.key == b.key);
+    hidden
 }
 
 /// "FFMTF" for "FFMTF-2070".
@@ -345,6 +428,24 @@ pub fn issue_from_json(v: &Value, url: &str) -> Result<Issue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hides_archived_and_quiet_spaces() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-10T12:00:00Z").unwrap().to_utc();
+        let live = |key: &str, last: &str| space(&json!({ "key": key, "name": key, "insight": { "lastIssueUpdateTime": last } }), false);
+        let spaces = vec![
+            live("BUSY", "2026-11-09T19:53:45.507+0200"),
+            live("ZULU", "2026-01-02T03:04:05.000Z"),
+            live("QUIET", "2026-06-11T19:53:45.507+0200"),
+            space(&json!({ "key": "EMPTY", "name": "Empty" }), false),
+            space(&json!({ "key": "OLD", "name": "Old" }), true),
+        ];
+        let keys = |days| hidden(&spaces, days, now).into_iter().map(|h| (h.key, h.last_activity)).collect::<Vec<_>>();
+        assert_eq!(keys(90), vec![("OLD".into(), None), ("QUIET".into(), Some("2026-06-11".into())), ("ZULU".into(), Some("2026-01-02".into()))]);
+        assert_eq!(keys(0), vec![("OLD".into(), None)]);
+        assert_eq!(keys(365), vec![("OLD".into(), None)]);
+        assert_eq!(keys(400), vec![("OLD".into(), None)]);
+    }
 
     #[test]
     fn project_key_is_everything_before_the_number() {

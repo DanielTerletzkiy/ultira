@@ -467,6 +467,12 @@ impl Hub {
                         self.config.jira.is_some(),
                         h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text).into_any_element(),
                     ))
+                    .child(ui::label("Hide spaces without activity for"))
+                    .child(h_flex().child(ui::segmented().children(DORMANT_CHOICES.iter().map(|&(days, label)| {
+                        ui::segment(SharedString::from(format!("dormant-{days}")), label, self.config.dormant_days == days)
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_dormant_days(days, cx)))
+                    }))))
+                    .child(ui::faint(hidden_spaces_note(&self.hidden_spaces)))
             }
             SettingsSection::BitbucketCloud => v_flex()
                 .gap_5()
@@ -583,4 +589,23 @@ impl Hub {
             )
             .into_any_element()
     }
+}
+
+/// Choices for hiding quiet Jira spaces, in days (0: only archived spaces).
+const DORMANT_CHOICES: &[(u32, &str)] = &[(0, "Never"), (30, "1 month"), (90, "3 months"), (180, "6 months"), (365, "1 year")];
+
+/// "Hidden: FFM Academy (quiet since 2026-06-11), FFM Office IT (archived)."
+fn hidden_spaces_note(hidden: &[ultira_atlassian::HiddenSpace]) -> String {
+    let what = "Their tickets stay out of every list; archived spaces are always hidden.";
+    if hidden.is_empty() {
+        return format!("{what} Nothing hidden right now.");
+    }
+    let spaces: Vec<String> = hidden
+        .iter()
+        .map(|h| match &h.last_activity {
+            Some(date) => format!("{} (quiet since {date})", h.name),
+            None => format!("{} (archived)", h.name),
+        })
+        .collect();
+    format!("{what} Hidden now: {}.", spaces.join(", "))
 }

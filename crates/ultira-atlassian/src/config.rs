@@ -38,6 +38,9 @@ pub struct Config {
     /// AI agents: how to start them and when one counts as stalled.
     #[serde(default)]
     pub agents: AgentPrefs,
+    /// Hide tickets in Jira spaces where nothing changed for this many days (0: only archived).
+    #[serde(default = "default_dormant_days")]
+    pub dormant_days: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +94,10 @@ fn default_stalled_minutes() -> u32 {
     10
 }
 
+fn default_dormant_days() -> u32 {
+    90
+}
+
 fn default_refresh() -> u64 {
     180
 }
@@ -108,6 +115,7 @@ impl Default for Config {
             notifications: true,
             refresh_secs: default_refresh(),
             agents: AgentPrefs::default(),
+            dormant_days: default_dormant_days(),
         }
     }
 }

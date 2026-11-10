@@ -141,13 +141,14 @@ impl Hub {
     pub(crate) fn refocus_on_page_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Overlays: note whether one is open (for the `Modal` context), and when the last one
         // closes, give focus back to the page — its fields are gone with it.
-        let menu_open = self.status_menu.open;
-        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some() || menu_open;
+        // The status menu restores focus itself when it closes, so it only counts for `Modal`.
+        self.settle_status_menu(window, cx);
+        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some();
         if self.dialog_was_open && !dialog_open {
             window.focus(&self.focus, cx);
         }
         self.dialog_was_open = dialog_open;
-        self.modal_open = dialog_open;
+        self.modal_open = dialog_open || self.status_menu.is_open();
 
         let page = self.page_id();
         if self.focused_page == page {
