@@ -1,0 +1,99 @@
+//! Sandboxed test runs (dev builds with the `screenshot` feature and `ULTIRA_SANDBOX=<dir>`, see
+//! scripts/sandbox): whatever would reach outside the app — IDE windows, browser tabs, system
+//! notifications, terminals and agents, Claude Code's config, the clipboard — is appended to
+//! `<dir>/actions.log` instead of happening. Outside a sandbox every helper does the real thing.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::*;
+use ultira_agents::{Start, Started, Target, Terminal};
+
+fn dir() -> Option<PathBuf> {
+    std::env::var_os("ULTIRA_SANDBOX").filter(|_| cfg!(feature = "screenshot")).map(PathBuf::from)
+}
+
+pub(crate) fn active() -> bool {
+    dir().is_some()
+}
+
+/// In a sandbox, records `what` instead of doing it and returns true; outside one, false (go ahead).
+pub(crate) fn intercept(kind: &str, what: &str) -> bool {
+    let Some(dir) = dir() else { return false };
+    let line = format!("{}\t{kind}\t{}\n", chrono::Local::now().to_rfc3339(), what.replace('\n', " · "));
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("actions.log")) {
+        let _ = file.write_all(line.as_bytes());
+    }
+    true
+}
+
+pub(crate) fn open_url(cx: &mut App, url: &str) {
+    if !intercept("browser", url) {
+        cx.open_url(url);
+    }
+}
+
+pub(crate) fn notify(cx: &mut App, note: SystemNotification) {
+    if !intercept("notification", &format!("{} — {}", note.title, note.body)) {
+        cx.show_system_notification(note);
+    }
+}
+
+pub(crate) fn copy(cx: &mut App, text: String) {
+    if !intercept("clipboard", &text) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+}
+
+pub(crate) fn open_in_ide(ide: &ultira_ide::Ide, path: &Path) -> anyhow::Result<()> {
+    if intercept("ide", &format!("{} opens {}", ide.name, path.display())) {
+        return Ok(());
+    }
+    ultira_ide::open(ide, path)
+}
+
+/// Starts an agent; in a sandbox, a stand-in session appears instead (a sleeping process registered
+/// like Claude Code registers its sessions), so Ultira's agent tracking sees it start working.
+pub(crate) fn start_agent(start: &Start, target: Target, terminal: Terminal) -> Result<Started, String> {
+    let how = match target {
+        Target::Desktop => start.tool.desktop_url(&start.folder, &start.prompt).unwrap_or_default(),
+        Target::Cli => format!("{terminal:?} in {}: {}", start.folder.display(), start.tool.cli_command(start)),
+    };
+    if !intercept("agent", &how) {
+        return ultira_agents::start(start, target, terminal);
+    }
+    fake_session(start, target).map(|()| Started::Opened)
+}
+
+fn fake_session(start: &Start, target: Target) -> Result<(), String> {
+    let home = dirs::home_dir().ok_or("no home")?.join(".claude");
+    let child = std::process::Command::new("/bin/sleep").arg("86400").spawn().map_err(|e| e.to_string())?;
+    let pid = child.id();
+    if let Some(dir) = dir() {
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("agent-pids")).and_then(|mut f| writeln!(f, "{pid}"));
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let session = format!("sbx-{pid}-{now}");
+    let desktop = target == Target::Desktop;
+    let entry = serde_json::json!({
+        "pid": pid,
+        "sessionId": session,
+        "cwd": start.folder,
+        "name": start.name,
+        "status": "busy",
+        "kind": "interactive",
+        "entrypoint": if desktop { "claude-desktop" } else { "cli" },
+        "hostSessionId": if desktop { Some(format!("local_{session}")) } else { None },
+        "startedAt": now,
+        "updatedAt": now,
+        "statusUpdatedAt": now,
+    });
+    let sessions = home.join("sessions");
+    std::fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
+    std::fs::write(sessions.join(format!("{pid}.json")), entry.to_string()).map_err(|e| e.to_string())?;
+    let slug: String = start.folder.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let transcripts = home.join("projects").join(slug);
+    std::fs::create_dir_all(&transcripts).map_err(|e| e.to_string())?;
+    let line = serde_json::json!({ "type": "user", "message": { "role": "user", "content": start.prompt } });
+    std::fs::write(transcripts.join(format!("{session}.jsonl")), format!("{line}\n")).map_err(|e| e.to_string())
+}

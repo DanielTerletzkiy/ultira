@@ -136,6 +136,8 @@ struct Space {
 /// Blocking client; call it from a background thread.
 pub struct Jira {
     site: String,
+    /// Where API requests go: the site itself, or a sandbox's fake Jira.
+    api: String,
     auth: String,
     agent: ureq::Agent,
     /// Archived and live spaces with their last activity, and when they were fetched.
@@ -152,7 +154,14 @@ impl Jira {
             .http_status_as_error(false)
             .build()
             .into();
-        Jira { site: config.site.clone(), auth: format!("Basic {credentials}"), agent, spaces: Mutex::new(None), dormant_days: AtomicU32::new(0) }
+        Jira {
+            site: config.site.clone(),
+            api: sandbox_api().unwrap_or_else(|| config.site.clone()),
+            auth: format!("Basic {credentials}"),
+            agent,
+            spaces: Mutex::new(None),
+            dormant_days: AtomicU32::new(0),
+        }
     }
 
     pub fn issue_url(&self, key: &str) -> String {
@@ -161,8 +170,12 @@ impl Jira {
 
     /// Downloads an image; sends credentials only to the Jira site itself.
     pub fn fetch_image(&self, url: &str) -> Result<Vec<u8>> {
+        // A sandbox's fake Jira is the only host it may reach.
+        if sandbox_api().is_some() && !url.starts_with(&self.api) {
+            bail!("sandbox: no requests outside the fake Jira");
+        }
         let mut request = self.agent.get(url).header("User-Agent", "ultira");
-        if url.starts_with(&self.site) {
+        if url.starts_with(&self.api) {
             request = request.header("Authorization", &self.auth);
         }
         let mut response = request.call()?;
@@ -181,7 +194,7 @@ impl Jira {
     fn get(&self, path: &str) -> Result<Value> {
         let response = self
             .agent
-            .get(format!("{}{path}", self.site))
+            .get(format!("{}{path}", self.api))
             .header("Authorization", &self.auth)
             .header("Accept", "application/json")
             .call()?;
@@ -191,7 +204,7 @@ impl Jira {
     fn post(&self, path: &str, body: &Value) -> Result<Value> {
         let response = self
             .agent
-            .post(format!("{}{path}", self.site))
+            .post(format!("{}{path}", self.api))
             .header("Authorization", &self.auth)
             .header("Accept", "application/json")
             .send_json(body)?;
@@ -324,6 +337,17 @@ fn hidden(spaces: &[Space], dormant_days: u32, now: chrono::DateTime<chrono::Utc
     hidden.sort_by(|a, b| a.key.cmp(&b.key));
     hidden.dedup_by(|a, b| a.key == b.key);
     hidden
+}
+
+/// Sandboxed test runs send every Jira request to a fake Jira (`ULTIRA_SANDBOX_JIRA`).
+#[cfg(feature = "sandbox")]
+fn sandbox_api() -> Option<String> {
+    std::env::var("ULTIRA_SANDBOX_JIRA").ok().map(|base| base.trim_end_matches('/').to_string())
+}
+
+#[cfg(not(feature = "sandbox"))]
+fn sandbox_api() -> Option<String> {
+    None
 }
 
 /// "FFMTF" for "FFMTF-2070".

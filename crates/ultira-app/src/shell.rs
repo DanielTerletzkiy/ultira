@@ -233,7 +233,7 @@ impl Hub {
                     .text_color(c(TEXT_MUTED))
                     .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT)))
                     .tooltip_text(format!("Review #{number}"))
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
                     .child(Icon::new(IconName::Eye).xsmall().text_color(c(theme::AMBER)))
                     .child(div().flex_1().truncate().child(title))
                     .into_any_element(),

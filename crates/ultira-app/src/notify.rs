@@ -241,10 +241,10 @@ impl Hub {
     fn notify_events(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
         let extra = events.len().saturating_sub(MAX_PER_CHECK);
         for event in events.iter().take(MAX_PER_CHECK) {
-            cx.show_system_notification(notification(event));
+            crate::sandbox::notify(cx, notification(event));
         }
         if extra > 0 {
-            cx.show_system_notification(SystemNotification {
+            crate::sandbox::notify(cx, SystemNotification {
                 tag: "summary".into(),
                 title: format!("{extra} more updates").into(),
                 body: "Open Ultira to see everything that changed.".into(),
@@ -258,14 +258,14 @@ impl Hub {
         match (Link::parse(&response.tag), response.action_id.as_deref()) {
             (Some(Link::Ticket(key)), Some("jira")) => {
                 if let Some(jira) = &self.jira {
-                    cx.open_url(&jira.issue_url(&key));
+                    crate::sandbox::open_url(cx, &jira.issue_url(&key));
                 }
             }
             (Some(Link::Ticket(key)), _) | (Some(Link::Pr { ticket: Some(key), .. }), Some("ticket")) => {
                 cx.activate(true);
                 self.open_ticket(key, cx);
             }
-            (Some(Link::Pr { url, .. }), _) => cx.open_url(&url),
+            (Some(Link::Pr { url, .. }), _) => crate::sandbox::open_url(cx, &url),
             (Some(Link::Agent(id)), _) => {
                 cx.activate(true);
                 if let Some(agent) = self.agents.iter().find(|a| a.session_id == id).cloned() {

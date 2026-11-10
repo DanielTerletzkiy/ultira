@@ -325,7 +325,7 @@ pub fn link(id: impl Into<ElementId>, text: impl Into<SharedString>, url: String
         .text_color(c(theme::accent()))
         .cursor_pointer()
         .hover(|d| d.underline())
-        .on_click(move |_, _, cx| cx.open_url(&url))
+        .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
         .child(text.into())
 }
 

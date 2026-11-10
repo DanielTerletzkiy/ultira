@@ -435,7 +435,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> Stateful<Div
     ui::table_row(("pr", index), false)
         .py_2()
         .tooltip_text(format!("Open in {}", pr.provider.label()))
-        .on_click(move |_, _, cx| cx.open_url(&url))
+        .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
         .child(ui::icon_tile(pr_icon(pr.state), hex, 34.))
         .child(ui::avatar_img(&pr.author, pr.author_avatar.as_deref(), 26.))
         .child(

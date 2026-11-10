@@ -238,7 +238,7 @@ impl Hub {
             }
         }
         for note in notes {
-            cx.show_system_notification(note);
+            crate::sandbox::notify(cx, note);
         }
     }
 
@@ -296,7 +296,7 @@ impl Hub {
     /// Brings the agent's session to the front where possible, else shows where it works.
     pub(crate) fn open_agent(&mut self, agent: &Agent, cx: &mut Context<Self>) {
         if let Some(url) = agent.open_url() {
-            cx.open_url(&url);
+            crate::sandbox::open_url(cx, &url);
         } else if let Some(key) = agent.issue_key() {
             self.open_ticket(key, cx);
         } else if let Some(index) = self.agent_project(agent) {
@@ -534,7 +534,7 @@ impl Hub {
                     .gap_2()
                     .child(ui::accent_button("mcp-add-claude", Some(IconName::Plus), "Add to Claude Code").on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))))
                     .child(ui::outline_button("mcp-copy", Some(IconName::Copy), "Copy command").on_click(cx.listener(|this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(crate::mcp::claude_add_command()));
+                        crate::sandbox::copy(cx, crate::mcp::claude_add_command());
                         this.set_message("Copied".to_string());
                         cx.notify();
                     }))),

@@ -198,7 +198,7 @@ impl Hub {
             }))
             .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| {
                 if let Some(issue) = this.current_issue() {
-                    cx.open_url(&issue.url);
+                    crate::sandbox::open_url(cx, &issue.url);
                 }
             }))
             .on_action(cx.listener(|this, _: &StartAgent, window, cx| this.open_agent_dialog(window, cx)))
@@ -331,7 +331,7 @@ impl Hub {
             View::PullRequests => {
                 let cursor = self.pr_cursor.clone();
                 if let Some(url) = cursor.and_then(|c| self.shown_prs(cx).into_iter().find(|p| p.identity() == c).map(|p| p.url.clone())) {
-                    cx.open_url(&url);
+                    crate::sandbox::open_url(cx, &url);
                 }
             }
             _ => {}

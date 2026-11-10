@@ -222,7 +222,7 @@ impl Hub {
                                         .cursor_pointer()
                                         .hover(|d| d.underline().text_color(c(TEXT)))
                                         .tooltip_text("Open the provider's form instead")
-                                        .on_click(move |_, _, cx| cx.open_url(&compare))
+                                        .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &compare))
                                         .child("Open in browser"),
                                 )
                                 .child(div().flex_1())

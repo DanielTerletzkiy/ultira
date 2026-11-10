@@ -131,7 +131,7 @@ impl Hub {
                                     .tooltip_text(tip)
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
-                                        cx.open_url(&url);
+                                        crate::sandbox::open_url(cx, &url);
                                     }),
                             )
                         }
@@ -227,7 +227,7 @@ impl Hub {
                 let create_url = b.create_pr_url.clone();
                 let branch = b.name.clone();
                 side_row(("server-branch", n))
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
                     .child(ui::icon_tile(IconName::Cloud, BLUE, 30.))
                     .child(
                         v_flex()
@@ -243,7 +243,7 @@ impl Hub {
                                 cx.stop_propagation();
                                 match (local, &create_url) {
                                     (Some(project), _) => this.open_pr_dialog(project, branch.clone(), window, cx),
-                                    (None, Some(url)) => cx.open_url(url),
+                                    (None, Some(url)) => crate::sandbox::open_url(cx, url),
                                     (None, None) => this.set_message("Clone the repository to create a PR from Ultira"),
                                 }
                             },
@@ -260,7 +260,7 @@ impl Hub {
             .children(self.commits.iter().take(20).enumerate().map(|(n, commit)| {
                 let url = commit.url.clone();
                 side_row(("commit", n))
-                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
                     .child(
                         Icon::new(if commit.merge { IconName::GitMerge } else { IconName::GitCommitHorizontal })
                             .small()
@@ -314,7 +314,7 @@ fn compact_pr(index: usize, pr: &PullRequest) -> impl IntoElement {
     side_row(("side-pr", index))
         .items_start()
         .py_3()
-        .on_click(move |_, _, cx| cx.open_url(&url))
+        .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
         .child(ui::icon_tile(pr_icon(pr.state), pr_hex(pr.state), 30.))
         .child(
             v_flex()

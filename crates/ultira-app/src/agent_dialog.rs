@@ -108,7 +108,7 @@ impl Hub {
                 let brief_file = folder.join(brief::FILE);
                 std::fs::write(&brief_file, md).map_err(|e| e.to_string())?;
                 let start = Start { tool: Tool::Claude, folder: folder.clone(), name, prompt, brief: Some(brief_file) };
-                let started = ultira_agents::start(&start, target, terminal)?;
+                let started = crate::sandbox::start_agent(&start, target, terminal)?;
                 Ok((folder, started))
             },
             move |this, result, cx| match result {

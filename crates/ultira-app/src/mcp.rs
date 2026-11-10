@@ -337,6 +337,11 @@ fn claude_cli() -> Option<std::path::PathBuf> {
 impl Hub {
     /// Registers Ultira with Claude Code (replacing an older registration, e.g. another path).
     pub(crate) fn add_to_claude(&mut self, cx: &mut Context<Self>) {
+        if crate::sandbox::intercept("claude", &format!("claude {}", claude_add_args().join(" "))) {
+            self.set_message("Added to Claude Code — new sessions can use Ultira's tools".to_string());
+            cx.notify();
+            return;
+        }
         let Some(cli) = claude_cli() else {
             self.set_message("Claude Code CLI not found — copy the command and run it in a terminal".to_string());
             cx.notify();

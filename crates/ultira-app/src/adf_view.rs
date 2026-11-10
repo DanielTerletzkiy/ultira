@@ -296,7 +296,7 @@ fn paragraph(id: &str, inlines: &[Inline], n: &mut usize, cx: &App) -> AnyElemen
     *n += 1;
     let (ranges, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
     InteractiveText::new(SharedString::from(format!("{id}-{n}")), styled)
-        .on_click(ranges, move |ix, _, cx| cx.open_url(&urls[ix]))
+        .on_click(ranges, move |ix, _, cx| crate::sandbox::open_url(cx, &urls[ix]))
         .into_any_element()
 }
 

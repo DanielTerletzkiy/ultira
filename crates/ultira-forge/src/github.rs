@@ -20,6 +20,10 @@ impl GitHub {
 
     /// Reuses the GitHub CLI's login, if `gh` is installed and authenticated.
     pub fn from_gh_cli() -> Option<Self> {
+        // Sandboxed test runs never use the real `gh` login.
+        if cfg!(feature = "sandbox") && std::env::var_os("ULTIRA_SANDBOX").is_some() {
+            return None;
+        }
         let out = std::process::Command::new("gh").args(["auth", "token"]).output().ok()?;
         let token = String::from_utf8(out.stdout).ok()?;
         (out.status.success() && !token.trim().is_empty()).then(|| GitHub::new(&token))

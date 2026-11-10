@@ -22,7 +22,7 @@ impl Hub {
     pub(crate) fn open_in(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
         let Some(ide) = self.catalog.ide(ide_id).cloned() else { return };
         self.count_open(&path);
-        self.message = Some(match ultira_ide::open(&ide, &path) {
+        self.message = Some(match crate::sandbox::open_in_ide(&ide, &path) {
             Ok(()) => format!("Opening {} in {}", path.display(), ide.name).into(),
             Err(err) => format!("Could not open {}: {err:#}", ide.name).into(),
         });

@@ -190,6 +190,18 @@ struct Vault {
 
 static VAULT: Mutex<Option<Vault>> = Mutex::new(None);
 
+/// Sandboxed test runs keep their (fake) secrets in a plain file next to the sandbox instead of
+/// the keychain, so they never prompt for, read or overwrite the real tokens.
+#[cfg(feature = "sandbox")]
+fn sandbox_vault() -> Option<PathBuf> {
+    std::env::var_os("ULTIRA_SANDBOX").map(|dir| PathBuf::from(dir).join("vault.json"))
+}
+
+#[cfg(not(feature = "sandbox"))]
+fn sandbox_vault() -> Option<PathBuf> {
+    None
+}
+
 fn vault_entry() -> Result<keyring::Entry> {
     Ok(keyring::Entry::new(KEYCHAIN_SERVICE, VAULT_ACCOUNT)?)
 }
@@ -205,6 +217,13 @@ enum Stored {
 /// the exact build — so every rebuild of Ultira would ask again. `/usr/bin/security` is signed by
 /// Apple and never changes, so one "Always Allow" lasts. Falls back to the keychain API.
 fn read_vault() -> Stored {
+    if let Some(file) = sandbox_vault() {
+        return match std::fs::read_to_string(file) {
+            Ok(raw) => Stored::Found(raw),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Stored::Absent,
+            Err(_) => Stored::Unreadable,
+        };
+    }
     #[cfg(target_os = "macos")]
     if let Ok(out) = std::process::Command::new("/usr/bin/security")
         .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", VAULT_ACCOUNT, "-w"])
@@ -242,6 +261,9 @@ fn unhex(text: &str) -> String {
 /// Writes the vault through `security` too (data on stdin, never in argv), so Ultira itself
 /// never needs write access to the item; falls back to the keychain API.
 fn write_vault(json: &str) -> Result<()> {
+    if let Some(file) = sandbox_vault() {
+        return std::fs::write(file, json).context("saving the sandbox vault");
+    }
     #[cfg(target_os = "macos")]
     {
         use std::io::Write;
@@ -292,6 +314,9 @@ fn save(vault: &Vault) -> Result<()> {
 
 /// Tokens stored by older versions in one item each: moved into the vault on first use.
 fn take_legacy(account: &str) -> Option<String> {
+    if sandbox_vault().is_some() {
+        return None;
+    }
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, account).ok()?;
     let secret = entry.get_password().ok()?;
     let _ = entry.delete_credential();

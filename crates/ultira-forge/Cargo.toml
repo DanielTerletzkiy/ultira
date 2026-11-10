@@ -13,3 +13,7 @@ ureq = { version = "3", features = ["json"] }
 
 [dev-dependencies]
 ultira-atlassian.workspace = true
+
+[features]
+# Sandboxed test runs (`ULTIRA_SANDBOX*` env vars, see scripts/sandbox): fake services, no keychain.
+sandbox = []

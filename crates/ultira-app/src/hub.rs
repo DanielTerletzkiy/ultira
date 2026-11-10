@@ -275,6 +275,8 @@ impl Hub {
         window.focus(&hub.focus, cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, window, cx);
+        #[cfg(feature = "screenshot")]
+        crate::drive::start(window, cx);
         hub
     }
 

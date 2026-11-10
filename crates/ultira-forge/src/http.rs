@@ -16,9 +16,31 @@ pub fn basic(login: &str, secret: &str) -> String {
     format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{login}:{}", secret.trim())))
 }
 
+/// Sandboxed test runs (`ULTIRA_SANDBOX*`, see scripts/sandbox) never reach the internet: the
+/// providers' APIs map to the sandbox's fake server, anything else to its Bitbucket Server stand-in.
+#[cfg(feature = "sandbox")]
+pub(crate) fn sandboxed(url: &str) -> std::borrow::Cow<'_, str> {
+    let env = |name: &str| std::env::var(name).ok().map(|v| v.trim_end_matches('/').to_string());
+    if std::env::var_os("ULTIRA_SANDBOX").is_none() || url.starts_with("http://127.0.0.1") {
+        return url.into();
+    }
+    for (real, var) in [("https://api.bitbucket.org/2.0", "ULTIRA_SANDBOX_BITBUCKET"), ("https://api.github.com", "ULTIRA_SANDBOX_GITHUB")] {
+        if let (Some(rest), Some(fake)) = (url.strip_prefix(real), env(var)) {
+            return format!("{fake}{rest}").into();
+        }
+    }
+    let path = url.split("://").nth(1).and_then(|rest| rest.find('/').map(|i| &rest[i..])).unwrap_or("/");
+    format!("{}{path}", env("ULTIRA_SANDBOX_BITBUCKET_SERVER").unwrap_or_else(|| "http://127.0.0.1:9".into())).into()
+}
+
+#[cfg(not(feature = "sandbox"))]
+pub(crate) fn sandboxed(url: &str) -> std::borrow::Cow<'_, str> {
+    url.into()
+}
+
 pub fn get(agent: &ureq::Agent, url: &str, auth: &str) -> Result<Value> {
     let response = agent
-        .get(url)
+        .get(sandboxed(url).as_ref())
         .header("Authorization", auth)
         .header("Accept", "application/json")
         .header("User-Agent", "ultira")
@@ -28,7 +50,7 @@ pub fn get(agent: &ureq::Agent, url: &str, auth: &str) -> Result<Value> {
 
 pub fn post(agent: &ureq::Agent, url: &str, auth: &str, body: &Value) -> Result<Value> {
     let response = agent
-        .post(url)
+        .post(sandboxed(url).as_ref())
         .header("Authorization", auth)
         .header("Accept", "application/json")
         .header("User-Agent", "ultira")
@@ -38,7 +60,7 @@ pub fn post(agent: &ureq::Agent, url: &str, auth: &str, body: &Value) -> Result<
 
 /// Raw bytes (images), with optional auth. Fails on non-2xx.
 pub fn get_bytes(agent: &ureq::Agent, url: &str, auth: Option<&str>) -> Result<Vec<u8>> {
-    let mut request = agent.get(url).header("User-Agent", "ultira");
+    let mut request = agent.get(sandboxed(url).as_ref()).header("User-Agent", "ultira");
     if let Some(auth) = auth {
         request = request.header("Authorization", auth);
     }

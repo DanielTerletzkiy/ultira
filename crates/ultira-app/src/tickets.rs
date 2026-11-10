@@ -395,7 +395,7 @@ impl Hub {
                     .pl_4()
                     .flex_1()
                     .min_w_0()
-                    .child(ui::outline_button("open-in-jira", Some(IconName::ExternalLink), "Open in Jira").on_click(move |_, _, cx| cx.open_url(&url)))
+                    .child(ui::outline_button("open-in-jira", Some(IconName::ExternalLink), "Open in Jira").on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url)))
                     .child({
                         let summary = s.clone();
                         let on_click = cx.listener(move |this, _, _, cx| {

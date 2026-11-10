@@ -14,6 +14,7 @@ mod nav;
 mod notify;
 mod projects;
 mod pulls;
+mod sandbox;
 mod scan;
 mod settings;
 mod shell;
@@ -23,6 +24,8 @@ mod theme;
 mod tickets;
 mod ui;
 mod watch;
+#[cfg(feature = "screenshot")]
+mod drive;
 #[cfg(feature = "screenshot")]
 mod screenshot;
 
@@ -65,9 +68,11 @@ fn main() {
         })
         .detach();
 
+        // Sandboxed test runs (several at once, unattended) don't grab focus.
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(window_size(), cx)),
             window_min_size: Some(size(px(760.), px(480.))),
+            focus: !sandbox::active(),
             ..TitleBar::window_options()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
@@ -75,6 +80,8 @@ fn main() {
             cx.new(|cx| hub::Hub::new(window, cx))
         })
         .expect("failed to open window");
-        cx.activate(true);
+        if !sandbox::active() {
+            cx.activate(true);
+        }
     });
 }
