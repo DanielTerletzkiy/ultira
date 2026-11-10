@@ -36,16 +36,18 @@ hub for all your local projects, wired into Jira and Bitbucket. Rust + [GPUI](ht
   remotes) and GitHub (reuses `gh auth token`, or a personal access token). All tokens live in the keychain.
 - Repositories are taken from the scanned projects' `origin` remotes (scp, ssh, https and `/scm/` forms).
 
-## Milestone 3: Discord look, Server tab, creating PRs
+## Milestone 3: dashboard redesign, Server tab, creating PRs
 
-- **Discord-style UI**: server rail (Tickets, Projects, Pull Requests, Settings), channel-style sidebars, the ticket as
-  a channel page (description and comments as messages, comment box at the bottom), a member-list-style details panel,
-  and the user panel with your Jira presence.
-- **Branches: Local / Server** in the ticket panel. Server lists the branches and commits Jira links to the ticket.
-- **Create pull request** from any ticket branch (ticket panel, Projects → branches): pushes the branch if needed, then
-  opens the PR on Bitbucket Cloud, Bitbucket Server or GitHub. "Open in browser" uses the provider's own form instead.
-  Creating PRs needs write scope: `write:pullrequest` for Bitbucket Cloud, write permission on the HTTP access token.
-- **Pull Requests view**: Opened by me / Waiting for my review / the ticket's PRs, with provider status.
+- **Home** shows everything at a glance (like the original Ultira dashboard): tickets with their PR state inline,
+  pull requests waiting for your review and your own, and the ticket you work on with its branch → push → PR → merge
+  progress. Tickets and PRs refresh in the background every 5 minutes.
+- **Always aware**: the icon rail badges in-progress tickets and pending reviews, and every screen's sidebar lists
+  what needs you (reviews, the pinned ticket, tickets in progress).
+- **Ticket page**: description, activity with comments, details with transitions, branches (**Local / Server**: Server
+  lists the branches and commits Jira links to the ticket) and pull requests.
+- **Create pull request** from any ticket branch: pushes the branch if needed, then opens the PR on Bitbucket Cloud,
+  Bitbucket Server or GitHub (or the provider's form in the browser). Needs write scope on the token.
+- **Appearance**: accent colour presets or any hex colour (lime by default), saved in the config file.
 
 ## Run
 
@@ -60,7 +62,7 @@ Render the window to a PNG without a display permission (dev aid). `ULTIRA_VIEW=
 
 ```bash
 ULTIRA_SCREENSHOT=/tmp/ultira.png ULTIRA_SIZE=1500x920 ULTIRA_VIEW=tickets \
-  ULTIRA_SERVER=1 ULTIRA_DIALOG=1 \
+  ULTIRA_SERVER=1 ULTIRA_DIALOG=1 # views: home tickets ticket projects project prs settings \
   ULTIRA_DEMO_ISSUE=crates/ultira-atlassian/tests/fixtures/issue.json \
   cargo run -p ultira-app --features screenshot
 ```

@@ -1,12 +1,12 @@
-//! Discord-style building blocks: rail icons, channel rows, headers, avatars with presence dots,
-//! embeds, pills and form labels.
+//! Building blocks for the dashboard look: bordered cards, stat cards, segmented controls,
+//! tinted pills, letter tiles, nav items and buttons.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::theme::{BLURPLE, BORDER, GREEN, HOVER, MAIN, RED, SELECTED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, YELLOW, c, tint};
+use crate::theme::{self, BORDER, CARD, HOVER, SELECTED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, WHITE, c, tint};
 
 /// Plain-text tooltip on any interactive element.
 pub trait TooltipText {
@@ -20,135 +20,85 @@ impl TooltipText for Stateful<Div> {
     }
 }
 
-/// A server icon in the left rail: round when idle, rounded square + white pill when active.
-pub fn rail_item(id: impl Into<ElementId>, icon: IconName, active: bool, badge: Option<usize>) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .relative()
-        .w(px(72.))
-        .h(px(56.))
-        .justify_center()
-        .cursor_pointer()
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top(px(if active { 8. } else { 24. }))
-                .w(px(4.))
-                .h(px(if active { 40. } else { 8. }))
-                .rounded_r(px(4.))
-                .bg(c(TEXT))
-                .when(!active, |el| el.opacity(0.)),
-        )
-        .child(
-            div()
-                .size(px(48.))
-                .rounded(px(if active { 16. } else { 24. }))
-                .bg(if active { c(BLURPLE) } else { c(SURFACE) })
-                .text_color(if active { c(0xffffff) } else { c(TEXT_MUTED) })
-                .flex()
-                .items_center()
-                .justify_center()
-                .hover(|el| el.rounded(px(16.)).bg(c(BLURPLE)).text_color(c(0xffffff)))
-                .child(Icon::new(icon).size(px(22.))),
-        )
-        .when_some(badge.filter(|n| *n > 0), |el, n| {
-            el.child(
-                div()
-                    .absolute()
-                    .right(px(10.))
-                    .bottom(px(4.))
-                    .min_w(px(18.))
-                    .h(px(18.))
-                    .px(px(5.))
-                    .rounded_full()
-                    .bg(c(RED))
-                    .border_2()
-                    .border_color(c(crate::theme::RAIL))
-                    .text_size(px(11.))
-                    .font_bold()
-                    .text_color(c(0xffffff))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(n.to_string()),
-            )
-        })
+pub fn card() -> Div {
+    v_flex().bg(c(CARD)).border_1().border_color(c(BORDER)).rounded(px(12.)).overflow_hidden().min_w_0()
 }
 
-/// 48px header bar at the top of the sidebar or the content area.
-pub fn header() -> Div {
+/// Card title row: title, muted subtitle, then whatever the caller appends (actions).
+pub fn card_header(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
     h_flex()
         .flex_shrink_0()
-        .h(px(48.))
-        .px_4()
-        .gap_3()
-        .border_b_1()
-        .border_color(c(BORDER))
-}
-
-/// Category label above a group of rows (`TEXT CHANNELS`).
-pub fn category(label: impl Into<SharedString>) -> Div {
-    h_flex()
-        .flex_shrink_0()
-        .px_2()
+        .px_5()
         .pt_4()
-        .pb_1()
-        .gap_1()
-        .text_size(px(12.))
-        .font_bold()
-        .text_color(c(TEXT_FAINT))
-        .child(Icon::new(IconName::ChevronDown).xsmall())
-        .child(label.into().to_uppercase())
-}
-
-/// A channel row in a sidebar.
-pub fn channel(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
-    h_flex()
-        .id(id)
-        .flex_shrink_0()
-        .w_full()
-        .min_h(px(34.))
-        .px_2()
+        .pb_3()
         .gap_2()
-        .rounded(px(6.))
-        .cursor_pointer()
-        .text_color(if active { c(TEXT) } else { c(TEXT_MUTED) })
-        .when(active, |el| el.bg(c(SELECTED)))
-        .when(!active, |el| el.hover(|el| el.bg(c(HOVER)).text_color(c(TEXT))))
+        .child(div().text_size(px(16.)).font_semibold().child(title.into()))
+        .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(subtitle.into()))
 }
 
-/// Pill tab (`Local | Server`, `Ticket | Mine | Reviewing`).
-pub fn pill_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+/// KPI card: small icon + label, big number, caption underneath, optional trailing visual.
+pub fn stat_card(icon: IconName, label: &str, value: impl Into<SharedString>, caption: impl IntoElement) -> Div {
+    card().flex_1().px_5().py_4().gap_2().child(
+        h_flex()
+            .gap_2()
+            .text_size(px(14.))
+            .text_color(c(TEXT_MUTED))
+            .child(Icon::new(icon).small())
+            .child(label.to_string()),
+    )
+    .child(div().text_size(px(32.)).font_bold().child(value.into()))
+    .child(caption)
+}
+
+/// Segmented control container.
+pub fn segmented() -> Div {
+    h_flex().flex_shrink_0().p(px(3.)).gap(px(2.)).rounded(px(8.)).bg(c(SURFACE)).border_1().border_color(c(BORDER))
+}
+
+pub fn segment(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .flex_shrink_0()
         .h(px(26.))
         .px_3()
-        .rounded_full()
+        .rounded(px(6.))
         .flex()
         .items_center()
-        .text_size(px(13.))
-        .font_medium()
+        .text_size(px(14.))
         .cursor_pointer()
         .text_color(if active { c(TEXT) } else { c(TEXT_MUTED) })
-        .when(active, |el| el.bg(c(SELECTED)))
-        .when(!active, |el| el.hover(|el| el.bg(c(HOVER)).text_color(c(TEXT))))
+        .when(active, |el| el.bg(c(0x38383e)).font_medium())
+        .when(!active, |el| el.hover(|el| el.text_color(c(TEXT))))
         .child(label.into())
 }
 
-/// Small tinted tag (Discord's role pills).
+/// Tinted pill (`Term sheet`, `Committed`).
 pub fn pill(text: impl Into<SharedString>, hex: u32) -> Div {
     h_flex()
         .flex_shrink_0()
-        .h(px(20.))
+        .h(px(22.))
         .px(px(8.))
         .gap_1()
-        .rounded_full()
-        .bg(tint(hex, 0.16))
+        .rounded(px(6.))
+        .bg(tint(hex, 0.14))
         .text_color(c(hex))
-        .text_size(px(12.))
-        .font_semibold()
+        .text_size(px(13.))
+        .font_medium()
+        .child(text.into())
+}
+
+/// Pill with a leading dot (`● Live`).
+pub fn dot_pill(text: impl Into<SharedString>, hex: u32) -> Div {
+    h_flex()
+        .flex_shrink_0()
+        .h(px(22.))
+        .px(px(8.))
+        .gap(px(6.))
+        .rounded(px(6.))
+        .bg(tint(hex, 0.14))
+        .text_color(c(hex))
+        .text_size(px(13.))
+        .font_medium()
+        .child(dot(hex, 6.))
         .child(text.into())
 }
 
@@ -156,52 +106,33 @@ pub fn dot(hex: u32, size: f32) -> Div {
     div().size(px(size)).flex_shrink_0().rounded_full().bg(c(hex))
 }
 
-/// Discord's default avatar colours, picked by name so a person keeps their colour.
-fn avatar_hex(name: &str) -> u32 {
-    const COLORS: [u32; 6] = [BLURPLE, 0x757e8a, GREEN, YELLOW, RED, 0xeb459e];
-    COLORS[name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % COLORS.len()]
-}
-
-/// Round avatar with initials.
-pub fn avatar(name: &str, size: f32) -> Div {
-    let initials: String = name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect();
+/// Square letter tile (`H` for Halcyon Ventures).
+pub fn letter_tile(text: &str, hex: u32, size: f32) -> Div {
     div()
         .size(px(size))
         .flex_shrink_0()
-        .rounded_full()
-        .bg(c(avatar_hex(name)))
-        .text_color(c(0xffffff))
-        .text_size(px((size * 0.38).max(9.)))
-        .font_bold()
+        .rounded(px(8.))
+        .bg(tint(hex, 0.12))
+        .border_1()
+        .border_color(tint(hex, 0.35))
+        .text_color(c(hex))
+        .text_size(px(size * 0.42))
+        .font_semibold()
         .flex()
         .items_center()
         .justify_center()
-        .child(initials)
+        .child(text.to_string())
 }
 
-/// Avatar with a presence dot cut out of the background colour `bg`.
-pub fn avatar_status(name: &str, size: f32, status_hex: u32, bg: u32) -> Div {
-    let dot_size = (size * 0.38).max(10.);
-    div().relative().flex_shrink_0().size(px(size)).child(avatar(name, size)).child(
-        div()
-            .absolute()
-            .right(px(-2.))
-            .bottom(px(-2.))
-            .size(px(dot_size))
-            .rounded_full()
-            .bg(c(status_hex))
-            .border_3()
-            .border_color(c(bg)),
-    )
-}
-
-/// A round icon tile (used where an avatar stands for a thing, e.g. a ticket type).
-pub fn icon_avatar(icon: IconName, hex: u32, size: f32) -> Div {
+/// Icon in a tinted square tile.
+pub fn icon_tile(icon: IconName, hex: u32, size: f32) -> Div {
     div()
         .size(px(size))
         .flex_shrink_0()
-        .rounded_full()
-        .bg(tint(hex, 0.18))
+        .rounded(px(size * 0.25))
+        .bg(tint(hex, 0.12))
+        .border_1()
+        .border_color(tint(hex, 0.3))
         .text_color(c(hex))
         .flex()
         .items_center()
@@ -209,26 +140,128 @@ pub fn icon_avatar(icon: IconName, hex: u32, size: f32) -> Div {
         .child(Icon::new(icon).size(px(size * 0.5)))
 }
 
-/// Icon avatar with a presence dot (ticket type + status in the ticket list).
-pub fn avatar_status_icon(icon: IconName, hex: u32, status_hex: u32) -> Div {
-    div().relative().flex_shrink_0().size(px(32.)).child(icon_avatar(icon, hex, 32.)).child(
-        div()
-            .absolute()
-            .right(px(-2.))
-            .bottom(px(-2.))
-            .size(px(12.))
-            .rounded_full()
-            .bg(c(status_hex))
-            .border_2()
-            .border_color(c(crate::theme::SIDEBAR)),
-    )
+/// Picks a stable colour for a name (people, projects).
+pub fn name_hex(name: &str) -> u32 {
+    const COLORS: [u32; 6] = [theme::GREEN, theme::BLUE, theme::VIOLET, theme::AMBER, theme::RED, theme::CYAN];
+    COLORS[name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % COLORS.len()]
 }
 
-/// Square ghost icon button.
+pub fn initials(name: &str) -> String {
+    name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase()
+}
+
+/// Round avatar with initials on a solid colour.
+pub fn avatar(name: &str, size: f32) -> Div {
+    let hex = name_hex(name);
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(c(hex))
+        .text_color(c(theme::on(hex)))
+        .text_size(px((size * 0.38).max(9.)))
+        .font_bold()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(initials(name))
+}
+
+/// Sidebar navigation item with an optional count on the right.
+pub fn nav_item(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>, count: Option<usize>, active: bool) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(36.))
+        .px_3()
+        .gap_3()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .text_size(px(15.))
+        .text_color(if active { c(TEXT) } else { c(TEXT_MUTED) })
+        .when(active, |el| el.bg(c(SELECTED)).font_medium())
+        .when(!active, |el| el.hover(|el| el.bg(c(HOVER)).text_color(c(TEXT))))
+        .child(Icon::new(icon).small())
+        .child(div().flex_1().truncate().child(label.into()))
+        .when_some(count.filter(|n| *n > 0), |el, n| el.child(div().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(n.to_string())))
+}
+
+/// Small grey heading above a group (`Pinned`).
+pub fn section_label(text: impl Into<SharedString>) -> Div {
+    div().flex_shrink_0().px_3().pt_5().pb_2().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(text.into())
+}
+
+/// Outlined button (`Share data room`).
+pub fn outline_button(id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(34.))
+        .px_3()
+        .gap_2()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(BORDER))
+        .text_size(px(14.))
+        .font_medium()
+        .cursor_pointer()
+        .hover(|el| el.bg(c(HOVER)))
+        .when_some(icon, |el, icon| el.child(Icon::new(icon).small()))
+        .child(label.into())
+}
+
+fn solid_button(id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>, bg: u32, fg: u32, hover: Hsla) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(34.))
+        .px_4()
+        .gap_2()
+        .rounded(px(8.))
+        .bg(c(bg))
+        .text_color(c(fg))
+        .text_size(px(14.))
+        .font_semibold()
+        .cursor_pointer()
+        .hover(move |el| el.bg(hover))
+        .when_some(icon, |el, icon| el.child(Icon::new(icon).small()))
+        .child(label.into())
+}
+
+/// White primary button (`Draft update`).
+pub fn primary_button(id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>) -> Stateful<Div> {
+    solid_button(id, icon, label, WHITE, 0x111113, c(0xe2e2e4))
+}
+
+/// Accent-filled button for the one action that matters on a screen.
+pub fn accent_button(id: impl Into<ElementId>, icon: Option<IconName>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let accent = theme::accent();
+    solid_button(id, icon, label, accent, theme::on_accent(), tint(accent, 0.85))
+}
+
+/// Square outlined icon button (the bell in the header).
 pub fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(32.))
+        .size(px(34.))
+        .flex_shrink_0()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(c(BORDER))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(c(TEXT_MUTED))
+        .hover(|el| el.bg(c(HOVER)).text_color(c(TEXT)))
+        .child(Icon::new(icon).small())
+}
+
+/// Borderless icon button for dense rows.
+pub fn ghost_icon(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(30.))
         .flex_shrink_0()
         .rounded(px(6.))
         .flex()
@@ -237,17 +270,18 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
         .cursor_pointer()
         .text_color(c(TEXT_MUTED))
         .hover(|el| el.bg(c(HOVER)).text_color(c(TEXT)))
-        .child(Icon::new(icon).size(px(20.)))
+        .child(Icon::new(icon).small())
 }
 
-/// Discord embed: dark card with a coloured left border.
-pub fn embed(accent_hex: u32) -> Div {
-    v_flex().p_3().gap_1().rounded(px(4.)).bg(c(SURFACE)).border_l_4().border_color(c(accent_hex))
+/// Segmented progress bar (`Round is live` card).
+pub fn progress(done: usize, total: usize, hex: u32) -> Div {
+    h_flex().gap(px(3.)).children((0..total).map(move |i| {
+        div().flex_1().h(px(5.)).rounded_full().bg(if i < done { c(hex) } else { c(0x36363c) })
+    }))
 }
 
-/// Discord form label: small, bold, uppercase.
 pub fn label(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(12.)).font_bold().text_color(c(TEXT_MUTED)).child(text.into().to_uppercase())
+    div().text_size(px(14.)).font_medium().text_color(c(TEXT_MUTED)).child(text.into())
 }
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
@@ -255,46 +289,64 @@ pub fn muted(text: impl Into<SharedString>) -> Div {
 }
 
 pub fn faint(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(text.into())
+    div().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(text.into())
 }
 
-/// Clickable link text.
+pub fn kbd(text: &str) -> Div {
+    div()
+        .px(px(5.))
+        .h(px(18.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(c(BORDER))
+        .text_size(px(11.))
+        .text_color(c(TEXT_FAINT))
+        .flex()
+        .items_center()
+        .child(text.to_string())
+}
+
 pub fn link(id: impl Into<ElementId>, text: impl Into<SharedString>, url: String) -> Stateful<Div> {
     div()
         .id(id)
         .text_size(px(14.))
-        .text_color(c(crate::theme::LINK))
+        .text_color(c(theme::accent()))
         .cursor_pointer()
         .hover(|d| d.underline())
         .on_click(move |_, _, cx| cx.open_url(&url))
         .child(text.into())
 }
 
-/// Centered placeholder.
+/// Centered placeholder inside a card or page.
 pub fn empty(icon: IconName, title: impl Into<SharedString>, text: impl Into<SharedString>) -> Div {
     v_flex()
         .flex_1()
-        .size_full()
+        .w_full()
         .items_center()
         .justify_center()
         .gap_2()
-        .p_6()
-        .child(
-            div()
-                .size(px(64.))
-                .rounded_full()
-                .bg(c(SURFACE))
-                .text_color(c(TEXT_FAINT))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(icon).size(px(28.))),
-        )
-        .child(div().text_size(px(17.)).font_semibold().child(title.into()))
+        .p_8()
+        .child(icon_tile(icon, TEXT_MUTED, 48.))
+        .child(div().pt_2().text_size(px(16.)).font_semibold().child(title.into()))
         .child(div().text_size(px(14.)).text_color(c(TEXT_MUTED)).text_center().max_w(px(380.)).child(text.into()))
 }
 
-/// The scrolling content column of the main area.
-pub fn main_column(id: impl Into<ElementId>) -> Stateful<Div> {
-    v_flex().id(id).flex_1().min_h_0().overflow_y_scroll().bg(c(MAIN))
+/// Table header cell / row helpers: fixed-width columns keep rows aligned.
+pub fn th(text: &str) -> Div {
+    div().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(text.to_string())
+}
+
+pub fn table_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .w_full()
+        .min_h(px(56.))
+        .px_5()
+        .gap_4()
+        .border_t_1()
+        .border_color(c(theme::BORDER_SUBTLE))
+        .cursor_pointer()
+        .when(selected, |el| el.bg(c(HOVER)))
+        .hover(|el| el.bg(c(HOVER)))
 }

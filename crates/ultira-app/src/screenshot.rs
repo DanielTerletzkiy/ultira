@@ -46,8 +46,17 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, _: &mut Context<cra
     use crate::hub::View;
     hub.view = match std::env::var("ULTIRA_VIEW").as_deref() {
         Ok("tickets") => View::Tickets,
+        Ok("home") => View::Home,
         Ok("settings") => View::Settings,
         Ok("prs") => View::PullRequests,
+        Ok("ticket") => {
+            hub.ticket_open = true;
+            View::Tickets
+        }
+        Ok("project") => {
+            hub.project_open = true;
+            View::Projects
+        }
         Ok("projects") => View::Projects,
         _ => hub.view,
     };
@@ -89,8 +98,14 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, _: &mut Context<cra
         },
     ];
     hub.prs = demo_prs(&issue.summary.key);
+    hub.mine = demo_prs(&issue.summary.key);
+    hub.mine.pull_requests.retain(|p| p.state.is_open());
+    hub.reviewing = demo_reviews();
     if std::env::var("ULTIRA_CONTEXT").is_ok() {
         hub.context = Some(issue.summary.clone());
+    }
+    if std::env::var("ULTIRA_SETTINGS").as_deref() == Ok("appearance") {
+        hub.settings_section = crate::settings::SettingsSection::Appearance;
     }
     if std::env::var("ULTIRA_SERVER").is_ok() {
         hub.branch_tab = crate::hub::BranchTab::Server;
@@ -157,5 +172,30 @@ fn demo_prs(key: &str) -> ultira_forge::Found {
             vec![], "2025-11-10T12:00:00+01:00"),
     ]);
     found.sort();
+    found
+}
+
+fn demo_reviews() -> ultira_forge::Found {
+    use ultira_forge::{PrState, Provider, PullRequest, Review, Reviewer};
+    let pr = |n: u64, title: &str, repo: &str, author: &str, updated: &str| PullRequest {
+        provider: Provider::BitbucketCloud,
+        repo: repo.into(),
+        number: n,
+        title: title.into(),
+        state: PrState::Open,
+        author: author.into(),
+        source_branch: Some(format!("feature/{n}")),
+        target_branch: Some("main".into()),
+        url: format!("https://bitbucket.org/{repo}/pull-requests/{n}"),
+        updated: updated.into(),
+        reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending }],
+        comments: Some(2),
+    };
+    let mut found = ultira_forge::Found::default();
+    found.merge([
+        pr(212, "FFMTF-2041 Alloy pipeline: keep HAProxy logs after deploy", "check24/logi-stack", "Alex Example", "2025-11-12T11:00:00+01:00"),
+        pr(88, "FFMTF-1990 Puppet: role state management", "check24/server-puppet", "Kim Lee", "2025-11-11T09:00:00+01:00"),
+        pr(31, "Nexus rewrite: infra docs client", "check24/vv-infra-docs", "Sam Reviewer", "2025-11-10T16:00:00+01:00"),
+    ]);
     found
 }

@@ -1,12 +1,11 @@
-//! Tickets view: Jira searches as channels in the sidebar, the ticket as a channel page
-//! (description and comments as messages), transitions, and pinning a ticket as the working context.
+//! Tickets: a list page (stats + ticket table) and a ticket page (description, activity and the
+//! details column), transitions, comments, and pinning a ticket as the working context.
 
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_adf::Block;
@@ -15,7 +14,8 @@ use ultira_forge::dev_status;
 
 use crate::adf_view;
 use crate::hub::{Hub, View};
-use crate::theme::{self, BORDER, GREEN, HOVER, RED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, c};
+use crate::shell::{page_body, page_header};
+use crate::theme::{self, BORDER, GREEN, RED, SURFACE, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
 
 impl Hub {
@@ -110,7 +110,7 @@ impl Hub {
         );
     }
 
-    fn run_transition(&mut self, key: String, id: String, name: String, cx: &mut Context<Self>) {
+    pub(crate) fn run_transition(&mut self, key: String, id: String, name: String, cx: &mut Context<Self>) {
         let Some(jira) = self.jira.clone() else { return };
         self.set_message(format!("{key} → {name}…"));
         let k = key.clone();
@@ -141,7 +141,7 @@ impl Hub {
         });
     }
 
-    fn set_query(&mut self, query: IssueQuery, cx: &mut Context<Self>) {
+    pub(crate) fn set_query(&mut self, query: IssueQuery, cx: &mut Context<Self>) {
         self.query = query;
         self.issues.clear();
         self.load_issues(cx);
@@ -195,247 +195,265 @@ impl Hub {
         self.issue.as_ref().filter(|i| Some(&i.summary.key) == self.selected_issue.as_ref())
     }
 
-    pub(crate) fn render_tickets_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Opens a ticket's page (from the table, the sidebar or the working-on card).
+    pub(crate) fn open_ticket(&mut self, key: String, cx: &mut Context<Self>) {
+        self.view = View::Tickets;
+        self.ticket_open = true;
+        if self.selected_issue.as_deref() != Some(key.as_str()) || self.current_issue().is_none() {
+            self.select_issue(key, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn greeting(&self) -> String {
+        let hour = chrono::Local::now().format("%H").to_string().parse::<u32>().unwrap_or(12);
+        let part = match hour {
+            5..12 => "Good morning",
+            12..18 => "Good afternoon",
+            _ => "Good evening",
+        };
+        match self.me.as_ref().and_then(|m| m.name.split_whitespace().next().map(str::to_string)) {
+            Some(first) => format!("{part}, {first}"),
+            None => part.to_string(),
+        }
+    }
+
+    pub(crate) fn render_tickets_page(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.jira.is_none() {
             return v_flex()
-                .child(ui::header().child(div().font_semibold().child("Tickets")))
-                .child(div().p_4().child(ui::muted("Connect Jira in Settings to list your tickets here.")))
-                .into_any_element();
-        }
-        let issues = self.filtered_issues(cx);
-        let rows: Vec<AnyElement> = issues.iter().map(|i| self.render_issue_row(i, cx).into_any_element()).collect();
-        let query_text = self.search.read(cx).value().trim().to_uppercase();
-        let direct_key = ultira_git::issue_key(&query_text).filter(|k| *k == query_text && !issues.iter().any(|i| &i.key == k));
-        let count = issues.len();
-
-        v_flex()
-            .size_full()
-            .child(ui::header().child(div().flex_1().font_semibold().child("Tickets")).when(self.issues_loading, |el| {
-                el.child(ui::faint("loading…"))
-            }))
-            .child(
-                v_flex()
-                    .id("ticket-sidebar")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .pb_2()
-                    .child(ui::category("Views"))
-                    .children(IssueQuery::ALL.map(|q| {
-                        let active = self.query == q;
-                        ui::channel(SharedString::from(q.label()), active)
-                            .child(Icon::new(query_icon(q)).small())
-                            .child(div().flex_1().child(q.label()))
-                            .when(active, |el| el.child(ui::faint(count.to_string())))
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_query(q, cx)))
-                    }))
-                    .child(ui::category(format!("{} — {count}", self.query.label())))
-                    .when_some(self.jira_error.clone(), |el, err| {
-                        el.child(div().px_2().py_1().text_size(px(13.)).text_color(c(RED)).child(err))
-                    })
-                    .when_some(direct_key, |el, key| {
-                        el.child(
-                            ui::channel("load-key", false)
-                                .child(Icon::new(IconName::Search).small())
-                                .child(format!("Open {key}"))
-                                .on_click(cx.listener(move |this, _, _, cx| this.select_issue(key.clone(), cx))),
-                        )
-                    })
-                    .children(rows),
-            )
-            .into_any_element()
-    }
-
-    fn render_issue_row(&self, issue: &IssueSummary, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let selected = self.selected_issue.as_deref() == Some(issue.key.as_str());
-        let pinned = self.context.as_ref().is_some_and(|c| c.key == issue.key);
-        let key = issue.key.clone();
-        ui::channel(SharedString::from(format!("issue-{}", issue.key)), selected)
-            .min_h(px(48.))
-            .py_1()
-            .on_click(cx.listener(move |this, _, _, cx| this.select_issue(key.clone(), cx)))
-            .child(ui::avatar_status_icon(type_icon(&issue.issue_type), type_hex(&issue.issue_type), theme::status_hex(issue.status.category)))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().text_size(px(14.)).font_medium().truncate().child(issue.summary.clone()))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .text_size(px(12.))
-                            .text_color(c(TEXT_FAINT))
-                            .child(issue.key.clone())
-                            .child("·")
-                            .child(div().truncate().child(issue.status.name.clone())),
-                    ),
-            )
-            .when(pinned, |el| el.child(ui::dot(GREEN, 8.)))
-    }
-
-    pub(crate) fn render_ticket_main(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.jira.is_none() {
-            return ui::empty(IconName::Ticket, "No Jira yet", "Connect your Jira Cloud site to see tickets, comment and move them across the board.")
+                .size_full()
+                .child(page_header("Tickets", "Your Jira work, next to your code"))
                 .child(
-                    Button::new("go-settings")
-                        .primary()
-                        .label("Connect Jira")
-                        .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Settings, cx))),
+                    ui::empty(IconName::Ticket, "Connect Jira", "Add your Jira Cloud site and an API token to see tickets, comment and move them across the board.").child(
+                        ui::primary_button("go-settings", None, "Open settings").mt_2().on_click(cx.listener(|this, _, _, cx| this.set_view(View::Settings, cx))),
+                    ),
                 )
                 .into_any_element();
         }
-        let Some(issue) = self.current_issue() else {
-            let (title, text) = if self.issue_loading { ("Loading…", "") } else { ("Pick a ticket", "Choose a ticket on the left to read it here.") };
-            return ui::empty(IconName::Ticket, title, text).into_any_element();
+        use ultira_atlassian::StatusCategory::*;
+        let issues = self.filtered_issues(cx);
+        let count = |cat| self.issues.iter().filter(|i| i.status.category == cat).count();
+        let (todo, doing, done) = (count(ToDo), count(InProgress), count(Done));
+        let review = self.reviewing.pull_requests.len();
+        let subtitle = match (&self.context, doing) {
+            (Some(ctx), _) => format!("Working on {} · {doing} in progress · {todo} to do", ctx.key),
+            (None, 0) => format!("{} tickets in {}", self.issues.len(), self.query.label().to_lowercase()),
+            (None, n) => format!("{n} in progress · {todo} to do"),
         };
+
+        let rows: Vec<AnyElement> = issues.iter().map(|i| self.render_ticket_row(i, cx).into_any_element()).collect();
+        let query_text = self.search.read(cx).value().trim().to_uppercase();
+        let direct_key = ultira_git::issue_key(&query_text).filter(|k| *k == query_text && !issues.iter().any(|i| &i.key == k));
+        let shown = issues.len();
+
+        let header = page_header(self.greeting(), subtitle)
+            .child(ui::segmented().children(IssueQuery::ALL.map(|q| {
+                ui::segment(SharedString::from(q.label()), q.label(), self.query == q).on_click(cx.listener(move |this, _, _, cx| this.set_query(q, cx)))
+            })))
+            .child(ui::icon_button("refresh-tickets", IconName::RefreshCw).tooltip_text("Refresh").on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))));
+
+        let stat_caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
+        let stats = h_flex()
+            .flex_shrink_0()
+            .gap_4()
+            .child(ui::stat_card(IconName::CircleDot, "In progress", doing.to_string(), stat_caption(format!("of {} in this view", self.issues.len()))))
+            .child(ui::stat_card(IconName::ListTodo, "To do", todo.to_string(), stat_caption(format!("{done} done"))))
+            .child(ui::stat_card(IconName::Eye, "Needs your review", review.to_string(), stat_caption("pull requests".into())))
+            .child(ui::stat_card(
+                IconName::Crosshair,
+                "Working on",
+                self.context.as_ref().map(|c| c.key.clone()).unwrap_or_else(|| "—".into()),
+                stat_caption(self.context.as_ref().map(|c| c.status.name.clone()).unwrap_or_else(|| "Pin a ticket to scope your work".into())),
+            ));
+
+        let table = ui::card()
+            .flex_shrink_0()
+            .child(
+                ui::card_header(self.query.label(), format!("{shown} tickets")).when(self.issues_loading, |el| el.child(ui::faint("Loading…"))),
+            )
+            .child(
+                h_flex()
+                    .px_5()
+                    .pb_2()
+                    .gap_4()
+                    .child(ui::th("Ticket").flex_1())
+                    .child(ui::th("Status").w(px(150.)))
+                    .child(ui::th("Priority").w(px(90.)))
+                    .child(ui::th("Assignee").w(px(170.)))
+                    .child(ui::th("Updated").w(px(80.)).text_right()),
+            )
+            .when_some(self.jira_error.clone(), |el, err| el.child(div().px_5().pb_3().text_size(px(13.)).text_color(c(RED)).child(err)))
+            .when_some(direct_key, |el, key| {
+                el.child(
+                    ui::table_row("load-key", false)
+                        .child(ui::icon_tile(IconName::Search, TEXT_MUTED, 32.))
+                        .child(div().flex_1().child(format!("Open {key}")))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx))),
+                )
+            })
+            .when(shown == 0 && !self.issues_loading, |el| el.child(ui::empty(IconName::Ticket, "Nothing here", "No tickets match this view.")))
+            .children(rows);
+
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(page_body("tickets-page").child(stats).child(table))
+            .into_any_element()
+    }
+
+    fn render_ticket_row(&self, issue: &IssueSummary, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let pinned = self.context.as_ref().is_some_and(|c| c.key == issue.key);
+        let key = issue.key.clone();
+        let assignee = issue.assignee.as_ref().map(|a| a.name.clone());
+        ui::table_row(SharedString::from(format!("issue-{}", issue.key)), self.selected_issue.as_deref() == Some(issue.key.as_str()))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_3()
+                    .child(ui::icon_tile(type_icon(&issue.issue_type), type_hex(&issue.issue_type), 32.))
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(div().text_size(px(15.)).font_medium().truncate().child(issue.summary.clone()))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .text_size(px(13.))
+                                    .text_color(c(TEXT_FAINT))
+                                    .child(issue.key.clone())
+                                    .when(pinned, |el| el.child(ui::dot_pill("working on", theme::accent()).h(px(18.)).text_size(px(11.)))),
+                            ),
+                    ),
+            )
+            .child(h_flex().w(px(150.)).child(ui::pill(issue.status.name.clone(), theme::status_hex(issue.status.category))))
+            .child(div().w(px(90.)).text_size(px(14.)).text_color(c(TEXT_MUTED)).child(issue.priority.clone().unwrap_or_default()))
+            .child(
+                h_flex().w(px(170.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match assignee {
+                    Some(name) => el.child(ui::avatar(&name, 22.)).child(div().truncate().child(name)),
+                    None => el.child("Unassigned"),
+                }),
+            )
+            .child(div().w(px(80.)).text_right().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(ago(&issue.updated)))
+    }
+
+    pub(crate) fn render_ticket_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(issue) = self.current_issue() else { return div().into_any_element() };
         let s = &issue.summary;
         let pinned = self.context.as_ref().is_some_and(|c| c.key == s.key);
         let url = issue.url.clone();
         let key = s.key.clone();
+        let subtitle = match &issue.parent {
+            Some((pk, ps)) => format!("{} · {} · in {pk} {ps}", s.key, s.issue_type),
+            None => format!("{} · {}", s.key, s.issue_type),
+        };
 
-        let header = ui::header()
-            .child(Icon::new(type_icon(&s.issue_type)).small().text_color(c(type_hex(&s.issue_type))))
-            .child(div().text_size(px(14.)).text_color(c(TEXT_FAINT)).flex_shrink_0().child(s.key.clone()))
-            .child(div().font_semibold().truncate().child(s.summary.clone()))
-            .child(div().flex_1())
+        let header = h_flex()
+            .flex_shrink_0()
+            .pl_5()
+            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_text("All tickets").on_click(cx.listener(|this, _, _, cx| {
+                this.ticket_open = false;
+                cx.notify();
+            })))
             .child(
-                Button::new("pin")
-                    .small()
-                    .when(pinned, |b| b.outline())
-                    .when(!pinned, |b| b.primary())
-                    .icon(IconName::Crosshair)
-                    .label(if pinned { "Working on it" } else { "Work on this" })
-                    .tooltip("Scope projects, branches and pull requests to this ticket")
-                    .on_click(cx.listener({
+                page_header(s.summary.clone(), subtitle)
+                    .pl_4()
+                    .flex_1()
+                    .min_w_0()
+                    .child(ui::outline_button("open-in-jira", Some(IconName::ExternalLink), "Open in Jira").on_click(move |_, _, cx| cx.open_url(&url)))
+                    .child({
                         let summary = s.clone();
-                        move |this, _, _, cx| {
+                        let on_click = cx.listener(move |this, _, _, cx| {
                             let next = (!pinned).then(|| summary.clone());
                             this.set_context(next, cx);
+                        });
+                        if pinned {
+                            ui::outline_button("pin", Some(IconName::Check), "Working on it").on_click(on_click)
+                        } else {
+                            ui::accent_button("pin", Some(IconName::Crosshair), "Work on this").on_click(on_click)
                         }
-                    })),
-            )
-            .child(ui::icon_button("open-in-jira", IconName::ExternalLink).tooltip_text("Open in Jira").on_click(move |_, _, cx| cx.open_url(&url)))
-            .child(
-                ui::icon_button("toggle-details", IconName::PanelRight)
-                    .when(self.show_details, |el| el.text_color(c(TEXT)))
-                    .tooltip_text("Show details")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_details = !this.show_details;
-                        cx.notify();
-                    })),
+                    }),
             );
 
-        let status_hex = theme::status_hex(s.status.category);
-        let intro = v_flex()
+        let description = ui::card()
             .flex_shrink_0()
-            .px_4()
-            .pt_6()
-            .pb_4()
-            .gap_2()
-            .child(ui::icon_avatar(type_icon(&s.issue_type), type_hex(&s.issue_type), 64.))
-            .child(div().text_size(px(28.)).font_bold().child(s.summary.clone()))
+            .child(ui::card_header("Description", issue.reporter.as_ref().map(|r| format!("by {} · {}", r.name, ago(&issue.created))).unwrap_or_default()))
+            .child(div().px_5().pb_5().child(if issue.description.is_empty() {
+                ui::faint("No description").into_any_element()
+            } else {
+                adf_view::render("desc", &issue.description, cx).into_any_element()
+            }));
+
+        let activity = ui::card()
+            .flex_shrink_0()
+            .child(ui::card_header("Activity", format!("{} comments", issue.comments.len())))
+            .children(issue.comments.iter().enumerate().map(|(i, comment)| {
+                let author = comment.author.as_ref().map(|a| a.name.as_str()).unwrap_or("Someone");
+                comment_row(&format!("comment-{i}"), author, &comment.created, &comment.body, cx)
+            }))
             .child(
                 h_flex()
-                    .flex_wrap()
+                    .m_4()
+                    .h(px(42.))
+                    .px_3()
                     .gap_2()
-                    .text_size(px(14.))
-                    .text_color(c(TEXT_MUTED))
-                    .child(ui::pill(s.status.name.clone(), status_hex))
-                    .children(self.transitions.iter().filter(|t| t.to.name != s.status.name).map(|t| {
-                        let (k, id, name) = (key.clone(), t.id.clone(), t.name.clone());
-                        div()
-                            .id(SharedString::from(format!("tr-{}", t.id)))
-                            .h(px(20.))
-                            .px(px(8.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(c(BORDER))
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .font_semibold()
-                            .text_color(c(TEXT_MUTED))
-                            .cursor_pointer()
-                            .hover(|el| el.bg(c(HOVER)).text_color(c(TEXT)))
-                            .tooltip_text(format!("Move to {}", t.to.name))
-                            .on_click(cx.listener(move |this, _, _, cx| this.run_transition(k.clone(), id.clone(), name.clone(), cx)))
-                            .child(format!("→ {}", t.name))
-                    }))
-                    .child(div().flex_1())
-                    .when_some(issue.parent.clone(), |el, (pk, ps)| el.child(ui::faint(format!("in {pk} {ps}")).truncate().max_w(px(300.)))),
+                    .rounded(px(8.))
+                    .bg(c(SURFACE))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .child(div().flex_1().child(Input::new(&self.comment).appearance(false)))
+                    .child(ui::ghost_icon("send-comment", IconName::SendHorizontal).tooltip_text("Send (Enter)").on_click(cx.listener({
+                        let key = key.clone();
+                        move |this, _, window, cx| this.post_comment(key.clone(), window, cx)
+                    }))),
             );
-
-        let reporter = issue.reporter.as_ref().map(|u| u.name.as_str()).unwrap_or("Someone");
-        let mut messages = vec![message("desc", reporter, &issue.created, "created this ticket", &issue.description, cx)];
-        if issue.description.is_empty() {
-            messages.pop();
-            messages.push(message("desc", reporter, &issue.created, "created this ticket without a description", &[], cx));
-        }
-        for (i, comment) in issue.comments.iter().enumerate() {
-            let author = comment.author.as_ref().map(|a| a.name.as_str()).unwrap_or("Someone");
-            messages.push(message(&format!("comment-{i}"), author, &comment.created, "", &comment.body, cx));
-        }
-
-        let composer = div().flex_shrink_0().px_4().pb_5().pt_1().child(
-            h_flex()
-                .h(px(48.))
-                .px_3()
-                .gap_2()
-                .rounded(px(8.))
-                .bg(c(SURFACE))
-                .child(Icon::new(IconName::MessageSquare).small().text_color(c(TEXT_FAINT)))
-                .child(div().flex_1().child(Input::new(&self.comment).appearance(false)))
-                .child(ui::icon_button("send-comment", IconName::SendHorizontal).tooltip_text("Send (Enter)").on_click(cx.listener({
-                    let key = key.clone();
-                    move |this, _, window, cx| this.post_comment(key.clone(), window, cx)
-                }))),
-        );
 
         v_flex()
             .size_full()
             .child(header)
             .child(
-                ui::main_column("ticket-page")
-                    .child(intro)
-                    .child(div().flex_shrink_0().mx_4().mb_2().h(px(1.)).bg(c(BORDER)))
-                    .children(messages)
-                    .child(div().flex_shrink_0().h(px(12.))),
+                h_flex()
+                    .id("ticket-page")
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .overflow_y_scroll()
+                    .px_8()
+                    .pb_8()
+                    .gap_5()
+                    .child(v_flex().flex_1().min_w_0().gap_5().child(description).child(activity))
+                    .child(self.render_ticket_side(cx)),
             )
-            .child(composer)
             .into_any_element()
     }
+
+
 }
 
-/// A Discord chat message: avatar, name + timestamp, then the ADF body.
-fn message(id: &str, author: &str, time: &str, action: &str, body: &[Block], cx: &App) -> AnyElement {
+/// One activity entry: avatar, name and time, then the ADF body.
+fn comment_row(id: &str, author: &str, time: &str, body: &[Block], cx: &App) -> AnyElement {
     h_flex()
-        .id(SharedString::from(format!("msg-{id}")))
         .flex_shrink_0()
         .items_start()
-        .px_4()
-        .py_2()
-        .gap_4()
-        .hover(|el| el.bg(c(0x232328)))
-        .child(ui::avatar(author, 40.))
+        .px_5()
+        .py_3()
+        .gap_3()
+        .border_t_1()
+        .border_color(c(theme::BORDER_SUBTLE))
+        .child(ui::avatar(author, 32.))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().text_size(px(15.)).font_semibold().child(author.to_string()))
-                        .when(!action.is_empty(), |el| el.child(div().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(action.to_string())))
-                        .child(ui::faint(ago(time))),
-                )
-                .when(!body.is_empty(), |el| el.child(div().text_color(c(0xdbdee1)).child(adf_view::render(id, body, cx)))),
+                .child(h_flex().gap_2().child(div().text_size(px(15.)).font_semibold().child(author.to_string())).child(ui::faint(ago(time))))
+                .child(div().text_color(c(0xd6d6da)).child(adf_view::render(id, body, cx))),
         )
         .into_any_element()
 }
 
-fn query_icon(q: IssueQuery) -> IconName {
+pub(crate) fn query_icon(q: IssueQuery) -> IconName {
     match q {
         IssueQuery::Assigned => IconName::UserCheck,
         IssueQuery::Recent => IconName::Clock,
@@ -458,8 +476,8 @@ pub(crate) fn type_hex(issue_type: &str) -> u32 {
     match issue_type.to_lowercase().as_str() {
         "bug" => RED,
         "story" => GREEN,
-        "epic" => 0x9b7cff,
-        _ => theme::BLURPLE,
+        "epic" => theme::VIOLET,
+        _ => theme::BLUE,
     }
 }
 

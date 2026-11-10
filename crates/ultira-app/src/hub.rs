@@ -18,6 +18,7 @@ use crate::settings::{SettingsForm, SettingsSection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    Home,
     Projects,
     Tickets,
     PullRequests,
@@ -60,7 +61,10 @@ pub struct Hub {
     pub(crate) comment: Entity<InputState>,
     /// The ticket every action is scoped to; `None` shows everything.
     pub(crate) context: Option<IssueSummary>,
-    pub(crate) show_details: bool,
+    /// Tickets: the selected ticket's page is open (otherwise the list).
+    pub(crate) ticket_open: bool,
+    /// Projects: the selected project's page is open (otherwise the list).
+    pub(crate) project_open: bool,
     pub(crate) branch_tab: BranchTab,
     pub(crate) remote_branches: Vec<RemoteBranch>,
     pub(crate) commits: Vec<Commit>,
@@ -72,6 +76,10 @@ pub struct Hub {
     pub(crate) pr_tab: PrTab,
     pub(crate) prs: Found,
     pub(crate) prs_loading: bool,
+    /// Open PRs you authored / waiting for your review, refreshed in the background.
+    pub(crate) mine: Found,
+    pub(crate) reviewing: Found,
+    pub(crate) overview_loading: bool,
     /// Identifies the latest lookup, so slower stale ones are dropped.
     pub(crate) prs_request: String,
     pub(crate) pr_dialog: Option<PrDialog>,
@@ -106,7 +114,7 @@ impl Hub {
         ];
 
         let mut hub = Self {
-            view: View::Tickets,
+            view: View::Home,
             config,
             search,
             message: None,
@@ -128,16 +136,20 @@ impl Hub {
             transitions: Vec::new(),
             comment,
             context: None,
-            show_details: true,
+            ticket_open: false,
+            project_open: false,
             branch_tab: BranchTab::Local,
             remote_branches: Vec::new(),
             commits: Vec::new(),
             dev_loading: false,
             forges: Forges::default(),
             forge_status: Vec::new(),
-            pr_tab: PrTab::Ticket,
+            pr_tab: PrTab::Reviewing,
             prs: Found::default(),
             prs_loading: false,
+            mine: Found::default(),
+            reviewing: Found::default(),
+            overview_loading: false,
             prs_request: String::new(),
             pr_dialog: None,
             settings,
@@ -146,15 +158,13 @@ impl Hub {
             screenshot: Default::default(),
             _subscriptions: subscriptions,
         };
-        if hub.config.jira.is_none() {
-            hub.view = View::Projects;
-        }
         hub.rescan(cx);
         // Demo screenshots must never talk to the real, saved accounts.
         if !crate::pulls::demo_mode() {
             hub.connect_saved(cx);
         }
         hub.connect_forges(cx);
+        hub.start_polling(cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, window, cx);
         hub
@@ -179,6 +189,30 @@ impl Hub {
         cx.notify();
     }
 
+    /// Keeps tickets and PRs fresh while the window is open, so nothing slips by unnoticed.
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        if crate::pulls::demo_mode() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(5 * 60)).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.jira.is_some() {
+                            this.load_issues(cx);
+                        }
+                        this.load_pr_overview(cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn set_message(&mut self, message: impl Into<SharedString>) {
         self.message = Some(message.into());
     }
@@ -199,10 +233,8 @@ impl Hub {
             this.selected = selected_path
                 .and_then(|path| this.projects.iter().position(|p| p.path == path))
                 .or_else(|| this.visible.first().copied());
-            // Repository list changed; refresh the generic PR views.
-            if this.pr_tab != PrTab::Ticket {
-                this.load_prs(cx);
-            }
+            // Repository list changed; refresh the PR overview.
+            this.load_pr_overview(cx);
             #[cfg(feature = "screenshot")]
             if let Some(name) = crate::screenshot::Screenshot::select() {
                 this.selected = this.projects.iter().position(|p| p.name == name).or(this.selected);
@@ -245,8 +277,7 @@ impl Hub {
             self.load_issues(cx);
         }
         if view == View::PullRequests && self.pr_tab == PrTab::Ticket && self.current_issue().is_none() {
-            self.pr_tab = PrTab::Mine;
-            self.load_prs(cx);
+            self.pr_tab = PrTab::Reviewing;
         }
         cx.notify();
     }

@@ -10,7 +10,7 @@ use gpui_kit::*;
 use ultira_forge::{NewPullRequest, RepoRef};
 
 use crate::hub::Hub;
-use crate::theme::{BLURPLE, RED, SIDEBAR, SURFACE, TEXT, TEXT_MUTED, c};
+use crate::theme::{self, BORDER, CARD, RED, SIDEBAR, TEXT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
 
 pub struct PrDialog {
@@ -138,9 +138,11 @@ impl Hub {
                     v_flex()
                         .id("pr-dialog")
                         .w(px(520.))
-                        .rounded(px(10.))
+                        .rounded(px(14.))
                         .overflow_hidden()
-                        .bg(c(SURFACE))
+                        .bg(c(CARD))
+                        .border_1()
+                        .border_color(c(BORDER))
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
                             v_flex()
@@ -149,7 +151,7 @@ impl Hub {
                                 .child(
                                     h_flex()
                                         .gap_3()
-                                        .child(ui::icon_avatar(IconName::GitPullRequestCreate, BLURPLE, 40.))
+                                        .child(ui::icon_tile(IconName::GitPullRequestCreate, theme::accent(), 40.))
                                         .child(
                                             v_flex()
                                                 .flex_1()
@@ -165,7 +167,7 @@ impl Hub {
                                     h_flex()
                                         .gap_2()
                                         .text_size(px(14.))
-                                        .child(ui::pill(dialog.source.clone(), BLURPLE))
+                                        .child(ui::pill(dialog.source.clone(), theme::accent()))
                                         .child(Icon::new(IconName::ArrowRight).xsmall().text_color(c(TEXT_MUTED)))
                                         .child(div().w(px(180.)).child(Input::new(&dialog.target).small())),
                                 )
@@ -188,11 +190,11 @@ impl Hub {
                                                 .size(px(18.))
                                                 .rounded(px(4.))
                                                 .border_1()
-                                                .border_color(c(BLURPLE))
+                                                .border_color(c(theme::accent()))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .when(dialog.draft, |el| el.bg(c(BLURPLE)).child(Icon::new(IconName::Check).xsmall().text_color(c(TEXT)))),
+                                                .when(dialog.draft, |el| el.bg(c(theme::accent())).child(Icon::new(IconName::Check).xsmall().text_color(c(theme::on_accent())))),
                                         )
                                         .child("Open as draft"),
                                 )
@@ -210,6 +212,8 @@ impl Hub {
                                 .p_4()
                                 .gap_3()
                                 .bg(c(SIDEBAR))
+                                .border_t_1()
+                                .border_color(c(BORDER))
                                 .child(
                                     div()
                                         .id("pr-in-browser")
@@ -222,7 +226,7 @@ impl Hub {
                                         .child("Open in browser"),
                                 )
                                 .child(div().flex_1())
-                                .child(Button::new("cancel-pr").ghost().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                .child(ui::outline_button("cancel-pr", None, "Cancel").on_click(cx.listener(|this, _, _, cx| {
                                     this.pr_dialog = None;
                                     cx.notify();
                                 })))

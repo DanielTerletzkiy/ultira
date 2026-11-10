@@ -11,8 +11,9 @@ use ultira_atlassian::{Config, JiraConfig, delete_secret, load_secret, secret, s
 use ultira_forge::Provider;
 
 use crate::hub::Hub;
+use crate::shell::{page_body, page_header};
 use crate::pulls::status_line;
-use crate::theme::{BORDER, GREEN, RED, TEXT, TEXT_FAINT, YELLOW, c};
+use crate::theme::{AMBER, BORDER, GREEN, RED, TEXT, TEXT_FAINT, c};
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,34 +23,38 @@ pub enum SettingsSection {
     BitbucketServer,
     GitHub,
     Projects,
+    Appearance,
 }
 
 impl SettingsSection {
-    const ALL: [SettingsSection; 5] = [
+    pub(crate) const ALL: [SettingsSection; 6] = [
         SettingsSection::Jira,
         SettingsSection::BitbucketCloud,
         SettingsSection::BitbucketServer,
         SettingsSection::GitHub,
         SettingsSection::Projects,
+        SettingsSection::Appearance,
     ];
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             SettingsSection::Jira => "Jira Cloud",
             SettingsSection::BitbucketCloud => "Bitbucket Cloud",
             SettingsSection::BitbucketServer => "Bitbucket Server",
             SettingsSection::GitHub => "GitHub",
             SettingsSection::Projects => "Projects",
+            SettingsSection::Appearance => "Appearance",
         }
     }
 
-    fn icon(self) -> IconName {
+    pub(crate) fn icon(self) -> IconName {
         match self {
             SettingsSection::Jira => IconName::Ticket,
             SettingsSection::BitbucketCloud => IconName::Cloud,
             SettingsSection::BitbucketServer => IconName::Server,
             SettingsSection::GitHub => IconName::Github,
             SettingsSection::Projects => IconName::FolderGit2,
+            SettingsSection::Appearance => IconName::Palette,
         }
     }
 }
@@ -66,6 +71,7 @@ pub struct SettingsForm {
     server_url: Entity<InputState>,
     server_token: Entity<InputState>,
     github_token: Entity<InputState>,
+    accent: Entity<InputState>,
 }
 
 fn input(window: &mut Window, cx: &mut App, placeholder: &str, value: Option<String>, masked: bool) -> Entity<InputState> {
@@ -93,6 +99,7 @@ impl SettingsForm {
             server_url: input(window, cx, "https://bitbucket.company.com", config.bitbucket_server_url.clone(), false),
             server_token: input(window, cx, "HTTP access token", None, true),
             github_token: input(window, cx, "Personal access token (optional with gh CLI)", None, true),
+            accent: input(window, cx, "#dcfa00", config.accent.clone(), false),
         }
     }
 }
@@ -255,7 +262,7 @@ impl Hub {
 
 
     /// Presence colour per section: green connected, red failing, grey not set up.
-    fn section_hex(&self, section: SettingsSection) -> u32 {
+    pub(crate) fn section_hex(&self, section: SettingsSection) -> u32 {
         let forge = |p: Provider| match self.forge_status.iter().find(|s| s.provider == p) {
             Some(s) if s.ok => GREEN,
             Some(_) => RED,
@@ -265,36 +272,86 @@ impl Hub {
             SettingsSection::Jira => match (&self.jira, &self.me, &self.jira_error) {
                 (Some(_), Some(_), _) => GREEN,
                 (Some(_), None, Some(_)) => RED,
-                (Some(_), None, None) => YELLOW,
+                (Some(_), None, None) => AMBER,
                 (None, ..) => TEXT_FAINT,
             },
             SettingsSection::BitbucketCloud => forge(Provider::BitbucketCloud),
             SettingsSection::BitbucketServer => forge(Provider::BitbucketServer),
             SettingsSection::GitHub => forge(Provider::GitHub),
-            SettingsSection::Projects => GREEN,
+            SettingsSection::Projects | SettingsSection::Appearance => GREEN,
         }
     }
 
-    pub(crate) fn render_settings_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .size_full()
-            .child(ui::header().child(div().font_semibold().child("Settings")))
-            .child(
-                v_flex().px_2().child(ui::category("Connections")).children(SettingsSection::ALL.map(|section| {
-                    ui::channel(SharedString::from(section.label()), self.settings_section == section)
-                        .child(Icon::new(section.icon()).small())
-                        .child(div().flex_1().child(section.label()))
-                        .child(ui::dot(self.section_hex(section), 8.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.settings_section = section;
-                            cx.notify();
-                        }))
-                })),
-            )
-            .into_any_element()
+    /// Applies and saves an accent colour.
+    fn apply_accent(&mut self, hex: u32, window: &mut Window, cx: &mut Context<Self>) {
+        crate::theme::set_accent(cx, hex);
+        self.config.accent = Some(crate::theme::hex_string(hex));
+        self.save_config();
+        let text = crate::theme::hex_string(hex);
+        self.settings.accent.update(cx, |i, cx| i.set_value(text, window, cx));
+        cx.notify();
     }
 
-    pub(crate) fn render_settings_main(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_appearance(&self, cx: &mut Context<Self>) -> Div {
+        let current = crate::theme::accent();
+        v_flex()
+            .gap_5()
+            .child(ui::muted("The accent colours the logo, the active navigation item, the working-on progress and the main call to action."))
+            .child(ui::label("Accent"))
+            .child(h_flex().flex_wrap().gap_3().children(crate::theme::ACCENTS.iter().map(|(name, hex)| {
+                let hex = *hex;
+                let active = hex == current;
+                v_flex()
+                    .id(SharedString::from(format!("accent-{name}")))
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| this.apply_accent(hex, window, cx)))
+                    .child(
+                        div()
+                            .size(px(44.))
+                            .rounded(px(12.))
+                            .bg(c(hex))
+                            .border_2()
+                            .border_color(if active { c(TEXT) } else { c(BORDER) })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(active, |el| el.child(Icon::new(IconName::Check).small().text_color(c(crate::theme::on(hex))))),
+                    )
+                    .child(div().text_size(px(13.)).text_color(if active { c(TEXT) } else { c(TEXT_FAINT) }).child(name.to_string()))
+            })))
+            .child(ui::label("Custom colour"))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(div().size(px(36.)).rounded(px(8.)).bg(c(current)).border_1().border_color(c(BORDER)))
+                    .child(div().w(px(160.)).child(Input::new(&self.settings.accent)))
+                    .child(ui::outline_button("apply-accent", None, "Apply").on_click(cx.listener(|this, _, window, cx| {
+                        let text = value(&this.settings.accent, cx);
+                        match crate::theme::parse_hex(&text) {
+                            Some(hex) => this.apply_accent(hex, window, cx),
+                            None => {
+                                this.set_message("Use a colour like #dcfa00");
+                                cx.notify();
+                            }
+                        }
+                    })))
+                    .child(ui::outline_button("reset-accent", None, "Reset").on_click(cx.listener(|this, _, window, cx| {
+                        this.apply_accent(crate::theme::DEFAULT_ACCENT, window, cx)
+                    }))),
+            )
+            .child(ui::label("Preview"))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(ui::accent_button("preview-accent", Some(IconName::Crosshair), "Work on this"))
+                    .child(ui::pill("FFMTF-1523", current))
+                    .child(div().w(px(160.)).child(ui::progress(2, 4, current))),
+            )
+    }
+
+    pub(crate) fn render_settings_page(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section;
         let field = |label: &'static str, input: &Entity<InputState>| v_flex().gap_2().child(ui::label(label)).child(Input::new(input));
         let save_row = |provider: Option<Provider>, connected: bool, status: AnyElement| {
@@ -327,7 +384,7 @@ impl Hub {
                 let (hex, text) = match (&self.jira, &self.me, &self.jira_error) {
                     (Some(_), Some(me), _) => (GREEN, format!("Connected as {}", me.name)),
                     (Some(_), None, Some(err)) => (RED, err.to_string()),
-                    (Some(_), None, None) => (YELLOW, "Connecting…".to_string()),
+                    (Some(_), None, None) => (AMBER, "Connecting…".to_string()),
                     (None, ..) => (TEXT_FAINT, "Not connected".to_string()),
                 };
                 v_flex()
@@ -373,7 +430,7 @@ impl Hub {
                                 div()
                                     .id("use-detected-server")
                                     .text_size(px(14.))
-                                    .text_color(c(crate::theme::LINK))
+                                    .text_color(c(crate::theme::accent()))
                                     .cursor_pointer()
                                     .hover(|d| d.underline())
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -439,22 +496,24 @@ impl Hub {
                         .child(div().text_size(px(14.)).child(r.display().to_string()))
                 }))
                 .child(ui::faint(format!("{} projects · {} IDEs installed", self.projects.len(), self.catalog.installed.len()))),
+            SettingsSection::Appearance => self.render_appearance(cx),
         };
 
         v_flex()
             .size_full()
-            .child(ui::header().child(Icon::new(section.icon()).small().text_color(c(TEXT_FAINT))).child(div().font_semibold().child(section.label())))
+            .child(page_header("Settings", "Connections are stored in your config file, tokens in the system keychain"))
             .child(
-                ui::main_column("settings-page").child(
-                    v_flex()
-                        .flex_shrink_0()
-                        .max_w(px(660.))
-                        .px_10()
-                        .py_8()
-                        .gap_6()
-                        .child(div().text_size(px(22.)).font_bold().child(section.label()))
-                        .child(div().h(px(1.)).bg(c(BORDER)))
-                        .child(form),
+                page_body("settings-page").child(
+                    h_flex()
+                        .items_start()
+                        .gap_5()
+                        .child(
+                            ui::card()
+                                .flex_1()
+                                .max_w(px(720.))
+                                .child(ui::card_header(section.label(), ""))
+                                .child(div().px_5().pb_6().child(form)),
+                        ),
                 ),
             )
             .into_any_element()

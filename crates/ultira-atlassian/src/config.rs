@@ -21,6 +21,9 @@ pub struct Config {
     /// Reuse the GitHub CLI's login when no GitHub token is stored.
     #[serde(default = "yes")]
     pub github_use_gh: bool,
+    /// Accent colour as `#rrggbb`; `None` uses the default.
+    #[serde(default)]
+    pub accent: Option<String>,
 }
 
 impl Default for Config {
@@ -31,6 +34,7 @@ impl Default for Config {
             bitbucket_cloud_login: None,
             bitbucket_server_url: None,
             github_use_gh: true,
+            accent: None,
         }
     }
 }

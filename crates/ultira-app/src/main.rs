@@ -1,6 +1,7 @@
 mod adf_view;
 mod details;
 mod dialog;
+mod home;
 mod hub;
 mod projects;
 mod pulls;
@@ -32,7 +33,8 @@ fn window_size() -> Size<Pixels> {
 fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
-        theme::apply(cx);
+        let accent = ultira_atlassian::Config::load().accent.as_deref().and_then(theme::parse_hex).unwrap_or(theme::DEFAULT_ACCENT);
+        theme::init(cx, accent);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
