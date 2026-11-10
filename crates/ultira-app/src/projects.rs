@@ -1,5 +1,5 @@
-//! Projects view: every local repository, the IDEs that know it, and one-click
-//! opening onto any branch or worktree. With a ticket context, the ticket's branches come first.
+//! Projects view: every local repository in the sidebar (Discord channel list), the selected
+//! project in the content area with IDE launchers, the ticket-context action, worktrees and branches.
 
 use std::path::{Path, PathBuf};
 
@@ -11,12 +11,12 @@ use gpui_kit::*;
 use ultira_git::Checkout;
 use ultira_ide::{product_name, short_label};
 
-use crate::hub::{Hub, row, section};
+use crate::hub::Hub;
 use crate::scan;
-use crate::theme::{self, DIVIDER, ITEM, PRIMARY, TEXT_FAINT, TEXT_MUTED, c, tint};
+use crate::theme::{self, BLURPLE, BORDER, GREEN, TEXT, TEXT_FAINT, TEXT_MUTED, YELLOW, c};
 use crate::ui::{self, TooltipText};
 
-const MAX_BRANCHES: usize = 25;
+const MAX_BRANCHES: usize = 30;
 
 impl Hub {
     pub(crate) fn open_in(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
@@ -60,27 +60,17 @@ impl Hub {
         );
     }
 
-    pub(crate) fn render_projects(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .size_full()
-            .gap_2()
-            .items_stretch()
-            .child(self.render_project_list(cx))
-            .child(self.render_project_detail(cx))
-    }
 
-    fn render_project_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        ui::card()
-            .w(px(460.))
-            .flex_shrink_0()
-            .h_full()
-            .child(ui::card_header(
-                IconName::FolderGit2,
-                "Projects",
-                div().text_color(c(TEXT_MUTED)).child(self.visible.len().to_string()),
-            ))
+    pub(crate) fn render_projects_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .size_full()
             .child(
-                div().flex_1().min_h_0().p_2().child(
+                ui::header()
+                    .child(div().flex_1().font_semibold().child("Projects"))
+                    .child(ui::faint(if self.scanning { "scanning…".to_string() } else { self.visible.len().to_string() })),
+            )
+            .child(
+                div().flex_1().min_h_0().px_2().pt_2().child(
                     uniform_list(
                         "projects",
                         self.visible.len(),
@@ -91,22 +81,17 @@ impl Hub {
                     .size_full(),
                 ),
             )
+            .into_any_element()
     }
 
     fn render_project_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let project = &self.projects[index];
         let selected = self.selected == Some(index);
-        let context_match = self.context.as_ref().filter(|c| project.has_branch_for(&c.key)).map(|c| c.key.clone());
+        let ticket = self.context.as_ref().filter(|c| project.has_branch_for(&c.key)).map(|c| c.key.clone());
         let branch = project.branch().unwrap_or("detached").to_string();
-        let issue = ultira_git::issue_key(&branch);
-
-        div().pb_1().child(
-            ui::item(("project", index))
-                .h(px(56.))
-                .pl_2()
-                .pr_3()
-                .gap_3()
-                .when(selected, |el| el.bg(tint(PRIMARY, 0.16)))
+        div().pb(px(2.)).child(
+            ui::channel(("project", index), selected)
+                .h(px(48.))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected = Some(index);
                     cx.notify();
@@ -116,40 +101,42 @@ impl Hub {
                     v_flex()
                         .flex_1()
                         .min_w_0()
+                        .child(div().text_size(px(14.)).font_medium().truncate().child(project.name.clone()))
                         .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_semibold()
-                                .truncate()
-                                .when(selected, |el| el.text_color(c(PRIMARY)))
-                                .child(project.name.clone()),
-                        )
-                        .child(ui::faint(short_home(&project.path)).truncate()),
+                            h_flex()
+                                .gap_1()
+                                .text_size(px(12.))
+                                .text_color(c(TEXT_FAINT))
+                                .child(Icon::new(IconName::GitBranch).xsmall())
+                                .child(div().truncate().child(branch)),
+                        ),
                 )
-                .when(project.dirty_files() > 0, |el| el.child(ui::chip(project.dirty_files().to_string(), theme::WARNING)))
-                .child(
-                    div().flex_shrink_0().max_w(px(150.)).truncate().text_size(px(11.)).font_bold().child(match (context_match, issue) {
-                        (Some(key), _) => div().text_color(c(PRIMARY)).child(ui::spaced(&key)),
-                        (None, Some(key)) => div().text_color(c(PRIMARY)).child(ui::spaced(&key)),
-                        (None, None) => div().text_color(c(TEXT_FAINT)).child(ui::spaced(&branch.to_uppercase())),
-                    }),
-                ),
+                .when(project.dirty_files() > 0, |el| el.child(ui::dot(YELLOW, 8.)))
+                .when_some(ticket, |el, _| el.child(ui::dot(GREEN, 8.))),
         )
     }
 
-    fn render_project_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_project_main(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(index) = self.selected else {
-            return ui::card()
-                .flex_1()
-                .h_full()
-                .child(ui::empty(if self.scanning { "Scanning projects…" } else { "No project selected" }))
-                .into_any_element();
+            let (title, text) = if self.scanning {
+                ("Scanning…", "Looking for git repositories in your project folders.")
+            } else {
+                ("No project selected", "Pick a project on the left.")
+            };
+            return ui::empty(IconName::FolderGit2, title, text).into_any_element();
         };
         let project = &self.projects[index];
         let status = project.status.clone().unwrap_or_default();
 
-        let open_actions = v_flex()
-            .gap_2()
+        let header = ui::header()
+            .child(Icon::new(IconName::FolderGit2).small().text_color(c(TEXT_FAINT)))
+            .child(div().font_semibold().child(project.name.clone()))
+            .child(div().h(px(20.)).w(px(1.)).bg(c(BORDER)))
+            .child(ui::faint(short_home(&project.path)).truncate().flex_1())
+            .children(project.languages.iter().map(|l| ui::pill(l.label(), BLURPLE)));
+
+        let open = v_flex()
+            .gap_3()
             .when_some(project.preferred.clone(), |el, (ide_id, reason)| {
                 let path = project.path.clone();
                 let id = ide_id.clone();
@@ -173,106 +160,102 @@ impl Hub {
                         ),
                 )
             })
-            .child(h_flex().flex_wrap().gap_1().children(project.alternatives.iter().map(|s| {
+            .child(h_flex().flex_wrap().gap_2().children(project.alternatives.iter().map(|s| {
                 let path = project.path.clone();
                 let id = s.ide_id.clone();
-                let button = ui::tab(SharedString::from(format!("open-{}", s.ide_id)), product_name(&s.ide_id).to_string(), None, false)
-                    .h(px(30.))
-                    .text_size(px(14.))
-                    .bg(c(ITEM))
+                let button = Button::new(SharedString::from(format!("open-{}", s.ide_id)))
+                    .small()
+                    .label(product_name(&s.ide_id).to_string())
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in(&id, path.clone(), cx)));
-                if s.reason.is_empty() { button } else { button.tooltip_text(s.reason.clone()) }
+                if s.reason.is_empty() { button } else { button.tooltip(s.reason.clone()) }
             })));
 
         let worktrees = (status.worktrees.len() > 1).then(|| {
-            v_flex().gap_1().child(section("Worktrees", IconName::GitFork, cx)).children(status.worktrees.iter().enumerate().map(|(i, wt)| {
-                let path = wt.path.clone();
-                let ide = project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default();
-                let branch = wt.branch.clone().unwrap_or_else(|| "detached".into());
-                row(("wt", i), cx)
-                    .child(Icon::new(IconName::FolderGit2).small().text_color(c(TEXT_MUTED)))
-                    .child(div().font_medium().child(branch))
-                    .child(ui::faint(short_path(&wt.path, &project.path)).flex_1().min_w_0().truncate())
-                    .when(wt.is_main, |el| el.child(ui::chip("MAIN", theme::SECONDARY)))
-                    .child(
-                        ui::icon_button(("open-wt", i), IconName::FolderOpen, PRIMARY)
-                            .size(px(30.))
-                            .tooltip_text("Open worktree")
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx))),
-                    )
-            }))
+            v_flex()
+                .child(ui::category(format!("Worktrees — {}", status.worktrees.len())))
+                .children(status.worktrees.iter().enumerate().map(|(i, wt)| {
+                    let path = wt.path.clone();
+                    let ide = project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default();
+                    ui::channel(("wt", i), false)
+                        .child(Icon::new(IconName::FolderGit2).small().text_color(c(TEXT_FAINT)))
+                        .child(div().text_size(px(14.)).text_color(c(TEXT)).flex_shrink_0().child(wt.branch.clone().unwrap_or_else(|| "detached".into())))
+                        .child(ui::faint(short_path(&wt.path, &project.path)).flex_1().min_w_0().truncate())
+                        .when(wt.is_main, |el| el.child(ui::pill("main", TEXT_MUTED)))
+                        .child(
+                            ui::icon_button(("open-wt", i), IconName::FolderOpen)
+                                .tooltip_text("Open worktree")
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx))),
+                        )
+                }))
         });
 
-        let branches = v_flex().gap_1().child(section("Branches", IconName::GitBranch, cx)).children(
+        let branches = v_flex().child(ui::category(format!("Branches — {}", status.branches.len()))).children(
             status.branches.iter().take(MAX_BRANCHES).enumerate().map(|(i, branch)| {
                 let current = status.branch.as_deref() == Some(branch);
                 let worktree = status.worktree_for(branch).filter(|w| !w.is_main).is_some();
                 let is_default = status.default_branch.as_deref() == Some(branch);
-                let b = branch.clone();
-                row(("branch", i), cx)
-                    .when(current, |el| el.bg(tint(PRIMARY, 0.1)))
-                    .child(
-                        Icon::new(if current { IconName::CircleDot } else { IconName::GitBranch })
-                            .small()
-                            .text_color(if current { c(PRIMARY) } else { c(TEXT_MUTED) }),
-                    )
-                    .child(div().flex_1().min_w_0().truncate().when(current, |d| d.font_semibold().text_color(c(PRIMARY))).child(branch.clone()))
-                    .when_some(ultira_git::issue_key(branch), |el, key| {
-                        el.child(div().text_size(px(11.)).font_bold().text_color(c(PRIMARY)).child(ui::spaced(&key)))
+                let has_pr = self.prs.pull_requests.iter().any(|p| p.source_branch.as_deref() == Some(branch.as_str()));
+                let (b, pr_branch) = (branch.clone(), branch.clone());
+                ui::channel(("branch", i), current)
+                    .child(Icon::new(if current { IconName::CircleDot } else { IconName::GitBranch }).small().text_color(if current { c(GREEN) } else { c(TEXT_FAINT) }))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child(branch.clone()))
+                    .when_some(ultira_git::issue_key(branch), |el, key| el.child(ui::pill(key, BLURPLE)))
+                    .when(is_default, |el| el.child(ui::pill("default", TEXT_MUTED)))
+                    .when(worktree, |el| el.child(ui::pill("worktree", theme::LINK)))
+                    .when(current && status.is_dirty(), |el| el.child(ui::pill(format!("{} changed", status.dirty_files), YELLOW)))
+                    .when(!is_default && !has_pr, |el| {
+                        el.child(
+                            ui::icon_button(("branch-pr", i), IconName::GitPullRequestCreate)
+                                .tooltip_text("Create pull request")
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_pr_dialog(index, pr_branch.clone(), window, cx))),
+                        )
                     })
-                    .when(is_default, |el| el.child(ui::chip("DEFAULT", theme::SECONDARY)))
-                    .when(worktree, |el| el.child(ui::chip("WORKTREE", theme::INFO)))
-                    .when(current && status.is_dirty(), |el| el.child(ui::chip(format!("{} CHANGED", status.dirty_files), theme::WARNING)))
                     .child(
-                        ui::icon_button(("open-branch", i), IconName::FolderOpen, PRIMARY)
-                            .size(px(30.))
+                        ui::icon_button(("open-branch", i), IconName::FolderOpen)
                             .tooltip_text(open_tooltip(current || worktree, status.is_dirty()))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_branch(index, b.clone(), cx))),
                     )
             }),
         );
 
-        ui::card()
-            .flex_1()
-            .h_full()
+        v_flex()
+            .size_full()
+            .child(header)
             .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_3()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(c(DIVIDER))
-                    .child(ide_badge(project.preferred.as_ref().map(|p| &p.0), false).size(px(56.)).text_size(px(18.)))
+                ui::main_column("project-page")
                     .child(
                         v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().text_size(px(22.)).truncate().child(project.name.clone()))
-                            .child(ui::faint(project.path.display().to_string()).truncate()),
+                            .flex_shrink_0()
+                            .px_4()
+                            .pt_6()
+                            .pb_4()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .gap_4()
+                                    .child(ide_badge(project.preferred.as_ref().map(|p| &p.0), false).size(px(64.)).rounded(px(20.)).text_size(px(20.)))
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .child(div().text_size(px(28.)).font_bold().child(project.name.clone()))
+                                            .child(ui::muted(match (&status.branch, &status.remote_url) {
+                                                (Some(b), Some(r)) => format!("on {b} · {r}"),
+                                                (Some(b), None) => format!("on {b}"),
+                                                _ => "detached".into(),
+                                            }).truncate()),
+                                    ),
+                            )
+                            .when_some(self.render_context_embed(index, cx), |el, embed| el.child(embed))
+                            .child(open),
                     )
-                    .children(project.languages.iter().map(|l| ui::chip(l.label().to_uppercase(), PRIMARY))),
-            )
-            .child(
-                v_flex()
-                    .id("project-detail")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_4()
-                    .gap_5()
-                    // Children of a scrolling flex column must not shrink, or long lists squash them.
-                    .when_some(self.render_context_card(index, cx), |el, card| el.child(div().flex_shrink_0().child(card)))
-                    .child(open_actions.flex_shrink_0())
-                    .children(worktrees.map(|w| w.flex_shrink_0()))
-                    .child(branches.flex_shrink_0()),
+                    .children(worktrees.map(|w| div().flex_shrink_0().px_2().child(w)))
+                    .child(div().flex_shrink_0().px_2().pb_4().child(branches)),
             )
             .into_any_element()
     }
 
-    /// With a ticket in context: open its branch here, or create one from the default branch.
-    fn render_context_card(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// With a ticket in context: an embed offering to open or create its branch here.
+    fn render_context_embed(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ctx = self.context.as_ref()?;
         let project = &self.projects[index];
         let status = project.status.as_ref()?;
@@ -292,37 +275,37 @@ impl Hub {
             hint
         };
         Some(
-            h_flex()
-                .gap_3()
-                .pr_3()
-                .rounded(px(6.))
-                .overflow_hidden()
-                .bg(tint(PRIMARY, 0.12))
-                .child(ui::status_tile(ctx.status.category, 56.))
+            ui::embed(GREEN)
                 .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
+                    h_flex()
+                        .gap_3()
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .child(div().text_size(px(12.)).font_bold().text_color(c(PRIMARY)).child(ui::spaced(&ctx.key)))
-                                .child(div().font_semibold().truncate().child(ctx.summary.clone())),
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(ui::faint("WORKING ON").font_bold())
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(div().font_bold().text_color(c(GREEN)).child(ctx.key.clone()))
+                                        .child(div().font_semibold().truncate().child(ctx.summary.clone())),
+                                )
+                                .child(ui::faint(hint).truncate()),
                         )
-                        .child(ui::faint(hint).truncate())
-                        .when(existing.len() > 1, |el| el.child(ui::faint(format!("also: {}", existing[1..].join(", "))))),
-                )
-                .child(
-                    ui::text_button("context-branch", label, PRIMARY)
-                        .bg(tint(PRIMARY, 0.14))
-                        .h(px(34.))
-                        .px_3()
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_branch(index, branch.clone(), cx))),
+                        .child(
+                            Button::new("context-branch")
+                                .primary()
+                                .small()
+                                .icon(if existing.is_empty() { IconName::GitBranchPlus } else { IconName::GitBranch })
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_branch(index, branch.clone(), cx))),
+                        ),
                 )
                 .into_any_element(),
         )
     }
 }
+
 
 fn open_tooltip(on_disk: bool, dirty: bool) -> &'static str {
     if on_disk {
@@ -366,10 +349,10 @@ fn short_path(path: &Path, repo: &Path) -> String {
 /// A JetBrains-style product tile: two letters on the product's brand color.
 /// `suggested` tiles are drawn hollow because the IDE never opened the project.
 pub(crate) fn ide_badge(ide_id: Option<&String>, suggested: bool) -> Div {
-    let base = div().size(px(40.)).flex_shrink_0().rounded(px(6.)).flex().items_center().justify_center();
-    let base = base.text_size(px(13.)).font_bold();
+    let base = div().size(px(32.)).flex_shrink_0().rounded(px(10.)).flex().items_center().justify_center();
+    let base = base.text_size(px(12.)).font_bold();
     let Some(id) = ide_id else {
-        return base.border_1().border_color(c(DIVIDER)).text_color(c(TEXT_MUTED)).child("?");
+        return base.border_1().border_color(c(BORDER)).text_color(c(TEXT_MUTED)).child("?");
     };
     let color = ide_color(id);
     let tile = if suggested {

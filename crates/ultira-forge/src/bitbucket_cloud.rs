@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, parallel};
+use crate::{NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, parallel};
 
 const API: &str = "https://api.bitbucket.org/2.0";
 const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,\
@@ -60,6 +60,19 @@ impl BitbucketCloud {
                 self.repo_prs(repo, &q, "&state=OPEN&state=MERGED&state=DECLINED")
             }),
         }
+    }
+
+    pub fn create(&self, repo: &RepoRef, pr: &NewPullRequest) -> Result<PullRequest> {
+        let body = serde_json::json!({
+            "title": pr.title,
+            "description": pr.description,
+            "draft": pr.draft,
+            "source": { "branch": { "name": pr.source_branch } },
+            "destination": { "branch": { "name": pr.target_branch } },
+            "close_source_branch": true,
+        });
+        let url = format!("{API}/repositories/{}/{}/pullrequests", repo.owner, repo.name);
+        parse_pr(&http::post(&self.agent, &url, &self.auth, &body)?).context("unexpected response to create pull request")
     }
 
     fn repo_prs(&self, repo: &RepoRef, q: &str, states: &str) -> Result<Vec<PullRequest>> {

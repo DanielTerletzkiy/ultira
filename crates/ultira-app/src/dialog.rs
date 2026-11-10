@@ -1,0 +1,242 @@
+//! "Create pull request" modal, Discord style: pushes the branch if needed, then opens the PR
+//! with whichever provider hosts the repository.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use ultira_forge::{NewPullRequest, RepoRef};
+
+use crate::hub::Hub;
+use crate::theme::{BLURPLE, RED, SIDEBAR, SURFACE, TEXT, TEXT_MUTED, c};
+use crate::ui::{self, TooltipText};
+
+pub struct PrDialog {
+    project: usize,
+    repo: RepoRef,
+    source: String,
+    title: Entity<InputState>,
+    target: Entity<InputState>,
+    description: Entity<TextareaState>,
+    draft: bool,
+    /// Commits not on the remote yet; `None` when the branch was never pushed.
+    unpushed: Option<usize>,
+    busy: bool,
+    error: Option<SharedString>,
+}
+
+impl Hub {
+    pub(crate) fn open_pr_dialog(&mut self, project: usize, branch: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.projects.get(project) else { return };
+        let server_host = self.forges.bitbucket_server.as_ref().map(|s| s.host().to_string());
+        let Some(repo) = p.status.as_ref().and_then(|s| s.remote_url.as_deref()).and_then(|u| RepoRef::parse(u, server_host.as_deref())) else {
+            self.set_message(format!("{} has no Bitbucket or GitHub remote", p.name));
+            cx.notify();
+            return;
+        };
+        let default_target = p.status.as_ref().and_then(|s| s.default_branch.clone()).unwrap_or_else(|| "main".into());
+        let issue = self.current_issue().map(|i| i.summary.clone()).or_else(|| self.context.clone());
+        let title = match issue.as_ref().filter(|i| ultira_git::branch_mentions(&branch, &i.key)) {
+            Some(i) => format!("{} {}", i.key, i.summary),
+            None => branch.clone(),
+        };
+        let description = issue
+            .as_ref()
+            .and_then(|i| Some(format!("{}\n\n{}", i.summary, self.jira.as_ref()?.issue_url(&i.key))))
+            .unwrap_or_default();
+        let unpushed = ultira_git::unpushed(&p.path, &branch);
+        self.pr_dialog = Some(PrDialog {
+            project,
+            repo,
+            title: cx.new(|cx| InputState::new(window, cx).default_value(title)),
+            target: cx.new(|cx| InputState::new(window, cx).default_value(default_target)),
+            description: cx.new(|cx| TextareaState::new(window, cx).rows(5).default_value(description)),
+            source: branch,
+            draft: false,
+            unpushed,
+            busy: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn submit_pr(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.pr_dialog.as_mut() else { return };
+        let pr = NewPullRequest {
+            title: dialog.title.read(cx).value().trim().to_string(),
+            description: dialog.description.read(cx).value().to_string(),
+            source_branch: dialog.source.clone(),
+            target_branch: dialog.target.read(cx).value().trim().to_string(),
+            draft: dialog.draft,
+        };
+        if pr.title.is_empty() || pr.target_branch.is_empty() {
+            dialog.error = Some("Title and target branch are required".into());
+            cx.notify();
+            return;
+        }
+        dialog.busy = true;
+        dialog.error = None;
+        let needs_push = dialog.unpushed != Some(0);
+        let repo = dialog.repo.clone();
+        let path = self.projects[dialog.project].path.clone();
+        let forges = self.forges.clone();
+        self.background(
+            cx,
+            move || -> anyhow::Result<ultira_forge::PullRequest> {
+                if needs_push {
+                    ultira_git::push(&path, &pr.source_branch)?;
+                }
+                forges.create(&repo, &pr)
+            },
+            |this, result, cx| match result {
+                Ok(pr) => {
+                    this.set_message(format!("Opened #{} in {}", pr.number, pr.repo));
+                    this.pr_dialog = None;
+                    this.prs.merge([pr]);
+                    this.prs.sort();
+                    this.load_prs(cx);
+                }
+                Err(err) => {
+                    if let Some(dialog) = this.pr_dialog.as_mut() {
+                        dialog.busy = false;
+                        dialog.error = Some(format!("{err:#}").into());
+                    }
+                }
+            },
+        );
+    }
+
+    pub(crate) fn render_pr_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dialog = self.pr_dialog.as_ref()?;
+        let supported = self.forges.supports(dialog.repo.provider);
+        let compare = dialog.repo.compare_url(&dialog.source, dialog.target.read(cx).value().trim());
+        let push_note = match dialog.unpushed {
+            None => "The branch will be pushed to origin first.".to_string(),
+            Some(0) => "Branch is up to date with origin.".to_string(),
+            Some(n) => format!("{n} local commit{} will be pushed first.", if n == 1 { "" } else { "s" }),
+        };
+        let field = |label: &'static str, el: AnyElement| v_flex().gap_2().child(ui::label(label)).child(el);
+
+        Some(
+            div()
+                .id("pr-dialog-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui_kit::black().opacity(0.7))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !this.pr_dialog.as_ref().is_some_and(|d| d.busy) {
+                        this.pr_dialog = None;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    v_flex()
+                        .id("pr-dialog")
+                        .w(px(520.))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(c(SURFACE))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            v_flex()
+                                .p_4()
+                                .gap_4()
+                                .child(
+                                    h_flex()
+                                        .gap_3()
+                                        .child(ui::icon_avatar(IconName::GitPullRequestCreate, BLURPLE, 40.))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .child(div().text_size(px(20.)).font_bold().child("Create pull request"))
+                                                .child(ui::muted(format!("{} · {}", dialog.repo.full_name(), dialog.repo.provider.label()))),
+                                        )
+                                        .child(ui::icon_button("close-pr-dialog", IconName::X).on_click(cx.listener(|this, _, _, cx| {
+                                            this.pr_dialog = None;
+                                            cx.notify();
+                                        }))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .text_size(px(14.))
+                                        .child(ui::pill(dialog.source.clone(), BLURPLE))
+                                        .child(Icon::new(IconName::ArrowRight).xsmall().text_color(c(TEXT_MUTED)))
+                                        .child(div().w(px(180.)).child(Input::new(&dialog.target).small())),
+                                )
+                                .child(field("Title", Input::new(&dialog.title).into_any_element()))
+                                .child(field("Description", Textarea::new(&dialog.description).into_any_element()))
+                                .child(
+                                    h_flex()
+                                        .id("toggle-draft")
+                                        .gap_2()
+                                        .cursor_pointer()
+                                        .text_size(px(14.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(d) = this.pr_dialog.as_mut() {
+                                                d.draft = !d.draft;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .size(px(18.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(c(BLURPLE))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(dialog.draft, |el| el.bg(c(BLURPLE)).child(Icon::new(IconName::Check).xsmall().text_color(c(TEXT)))),
+                                        )
+                                        .child("Open as draft"),
+                                )
+                                .child(ui::faint(push_note))
+                                .when(!supported, |el| {
+                                    el.child(div().text_size(px(13.)).text_color(c(RED)).child(format!(
+                                        "{} isn't connected. Connect it in Settings or open the form in your browser.",
+                                        dialog.repo.provider.label()
+                                    )))
+                                })
+                                .when_some(dialog.error.clone(), |el, err| el.child(div().text_size(px(13.)).text_color(c(RED)).child(err))),
+                        )
+                        .child(
+                            h_flex()
+                                .p_4()
+                                .gap_3()
+                                .bg(c(SIDEBAR))
+                                .child(
+                                    div()
+                                        .id("pr-in-browser")
+                                        .text_size(px(14.))
+                                        .text_color(c(TEXT_MUTED))
+                                        .cursor_pointer()
+                                        .hover(|d| d.underline().text_color(c(TEXT)))
+                                        .tooltip_text("Open the provider's form instead")
+                                        .on_click(move |_, _, cx| cx.open_url(&compare))
+                                        .child("Open in browser"),
+                                )
+                                .child(div().flex_1())
+                                .child(Button::new("cancel-pr").ghost().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                    this.pr_dialog = None;
+                                    cx.notify();
+                                })))
+                                .child(
+                                    Button::new("submit-pr")
+                                        .primary()
+                                        .label(if dialog.unpushed == Some(0) { "Create pull request" } else { "Push & create" })
+                                        .loading(dialog.busy)
+                                        .disabled(!supported || dialog.busy)
+                                        .on_click(cx.listener(|this, _, _, cx| this.submit_pr(cx))),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}

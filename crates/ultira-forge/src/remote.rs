@@ -32,6 +32,24 @@ impl RepoRef {
         format!("{}/{}", self.owner, self.name)
     }
 
+    /// Web page that opens the provider's "create pull request" form for `source` → `target`.
+    pub fn compare_url(&self, source: &str, target: &str) -> String {
+        match self.provider {
+            Provider::BitbucketCloud => format!(
+                "https://bitbucket.org/{}/{}/pull-requests/new?source={source}&dest={target}",
+                self.owner, self.name
+            ),
+            Provider::GitHub => format!("https://github.com/{}/{}/compare/{target}...{source}?expand=1", self.owner, self.name),
+            Provider::BitbucketServer => {
+                let base = match self.owner.strip_prefix('~') {
+                    Some(user) => format!("https://{}/users/{user}/repos/{}", self.host, self.name),
+                    None => format!("https://{}/projects/{}/repos/{}", self.host, self.owner, self.name),
+                };
+                format!("{base}/pull-requests?create&sourceBranch=refs/heads/{source}&targetBranch=refs/heads/{target}")
+            }
+        }
+    }
+
     /// Parses `git@host:owner/repo.git`, `https://[user@]host/owner/repo(.git)`,
     /// `ssh://git@host:7999/project/repo.git` and Data Center's `https://host/scm/project/repo.git`.
     /// `server_host` is the configured Bitbucket Data Center host, if any.
@@ -100,5 +118,13 @@ mod tests {
         assert_eq!(parse("git@github.com:DanielTerletzkiy/ultira.git"), gh);
 
         assert_eq!(parse("ssh://git@10.113.41.39/shared-admin/x.git"), None);
+    }
+
+    #[test]
+    fn compare_urls() {
+        let r = RepoRef::parse("git@github.com:o/r.git", None).unwrap();
+        assert_eq!(r.compare_url("ABC-1-x", "main"), "https://github.com/o/r/compare/main...ABC-1-x?expand=1");
+        let r = RepoRef::parse("ssh://git@bitbucket.check24.de:7999/~me/dots.git", None).unwrap();
+        assert!(r.compare_url("b", "main").starts_with("https://bitbucket.check24.de/users/me/repos/dots/pull-requests?create"));
     }
 }

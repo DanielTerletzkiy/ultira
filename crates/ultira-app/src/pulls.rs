@@ -1,19 +1,22 @@
-//! Pull requests: provider connections, lookups (ticket / mine / reviewing) and Ultira's
-//! Pull Requests card.
+//! Pull requests: provider connections, lookups (ticket / mine / reviewing) and the Pull Requests
+//! view (filters as sidebar channels, PRs as rows in the content area).
 
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::{load_secret, secret};
 use ultira_forge::{BitbucketCloud, BitbucketServer, Forges, Found, GitHub, PrState, Provider, PullRequest, Query, RepoRef, Review, dev_status};
 
+use crate::details::pr_hex as pull_request_hex;
 use crate::hub::{Hub, View};
-use crate::theme::{self, ITEM_HOVER, PRIMARY, TEXT_MUTED, c, tint};
+use crate::theme::{GREEN, RED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, c};
 use crate::tickets::ago;
 use crate::ui::{self, TooltipText};
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrTab {
@@ -165,88 +168,115 @@ impl Hub {
         );
     }
 
-    pub(crate) fn render_pull_requests_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = |pred: fn(PrState) -> bool| self.prs.pull_requests.iter().filter(|p| pred(p.state)).count();
-        let open = count(PrState::is_open);
-        let merged = count(|s| s == PrState::Merged);
-        let declined = count(|s| s == PrState::Declined);
-        let tab = |id: &'static str, label: &'static str, value: PrTab| {
-            ui::tab(id, label, None, self.pr_tab == value)
-                .h(px(28.))
-                .text_size(px(13.))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
-        };
 
-        let needs_provider = self.forges.is_empty() && self.pr_tab != PrTab::Ticket;
-        let body = if needs_provider {
-            ui::empty("Connect Bitbucket or GitHub to see your pull requests.")
+    pub(crate) fn render_prs_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let issue = self.current_issue().map(|i| i.summary.key.clone());
+        let channel = |id: &'static str, icon: IconName, label: String, tab: PrTab| {
+            let active = self.pr_tab == tab;
+            ui::channel(id, active)
+                .child(Icon::new(icon).small())
+                .child(div().flex_1().truncate().child(label))
+                .when(active, |el| el.child(ui::faint(self.prs.pull_requests.len().to_string())))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(tab, cx)))
+        };
+        v_flex()
+            .size_full()
+            .child(ui::header().child(div().flex_1().font_semibold().child("Pull Requests")).when(self.prs_loading, |el| el.child(ui::faint("loading…"))))
+            .child(
+                v_flex()
+                    .px_2()
+                    .child(ui::category("Filters"))
+                    .child(channel("prs-mine", IconName::User, "Opened by me".into(), PrTab::Mine))
+                    .child(channel("prs-reviewing", IconName::Eye, "Waiting for my review".into(), PrTab::Reviewing))
+                    .when_some(issue, |el, key| el.child(channel("prs-ticket", IconName::Ticket, format!("Ticket {key}"), PrTab::Ticket)))
+                    .child(ui::category("Connected"))
+                    .children([Provider::BitbucketCloud, Provider::BitbucketServer, Provider::GitHub].map(|p| {
+                        let status = self.forge_status.iter().find(|s| s.provider == p);
+                        let hex = match status {
+                            Some(s) if s.ok => GREEN,
+                            Some(_) => RED,
+                            None => TEXT_FAINT,
+                        };
+                        h_flex()
+                            .h(px(30.))
+                            .px_2()
+                            .gap_2()
+                            .text_size(px(14.))
+                            .text_color(c(TEXT_MUTED))
+                            .child(ui::dot(hex, 8.))
+                            .child(p.label())
+                    }))
+                    .child(
+                        ui::channel("prs-settings", false)
+                            .mt_1()
+                            .child(Icon::new(IconName::Plus).small())
+                            .child("Connect a provider")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_section = crate::settings::SettingsSection::BitbucketCloud;
+                                this.set_view(View::Settings, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn render_prs_main(&self, cx: &mut Context<Self>) -> AnyElement {
+        let title = match self.pr_tab {
+            PrTab::Mine => "Opened by me".to_string(),
+            PrTab::Reviewing => "Waiting for my review".to_string(),
+            PrTab::Ticket => format!("Ticket {}", self.current_issue().map(|i| i.summary.key.as_str()).unwrap_or("")),
+        };
+        let count = |pred: fn(PrState) -> bool| self.prs.pull_requests.iter().filter(|p| pred(p.state)).count();
+        let header = ui::header()
+            .child(Icon::new(IconName::GitPullRequest).small().text_color(c(TEXT_FAINT)))
+            .child(div().font_semibold().child(title))
+            .child(div().flex_1())
+            .child(ui::pill(format!("{} open", count(PrState::is_open)), GREEN))
+            .child(ui::pill(format!("{} merged", count(|s| s == PrState::Merged)), crate::theme::BLURPLE))
+            .child(ui::pill(format!("{} declined", count(|s| s == PrState::Declined)), RED));
+
+        let body = if self.forges.is_empty() && self.pr_tab != PrTab::Ticket {
+            ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see the pull requests you opened and the ones waiting for your review.")
                 .child(
-                    ui::text_button("pr-settings", "Open settings", PRIMARY)
-                        .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Settings, cx))),
+                    gpui_kit::component::button::Button::new("connect-provider")
+                        .primary()
+                        .label("Connect a provider")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_section = crate::settings::SettingsSection::BitbucketCloud;
+                            this.set_view(View::Settings, cx);
+                        })),
                 )
                 .into_any_element()
         } else if self.prs.pull_requests.is_empty() {
-            ui::empty(match (self.prs_loading, self.pr_tab) {
-                (true, _) => "Looking for pull requests…",
-                (false, PrTab::Ticket) if self.current_issue().is_none() => "Select a ticket",
-                (false, PrTab::Ticket) => "No pull requests for this ticket yet",
-                (false, PrTab::Mine) => "You have no open pull requests",
-                (false, PrTab::Reviewing) => "Nothing waiting for your review",
-            })
-            .into_any_element()
+            let (title, text) = match (self.prs_loading, self.pr_tab) {
+                (true, _) => ("Looking…", "Asking your providers for pull requests."),
+                (false, PrTab::Mine) => ("All clear", "You have no open pull requests."),
+                (false, PrTab::Reviewing) => ("Inbox zero", "Nothing is waiting for your review."),
+                (false, PrTab::Ticket) => ("Nothing yet", "No pull requests are linked to this ticket."),
+            };
+            ui::empty(IconName::GitPullRequest, title, text).into_any_element()
         } else {
-            v_flex()
-                .id("pull-requests")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_2()
-                .gap_1()
+            ui::main_column("pr-list")
+                .p_4()
+                .gap_2()
+                .children(self.prs.errors.iter().map(|e| div().flex_shrink_0().text_size(px(13.)).text_color(c(RED)).child(e.clone())))
                 .children(self.prs.pull_requests.iter().enumerate().map(|(i, pr)| render_pr(i, pr)))
                 .into_any_element()
         };
-
-        ui::card()
-            .flex_1()
-            .h_full()
-            .child(ui::card_header(
-                IconName::GitPullRequest,
-                "Pull Requests",
-                h_flex()
-                    .gap_3()
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(tab("pr-ticket", "Ticket", PrTab::Ticket))
-                            .child(tab("pr-mine", "Mine", PrTab::Mine))
-                            .child(tab("pr-reviewing", "Reviewing", PrTab::Reviewing)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(ui::chip(open.to_string(), theme::WARNING))
-                            .child(ui::chip(merged.to_string(), theme::SUCCESS))
-                            .child(ui::chip(declined.to_string(), theme::ERROR)),
-                    ),
-            ))
-            .children(self.prs.errors.iter().map(|e| ui::faint(e.clone()).px_3().pt_2().text_color(c(theme::ERROR))))
-            .child(body)
+        v_flex().size_full().child(header).child(body).into_any_element()
     }
 }
 
-fn state_hex(state: PrState) -> u32 {
-    match state {
-        PrState::Open => PRIMARY,
-        PrState::Draft => TEXT_MUTED,
-        PrState::Merged => theme::SUCCESS,
-        PrState::Declined => theme::ERROR,
-    }
-}
-
-/// Ultira's PR row: big title, details underneath, and a `#id / STATE` block on the right.
+/// A PR as a Discord-style card row: state icon, title, details, reviewers and the `#id` pill.
 fn render_pr(index: usize, pr: &PullRequest) -> impl IntoElement {
     let url = pr.url.clone();
-    let hex = state_hex(pr.state);
+    let hex = pull_request_hex(pr.state);
+    let icon = match pr.state {
+        PrState::Merged => IconName::GitMerge,
+        PrState::Declined => IconName::GitPullRequestClosed,
+        PrState::Draft => IconName::GitPullRequestDraft,
+        PrState::Open => IconName::GitPullRequest,
+    };
     let branches = match (&pr.source_branch, &pr.target_branch) {
         (Some(s), Some(t)) => Some(format!("{s} → {t}")),
         (Some(s), None) => Some(s.clone()),
@@ -258,82 +288,47 @@ fn render_pr(index: usize, pr: &PullRequest) -> impl IntoElement {
         .filter(|s| !s.is_empty())
         .collect();
 
-    ui::item(("pr", index))
-        .h(px(68.))
-        .pl_4()
-        .gap_3()
-        .overflow_hidden()
+    h_flex()
+        .id(("pr", index))
+        .flex_shrink_0()
+        .px_4()
+        .py_3()
+        .gap_4()
+        .rounded(px(8.))
+        .bg(c(SURFACE))
         .cursor_pointer()
+        .hover(|el| el.bg(c(crate::theme::HOVER)))
         .tooltip_text(format!("Open in {}", pr.provider.label()))
         .on_click(move |_, _, cx| cx.open_url(&url))
+        .child(ui::icon_avatar(icon, hex, 40.))
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(div().text_size(px(19.)).truncate().child(pr.title.clone()))
+                .child(div().text_size(px(16.)).font_semibold().text_color(c(TEXT)).truncate().child(pr.title.clone()))
                 .child(ui::faint(details.join("  ·  ")).truncate()),
         )
         .child(h_flex().gap_1().children(pr.reviewers.iter().take(4).map(|r| {
-            let ring = match r.review {
-                Review::Approved => c(theme::SUCCESS),
-                Review::ChangesRequested => c(theme::ERROR),
-                Review::Pending => tint(TEXT_MUTED, 0.0),
+            let presence = match r.review {
+                Review::Approved => GREEN,
+                Review::ChangesRequested => RED,
+                Review::Pending => TEXT_FAINT,
             };
-            ui::avatar(&r.name, 24.).border_2().border_color(ring)
+            ui::avatar_status(&r.name, 28., presence, SURFACE)
         })))
         .when_some(pr.comments.filter(|n| *n > 0), |el, n| {
-            el.child(
-                h_flex()
-                    .gap_1()
-                    .text_size(px(13.))
-                    .text_color(c(TEXT_MUTED))
-                    .child(Icon::new(IconName::MessageSquare).xsmall())
-                    .child(n.to_string()),
-            )
+            el.child(h_flex().gap_1().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(Icon::new(IconName::MessageSquare).xsmall()).child(n.to_string()))
         })
-        .child(
-            v_flex()
-                .w(px(92.))
-                .h_full()
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .px_2()
-                        .bg(c(ITEM_HOVER))
-                        .text_size(px(13.))
-                        .font_bold()
-                        .child(format!("#{}", pr.number)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .px_2()
-                        .bg(tint(hex, 0.16))
-                        .text_color(c(hex))
-                        .text_size(px(12.))
-                        .font_bold()
-                        .child(pr.state.label()),
-                ),
-        )
+        .child(ui::pill(format!("#{}", pr.number), hex))
 }
 
 /// Provider row for Settings: status dot + message.
 pub(crate) fn status_line(status: Option<&ForgeStatus>) -> impl IntoElement {
     let (hex, text) = match status {
-        Some(s) if s.ok => (theme::SUCCESS, s.message.clone()),
-        Some(s) => (theme::ERROR, s.message.clone()),
-        None => (TEXT_MUTED, "Not connected".to_string()),
+        Some(s) if s.ok => (GREEN, s.message.clone()),
+        Some(s) => (RED, s.message.clone()),
+        None => (TEXT_FAINT, "Not connected".to_string()),
     };
-    h_flex()
-        .gap_2()
-        .text_size(px(14.))
-        .text_color(c(hex))
-        .child(div().size(px(8.)).rounded_full().bg(c(hex)))
-        .child(text)
+    h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text)
 }

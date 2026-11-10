@@ -1,29 +1,34 @@
-//! The main window: shared state, the title bar with view switcher and ticket context,
-//! and background-task plumbing. Each view renders from its own module.
+//! The main window's state and background-task plumbing. Rendering lives in `shell` (frame) and
+//! one module per view.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use ultira_atlassian::{Config, Issue, IssueQuery, IssueSummary, Jira, Transition, User};
+use ultira_forge::dev_status::{Commit, RemoteBranch};
 use ultira_forge::{Forges, Found};
 use ultira_ide::Catalog;
 
+use crate::dialog::PrDialog;
 use crate::pulls::{ForgeStatus, PrTab};
 use crate::scan::{self, Project};
-use crate::theme::{BAR, CANVAS, DIVIDER, ITEM, ITEM_HOVER, PRIMARY, TEXT, TEXT_FAINT, TEXT_MUTED, c, tint};
-use crate::ui;
-use crate::settings::SettingsForm;
+use crate::settings::{SettingsForm, SettingsSection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Projects,
     Tickets,
+    PullRequests,
     Settings,
+}
+
+/// Which branches the ticket panel lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchTab {
+    Local,
+    Server,
 }
 
 pub struct Hub {
@@ -55,6 +60,11 @@ pub struct Hub {
     pub(crate) comment: Entity<InputState>,
     /// The ticket every action is scoped to; `None` shows everything.
     pub(crate) context: Option<IssueSummary>,
+    pub(crate) show_details: bool,
+    pub(crate) branch_tab: BranchTab,
+    pub(crate) remote_branches: Vec<RemoteBranch>,
+    pub(crate) commits: Vec<Commit>,
+    pub(crate) dev_loading: bool,
 
     // Pull requests
     pub(crate) forges: Forges,
@@ -64,8 +74,10 @@ pub struct Hub {
     pub(crate) prs_loading: bool,
     /// Identifies the latest lookup, so slower stale ones are dropped.
     pub(crate) prs_request: String,
+    pub(crate) pr_dialog: Option<PrDialog>,
 
     pub(crate) settings: SettingsForm,
+    pub(crate) settings_section: SettingsSection,
 
     #[cfg(feature = "screenshot")]
     pub(crate) screenshot: crate::screenshot::Screenshot,
@@ -75,17 +87,26 @@ pub struct Hub {
 impl Hub {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
-        let comment = cx.new(|cx| InputState::new(window, cx).placeholder("Add a comment…"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects, tickets, branches"));
+        let comment = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this ticket"));
         let settings = SettingsForm::new(&config, window, cx);
-        let subscriptions = vec![cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.apply_filter(cx);
-            }
-        })];
+        let subscriptions = vec![
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.apply_filter(cx);
+                }
+            }),
+            cx.subscribe_in(&comment, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event
+                    && let Some(key) = this.selected_issue.clone()
+                {
+                    this.post_comment(key, window, cx);
+                }
+            }),
+        ];
 
         let mut hub = Self {
-            view: View::Projects,
+            view: View::Tickets,
             config,
             search,
             message: None,
@@ -107,25 +128,35 @@ impl Hub {
             transitions: Vec::new(),
             comment,
             context: None,
+            show_details: true,
+            branch_tab: BranchTab::Local,
+            remote_branches: Vec::new(),
+            commits: Vec::new(),
+            dev_loading: false,
             forges: Forges::default(),
             forge_status: Vec::new(),
             pr_tab: PrTab::Ticket,
             prs: Found::default(),
             prs_loading: false,
             prs_request: String::new(),
+            pr_dialog: None,
             settings,
+            settings_section: SettingsSection::Jira,
             #[cfg(feature = "screenshot")]
             screenshot: Default::default(),
             _subscriptions: subscriptions,
         };
+        if hub.config.jira.is_none() {
+            hub.view = View::Projects;
+        }
         hub.rescan(cx);
-        // Demo screenshots must never talk to the real, saved Jira account.
-        if !cfg!(feature = "screenshot") || std::env::var_os("ULTIRA_DEMO_ISSUE").is_none() {
+        // Demo screenshots must never talk to the real, saved accounts.
+        if !crate::pulls::demo_mode() {
             hub.connect_saved(cx);
         }
         hub.connect_forges(cx);
         #[cfg(feature = "screenshot")]
-        crate::screenshot::apply_demo(&mut hub, cx);
+        crate::screenshot::apply_demo(&mut hub, window, cx);
         hub
     }
 
@@ -213,6 +244,10 @@ impl Hub {
         if view == View::Tickets && self.issues.is_empty() && self.jira.is_some() {
             self.load_issues(cx);
         }
+        if view == View::PullRequests && self.pr_tab == PrTab::Ticket && self.current_issue().is_none() {
+            self.pr_tab = PrTab::Mine;
+            self.load_prs(cx);
+        }
         cx.notify();
     }
 
@@ -222,166 +257,11 @@ impl Hub {
             self.set_message(format!("Could not save config: {err:#}"));
         }
         if let Some(issue) = &issue {
-            self.set_message(format!("Context: {} — actions are now scoped to this ticket", issue.key));
+            self.set_message(format!("Working on {}", issue.key));
         } else {
-            self.set_message("Context cleared");
+            self.set_message("Context cleared — showing all work");
         }
         self.context = issue;
         self.apply_filter(cx);
     }
-
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = |id: &'static str, label: &'static str, icon: IconName, view: View| {
-            ui::tab(id, label, Some(icon), self.view == view)
-                .h(px(26.))
-                .text_size(px(13.))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_view(view, cx)))
-        };
-
-        TitleBar::new().bg(c(BAR)).border_b_0().child(
-            h_flex()
-                .w_full()
-                .pr_2()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(Icon::new(IconName::Diamond).size(px(18.)).text_color(c(PRIMARY)))
-                        .child(div().text_size(px(13.)).text_color(c(PRIMARY)).child("ULTIRA")),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(nav("tab-projects", "Projects", IconName::FolderGit2, View::Projects))
-                        .child(nav("tab-tickets", "Tickets", IconName::Ticket, View::Tickets))
-                        .child(nav("tab-settings", "Settings", IconName::Settings, View::Settings)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .max_w(px(360.))
-                        .child(Input::new(&self.search).small().appearance(false).prefix(Icon::new(IconName::Search).small())),
-                )
-                .child(div().flex_1())
-                .child(self.render_context_chip(cx))
-                .child(
-                    Button::new("rescan")
-                        .ghost()
-                        .small()
-                        .icon(IconName::RefreshCw)
-                        .loading(self.scanning || self.issues_loading)
-                        .tooltip("Refresh projects and tickets")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.rescan(cx);
-                            if this.jira.is_some() {
-                                this.load_issues(cx);
-                            }
-                        })),
-                ),
-        )
-    }
-
-    /// The pinned ticket, styled like Ultira's account chip (`Personal`).
-    fn render_context_chip(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(ctx) = &self.context else {
-            return h_flex()
-                .h(px(22.))
-                .px_2()
-                .gap_1()
-                .rounded(px(4.))
-                .bg(c(ITEM))
-                .text_size(px(12.))
-                .text_color(c(TEXT_MUTED))
-                .child(Icon::new(IconName::Globe).xsmall())
-                .child("All work")
-                .into_any_element();
-        };
-        let key = ctx.key.clone();
-        h_flex()
-            .id("context-chip")
-            .max_w(px(340.))
-            .h(px(22.))
-            .pl_2()
-            .gap_1()
-            .rounded(px(4.))
-            .bg(tint(PRIMARY, 0.18))
-            .text_size(px(12.))
-            .text_color(c(PRIMARY))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_view(View::Tickets, cx);
-                this.select_issue(key.clone(), cx);
-            }))
-            .child(Icon::new(IconName::Crosshair).xsmall())
-            .child(div().font_bold().flex_shrink_0().child(ui::spaced(&ctx.key)))
-            .child(div().truncate().text_color(c(TEXT)).child(ctx.summary.clone()))
-            .child(
-                Button::new("clear-context")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::X)
-                    .tooltip("Clear context")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.set_context(None, cx);
-                    })),
-            )
-            .into_any_element()
-    }
-
-    fn render_status_bar(&self, _: &mut Context<Self>) -> impl IntoElement {
-        let jira = match (&self.jira, &self.me) {
-            (Some(_), Some(me)) => format!("Jira · {}", me.name),
-            (Some(_), None) => "Jira · connecting…".to_string(),
-            (None, _) => "Jira · not connected".to_string(),
-        };
-        h_flex()
-            .h(px(24.))
-            .px_3()
-            .gap_4()
-            .bg(c(BAR))
-            .text_size(px(12.))
-            .text_color(c(TEXT_MUTED))
-            .child(div().flex_1().truncate().child(self.message.clone().unwrap_or_default()))
-            .child(jira)
-            .child(format!("{} IDEs", self.catalog.installed.len()))
-            .child(div().text_color(c(TEXT_FAINT)).child(concat!("v", env!("CARGO_PKG_VERSION"))))
-    }
-}
-
-impl Render for Hub {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(feature = "screenshot")]
-        self.screenshot.tick(!self.scanning && !self.projects.is_empty() && !self.issue_loading, window, cx);
-        let body = match self.view {
-            View::Projects => self.render_projects(cx).into_any_element(),
-            View::Tickets => self.render_tickets(cx).into_any_element(),
-            View::Settings => self.render_settings(window, cx).into_any_element(),
-        };
-        v_flex()
-            .size_full()
-            .bg(c(CANVAS))
-            .text_color(c(TEXT))
-            .text_size(px(15.))
-            .child(self.render_title_bar(cx))
-            .child(div().flex_1().min_h_0().p_2().child(body))
-            .child(self.render_status_bar(cx))
-    }
-}
-
-/// Caption with a divider under it, as Ultira's `Description` / `Sidebar` headings.
-pub(crate) fn section(title: &'static str, icon: IconName, _: &App) -> impl IntoElement {
-    h_flex()
-        .gap_2()
-        .pb_1()
-        .border_b_1()
-        .border_color(c(DIVIDER))
-        .text_size(px(15.))
-        .text_color(c(TEXT_MUTED))
-        .child(Icon::new(icon).small())
-        .child(title)
-}
-
-pub(crate) fn row(id: impl Into<ElementId>, _: &App) -> Stateful<Div> {
-    h_flex().id(id).h(px(36.)).px_2().gap_2().rounded(px(6.)).hover(|el| el.bg(c(ITEM_HOVER)))
 }

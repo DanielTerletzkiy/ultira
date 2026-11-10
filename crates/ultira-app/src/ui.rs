@@ -1,13 +1,12 @@
-//! Ultira's building blocks: cards with big titled headers, status tiles, tinted chips,
-//! uppercase text buttons and bottom tab bars.
+//! Discord-style building blocks: rail icons, channel rows, headers, avatars with presence dots,
+//! embeds, pills and form labels.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_atlassian::StatusCategory;
 
-use crate::theme::{self, BAR, CARD, DIVIDER, ITEM, ITEM_HOVER, PRIMARY, TEXT, TEXT_FAINT, TEXT_MUTED, c, tint};
+use crate::theme::{BLURPLE, BORDER, GREEN, HOVER, MAIN, RED, SELECTED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, YELLOW, c, tint};
 
 /// Plain-text tooltip on any interactive element.
 pub trait TooltipText {
@@ -21,134 +20,158 @@ impl TooltipText for Stateful<Div> {
     }
 }
 
-/// Ultira spaced its issue keys and small labels (`D G C - 1 6`); GPUI has no letter-spacing,
-/// so hair spaces stand in for it.
-pub fn spaced(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() * 4);
-    for (i, ch) in text.chars().enumerate() {
-        if i > 0 {
-            out.push('\u{200A}');
-        }
-        out.push(ch);
-    }
-    out
+/// A server icon in the left rail: round when idle, rounded square + white pill when active.
+pub fn rail_item(id: impl Into<ElementId>, icon: IconName, active: bool, badge: Option<usize>) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .relative()
+        .w(px(72.))
+        .h(px(56.))
+        .justify_center()
+        .cursor_pointer()
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(if active { 8. } else { 24. }))
+                .w(px(4.))
+                .h(px(if active { 40. } else { 8. }))
+                .rounded_r(px(4.))
+                .bg(c(TEXT))
+                .when(!active, |el| el.opacity(0.)),
+        )
+        .child(
+            div()
+                .size(px(48.))
+                .rounded(px(if active { 16. } else { 24. }))
+                .bg(if active { c(BLURPLE) } else { c(SURFACE) })
+                .text_color(if active { c(0xffffff) } else { c(TEXT_MUTED) })
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|el| el.rounded(px(16.)).bg(c(BLURPLE)).text_color(c(0xffffff)))
+                .child(Icon::new(icon).size(px(22.))),
+        )
+        .when_some(badge.filter(|n| *n > 0), |el, n| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(10.))
+                    .bottom(px(4.))
+                    .min_w(px(18.))
+                    .h(px(18.))
+                    .px(px(5.))
+                    .rounded_full()
+                    .bg(c(RED))
+                    .border_2()
+                    .border_color(c(crate::theme::RAIL))
+                    .text_size(px(11.))
+                    .font_bold()
+                    .text_color(c(0xffffff))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(n.to_string()),
+            )
+        })
 }
 
-pub fn card() -> Div {
-    v_flex().bg(c(CARD)).rounded(px(6.)).overflow_hidden().min_w_0().min_h_0()
-}
-
-/// Card header: coloured icon, large light title, optional actions on the right.
-pub fn card_header(icon: IconName, title: impl Into<SharedString>, actions: impl IntoElement) -> Div {
+/// 48px header bar at the top of the sidebar or the content area.
+pub fn header() -> Div {
     h_flex()
         .flex_shrink_0()
-        .h(px(52.))
+        .h(px(48.))
         .px_4()
         .gap_3()
         .border_b_1()
-        .border_color(c(DIVIDER))
-        .child(Icon::new(icon).size(px(22.)).text_color(c(PRIMARY)))
-        .child(div().flex_1().min_w_0().truncate().text_size(px(22.)).text_color(c(TEXT)).child(title.into()))
-        .child(actions)
+        .border_color(c(BORDER))
 }
 
-/// Small uppercase, spaced, coloured label button (`REFRESH LOCAL`, `OPEN ATTACHMENTS`).
-pub fn text_button(id: impl Into<ElementId>, label: &str, hex: u32) -> Stateful<Div> {
+/// Category label above a group of rows (`TEXT CHANNELS`).
+pub fn category(label: impl Into<SharedString>) -> Div {
     h_flex()
-        .id(id)
-        .h(px(28.))
+        .flex_shrink_0()
         .px_2()
+        .pt_4()
+        .pb_1()
         .gap_1()
-        .rounded(px(4.))
-        .text_size(px(11.))
+        .text_size(px(12.))
         .font_bold()
-        .text_color(c(hex))
-        .cursor_pointer()
-        .hover(|el| el.bg(tint(hex, 0.12)))
-        .child(spaced(&label.to_uppercase()))
+        .text_color(c(TEXT_FAINT))
+        .child(Icon::new(IconName::ChevronDown).xsmall())
+        .child(label.into().to_uppercase())
 }
 
-/// A tab in a tab strip; the active one sits on a primary tint.
-pub fn tab(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Option<IconName>, active: bool) -> Stateful<Div> {
+/// A channel row in a sidebar.
+pub fn channel(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
     h_flex()
         .id(id)
-        .h(px(34.))
-        .px_3()
+        .flex_shrink_0()
+        .w_full()
+        .min_h(px(34.))
+        .px_2()
         .gap_2()
-        .justify_center()
         .rounded(px(6.))
-        .text_size(px(15.))
         .cursor_pointer()
-        .text_color(if active { c(PRIMARY) } else { c(TEXT) })
-        .when(active, |el| el.bg(tint(PRIMARY, 0.14)).font_semibold())
-        .when(!active, |el| el.hover(|el| el.bg(c(ITEM_HOVER))))
-        .when_some(icon, |el, icon| el.child(Icon::new(icon).small()))
+        .text_color(if active { c(TEXT) } else { c(TEXT_MUTED) })
+        .when(active, |el| el.bg(c(SELECTED)))
+        .when(!active, |el| el.hover(|el| el.bg(c(HOVER)).text_color(c(TEXT))))
+}
+
+/// Pill tab (`Local | Server`, `Ticket | Mine | Reviewing`).
+pub fn pill_tab(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(26.))
+        .px_3()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .text_size(px(13.))
+        .font_medium()
+        .cursor_pointer()
+        .text_color(if active { c(TEXT) } else { c(TEXT_MUTED) })
+        .when(active, |el| el.bg(c(SELECTED)))
+        .when(!active, |el| el.hover(|el| el.bg(c(HOVER)).text_color(c(TEXT))))
         .child(label.into())
 }
 
-/// Bottom tab bar of a card, like Ultira's `Last Updated | Priority | Type | Project`.
-pub fn bottom_bar() -> Div {
-    h_flex().flex_shrink_0().h(px(46.)).px_1().gap_1().bg(c(BAR))
-}
-
-/// Tinted chip: coloured text on a translucent wash of the same colour.
-pub fn chip(text: impl Into<SharedString>, hex: u32) -> Div {
-    div()
+/// Small tinted tag (Discord's role pills).
+pub fn pill(text: impl Into<SharedString>, hex: u32) -> Div {
+    h_flex()
         .flex_shrink_0()
-        .px(px(6.))
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(tint(hex, 0.18))
+        .h(px(20.))
+        .px(px(8.))
+        .gap_1()
+        .rounded_full()
+        .bg(tint(hex, 0.16))
         .text_color(c(hex))
         .text_size(px(12.))
-        .font_bold()
+        .font_semibold()
         .child(text.into())
 }
 
-/// The square status avatar from Ultira's issue list: a status-coloured gradient fading to the
-/// right with the status icon on top.
-pub fn status_tile(category: StatusCategory, size: f32) -> Div {
-    let hex = theme::status_hex(category);
-    let icon = match category {
-        StatusCategory::ToDo => IconName::Database,
-        StatusCategory::InProgress => IconName::ChevronsRight,
-        StatusCategory::Done => IconName::Check,
-    };
-    div()
-        .size(px(size))
-        .flex_shrink_0()
-        .rounded(px(6.))
-        .bg(linear_gradient(90., linear_color_stop(tint(hex, 0.28), 0.), linear_color_stop(tint(hex, 0.04), 1.)))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(Icon::new(icon).size(px(size * 0.5)).text_color(c(hex)))
+pub fn dot(hex: u32, size: f32) -> Div {
+    div().size(px(size)).flex_shrink_0().rounded_full().bg(c(hex))
 }
 
-/// A row surface inside a card.
-pub fn item(id: impl Into<ElementId>) -> Stateful<Div> {
-    h_flex().id(id).flex_shrink_0().w_full().rounded(px(6.)).bg(c(ITEM)).hover(|el| el.bg(c(ITEM_HOVER)))
+/// Discord's default avatar colours, picked by name so a person keeps their colour.
+fn avatar_hex(name: &str) -> u32 {
+    const COLORS: [u32; 6] = [BLURPLE, 0x757e8a, GREEN, YELLOW, RED, 0xeb459e];
+    COLORS[name.bytes().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize)) % COLORS.len()]
 }
 
-/// Muted small caption above a value (Ultira's `Description`, `Sidebar`).
-pub fn caption(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(15.)).text_color(c(TEXT_MUTED)).child(text.into())
-}
-
-pub fn faint(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(text.into())
-}
-
-/// Initials in a primary-tinted circle.
+/// Round avatar with initials.
 pub fn avatar(name: &str, size: f32) -> Div {
     let initials: String = name.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect();
     div()
         .size(px(size))
         .flex_shrink_0()
         .rounded_full()
-        .bg(tint(PRIMARY, 0.22))
-        .text_color(c(PRIMARY))
-        .text_size(px(size * 0.4))
+        .bg(c(avatar_hex(name)))
+        .text_color(c(0xffffff))
+        .text_size(px((size * 0.38).max(9.)))
         .font_bold()
         .flex()
         .items_center()
@@ -156,44 +179,122 @@ pub fn avatar(name: &str, size: f32) -> Div {
         .child(initials)
 }
 
-/// Square icon button on a primary tint (Ultira's open-folder button).
-pub fn icon_button(id: impl Into<ElementId>, icon: IconName, hex: u32) -> Stateful<Div> {
+/// Avatar with a presence dot cut out of the background colour `bg`.
+pub fn avatar_status(name: &str, size: f32, status_hex: u32, bg: u32) -> Div {
+    let dot_size = (size * 0.38).max(10.);
+    div().relative().flex_shrink_0().size(px(size)).child(avatar(name, size)).child(
+        div()
+            .absolute()
+            .right(px(-2.))
+            .bottom(px(-2.))
+            .size(px(dot_size))
+            .rounded_full()
+            .bg(c(status_hex))
+            .border_3()
+            .border_color(c(bg)),
+    )
+}
+
+/// A round icon tile (used where an avatar stands for a thing, e.g. a ticket type).
+pub fn icon_avatar(icon: IconName, hex: u32, size: f32) -> Div {
+    div()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded_full()
+        .bg(tint(hex, 0.18))
+        .text_color(c(hex))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::new(icon).size(px(size * 0.5)))
+}
+
+/// Icon avatar with a presence dot (ticket type + status in the ticket list).
+pub fn avatar_status_icon(icon: IconName, hex: u32, status_hex: u32) -> Div {
+    div().relative().flex_shrink_0().size(px(32.)).child(icon_avatar(icon, hex, 32.)).child(
+        div()
+            .absolute()
+            .right(px(-2.))
+            .bottom(px(-2.))
+            .size(px(12.))
+            .rounded_full()
+            .bg(c(status_hex))
+            .border_2()
+            .border_color(c(crate::theme::SIDEBAR)),
+    )
+}
+
+/// Square ghost icon button.
+pub fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(38.))
+        .size(px(32.))
         .flex_shrink_0()
         .rounded(px(6.))
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(c(hex))
-        .hover(|el| el.bg(tint(hex, 0.16)))
+        .text_color(c(TEXT_MUTED))
+        .hover(|el| el.bg(c(HOVER)).text_color(c(TEXT)))
         .child(Icon::new(icon).size(px(20.)))
 }
 
-/// Placeholder for an empty card body.
-pub fn empty(text: impl Into<SharedString>) -> Div {
+/// Discord embed: dark card with a coloured left border.
+pub fn embed(accent_hex: u32) -> Div {
+    v_flex().p_3().gap_1().rounded(px(4.)).bg(c(SURFACE)).border_l_4().border_color(c(accent_hex))
+}
+
+/// Discord form label: small, bold, uppercase.
+pub fn label(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(12.)).font_bold().text_color(c(TEXT_MUTED)).child(text.into().to_uppercase())
+}
+
+pub fn muted(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(text.into())
+}
+
+pub fn faint(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(text.into())
+}
+
+/// Clickable link text.
+pub fn link(id: impl Into<ElementId>, text: impl Into<SharedString>, url: String) -> Stateful<Div> {
+    div()
+        .id(id)
+        .text_size(px(14.))
+        .text_color(c(crate::theme::LINK))
+        .cursor_pointer()
+        .hover(|d| d.underline())
+        .on_click(move |_, _, cx| cx.open_url(&url))
+        .child(text.into())
+}
+
+/// Centered placeholder.
+pub fn empty(icon: IconName, title: impl Into<SharedString>, text: impl Into<SharedString>) -> Div {
     v_flex()
         .flex_1()
         .size_full()
         .items_center()
         .justify_center()
-        .gap_3()
-        .p_4()
-        .text_size(px(15.))
-        .text_color(c(TEXT_MUTED))
-        .child(text.into())
+        .gap_2()
+        .p_6()
+        .child(
+            div()
+                .size(px(64.))
+                .rounded_full()
+                .bg(c(SURFACE))
+                .text_color(c(TEXT_FAINT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(icon).size(px(28.))),
+        )
+        .child(div().text_size(px(17.)).font_semibold().child(title.into()))
+        .child(div().text_size(px(14.)).text_color(c(TEXT_MUTED)).text_center().max_w(px(380.)).child(text.into()))
 }
 
-pub fn surface_item() -> Div {
-    div().rounded(px(6.)).bg(c(ITEM))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn spaced_inserts_hair_spaces() {
-        assert_eq!(super::spaced("AB-1"), "A\u{200A}B\u{200A}-\u{200A}1");
-    }
+/// The scrolling content column of the main area.
+pub fn main_column(id: impl Into<ElementId>) -> Stateful<Div> {
+    v_flex().id(id).flex_1().min_h_0().overflow_y_scroll().bg(c(MAIN))
 }

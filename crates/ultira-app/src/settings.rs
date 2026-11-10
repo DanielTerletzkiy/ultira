@@ -1,4 +1,4 @@
-//! Settings view: Jira Cloud, Bitbucket Cloud, Bitbucket Data Center and GitHub connections.
+//! Settings, Discord style: sections listed in the sidebar, one form at a time in the content area.
 //! Logins and URLs live in the config file, every token in the OS keychain.
 
 use gpui_kit::assets::IconName;
@@ -10,10 +10,49 @@ use gpui_kit::*;
 use ultira_atlassian::{Config, JiraConfig, delete_secret, load_secret, secret, store_secret};
 use ultira_forge::Provider;
 
-use crate::hub::{Hub, section};
+use crate::hub::Hub;
 use crate::pulls::status_line;
-use crate::theme::{self, PRIMARY, TEXT_MUTED, c};
+use crate::theme::{BORDER, GREEN, RED, TEXT, TEXT_FAINT, YELLOW, c};
 use crate::ui;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    Jira,
+    BitbucketCloud,
+    BitbucketServer,
+    GitHub,
+    Projects,
+}
+
+impl SettingsSection {
+    const ALL: [SettingsSection; 5] = [
+        SettingsSection::Jira,
+        SettingsSection::BitbucketCloud,
+        SettingsSection::BitbucketServer,
+        SettingsSection::GitHub,
+        SettingsSection::Projects,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsSection::Jira => "Jira Cloud",
+            SettingsSection::BitbucketCloud => "Bitbucket Cloud",
+            SettingsSection::BitbucketServer => "Bitbucket Server",
+            SettingsSection::GitHub => "GitHub",
+            SettingsSection::Projects => "Projects",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            SettingsSection::Jira => IconName::Ticket,
+            SettingsSection::BitbucketCloud => IconName::Cloud,
+            SettingsSection::BitbucketServer => IconName::Server,
+            SettingsSection::GitHub => IconName::Github,
+            SettingsSection::Projects => IconName::FolderGit2,
+        }
+    }
+}
 
 const ATLASSIAN_TOKENS: &str = "https://id.atlassian.com/manage-profile/security/api-tokens";
 const GITHUB_TOKENS: &str = "https://github.com/settings/tokens";
@@ -214,178 +253,210 @@ impl Hub {
             .map(|r| format!("https://{}", r.host))
     }
 
-    pub(crate) fn render_settings(&self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            v_flex().gap_1().child(div().text_size(px(13.)).font_semibold().child(label)).child(Input::new(input))
+
+    /// Presence colour per section: green connected, red failing, grey not set up.
+    fn section_hex(&self, section: SettingsSection) -> u32 {
+        let forge = |p: Provider| match self.forge_status.iter().find(|s| s.provider == p) {
+            Some(s) if s.ok => GREEN,
+            Some(_) => RED,
+            None => TEXT_FAINT,
         };
-        let link = |id: &'static str, label: &'static str, url: String| {
-            div()
-                .id(id)
-                .text_size(px(13.))
-                .text_color(c(PRIMARY))
-                .cursor_pointer()
-                .hover(|d| d.underline())
-                .on_click(move |_, _, cx| cx.open_url(&url))
-                .child(label)
-        };
-        let note = |text: &'static str| div().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(text);
-        let status_of = |p: Provider| self.forge_status.iter().find(|s| s.provider == p);
-        let actions = |provider: Provider, connected: bool| {
+        match section {
+            SettingsSection::Jira => match (&self.jira, &self.me, &self.jira_error) {
+                (Some(_), Some(_), _) => GREEN,
+                (Some(_), None, Some(_)) => RED,
+                (Some(_), None, None) => YELLOW,
+                (None, ..) => TEXT_FAINT,
+            },
+            SettingsSection::BitbucketCloud => forge(Provider::BitbucketCloud),
+            SettingsSection::BitbucketServer => forge(Provider::BitbucketServer),
+            SettingsSection::GitHub => forge(Provider::GitHub),
+            SettingsSection::Projects => GREEN,
+        }
+    }
+
+    pub(crate) fn render_settings_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .child(ui::header().child(div().font_semibold().child("Settings")))
+            .child(
+                v_flex().px_2().child(ui::category("Connections")).children(SettingsSection::ALL.map(|section| {
+                    ui::channel(SharedString::from(section.label()), self.settings_section == section)
+                        .child(Icon::new(section.icon()).small())
+                        .child(div().flex_1().child(section.label()))
+                        .child(ui::dot(self.section_hex(section), 8.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.settings_section = section;
+                            cx.notify();
+                        }))
+                })),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn render_settings_main(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let section = self.settings_section;
+        let field = |label: &'static str, input: &Entity<InputState>| v_flex().gap_2().child(ui::label(label)).child(Input::new(input));
+        let save_row = |provider: Option<Provider>, connected: bool, status: AnyElement| {
             h_flex()
-                .gap_2()
+                .gap_3()
+                .pt_2()
                 .child(
-                    Button::new(SharedString::from(format!("save-{provider:?}")))
+                    Button::new("save-section")
                         .primary()
                         .label("Save & connect")
-                        .on_click(cx.listener(move |this, _, window, cx| this.save_forge(provider, window, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| match provider {
+                            Some(p) => this.save_forge(p, window, cx),
+                            None => this.save_jira(window, cx),
+                        })),
                 )
                 .when(connected, |el| {
-                    el.child(
-                        Button::new(SharedString::from(format!("disconnect-{provider:?}")))
-                            .ghost()
-                            .label("Disconnect")
-                            .on_click(cx.listener(move |this, _, _, cx| this.disconnect_forge(provider, cx))),
-                    )
+                    el.child(Button::new("disconnect-section").ghost().label("Disconnect").on_click(cx.listener(move |this, _, _, cx| {
+                        match provider {
+                            Some(p) => this.disconnect_forge(p, cx),
+                            None => this.disconnect_jira(cx),
+                        }
+                    })))
                 })
                 .child(div().flex_1())
-                .child(status_line(status_of(provider)))
+                .child(status)
         };
 
-        let jira_status = match (&self.jira, &self.me, &self.jira_error) {
-            (Some(_), Some(me), _) => (theme::SUCCESS, format!("Connected as {}", me.name)),
-            (Some(_), None, Some(err)) => (theme::ERROR, err.to_string()),
-            (Some(_), None, None) => (TEXT_MUTED, "Connecting…".to_string()),
-            (None, ..) => (TEXT_MUTED, "Not connected".to_string()),
-        };
-
-        let jira = v_flex()
-            .gap_3()
-            .child(section("Jira Cloud", IconName::Ticket, cx))
-            .child(note("Tickets, transitions, comments and the PRs Jira links to a ticket. Tokens are stored in the system keychain, never in a file."))
-            .child(field("Site", &self.settings.site))
-            .child(field("Email", &self.settings.email))
-            .child(field("API token", &self.settings.token))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .text_size(px(13.))
-                    .text_color(c(TEXT_MUTED))
-                    .when(self.config.jira.is_some(), |el| el.child("Leave empty to keep the saved token ·"))
-                    .child(link("jira-token", "Create a token", ATLASSIAN_TOKENS.into())),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("save-jira")
-                            .primary()
-                            .label("Save & connect")
-                            .on_click(cx.listener(|this, _, window, cx| this.save_jira(window, cx))),
-                    )
-                    .when(self.config.jira.is_some(), |el| {
-                        el.child(
-                            Button::new("disconnect-jira")
-                                .ghost()
-                                .label("Disconnect")
-                                .on_click(cx.listener(|this, _, _, cx| this.disconnect_jira(cx))),
-                        )
-                    })
-                    .child(div().flex_1())
+        let form = match section {
+            SettingsSection::Jira => {
+                let (hex, text) = match (&self.jira, &self.me, &self.jira_error) {
+                    (Some(_), Some(me), _) => (GREEN, format!("Connected as {}", me.name)),
+                    (Some(_), None, Some(err)) => (RED, err.to_string()),
+                    (Some(_), None, None) => (YELLOW, "Connecting…".to_string()),
+                    (None, ..) => (TEXT_FAINT, "Not connected".to_string()),
+                };
+                v_flex()
+                    .gap_5()
+                    .child(ui::muted("Tickets, transitions, comments, and the branches, commits and pull requests Jira links to a ticket."))
+                    .child(field("Site", &self.settings.site))
+                    .child(field("Email", &self.settings.email))
+                    .child(field("API token", &self.settings.token))
                     .child(
                         h_flex()
-                            .gap_2()
-                            .text_size(px(14.))
-                            .text_color(c(jira_status.0))
-                            .child(div().size(px(8.)).rounded_full().bg(c(jira_status.0)))
-                            .child(jira_status.1),
-                    ),
-            );
-
-        let cloud = v_flex()
-            .gap_3()
-            .child(section("Bitbucket Cloud", IconName::GitPullRequest, cx))
-            .child(note("Use an Atlassian API token with scopes: choose Bitbucket and grant read:pullrequest, read:repository and read:user. App passwords no longer work."))
-            .child(field("Login", &self.settings.cloud_login))
-            .child(field("API token", &self.settings.cloud_token))
-            .child(link("cloud-token", "Create a token with scopes", ATLASSIAN_TOKENS.into()))
-            .child(actions(Provider::BitbucketCloud, self.config.bitbucket_cloud_login.is_some()));
-
-        let detected = self.detected_server().filter(|d| Some(d) != self.config.bitbucket_server_url.as_ref());
-        let server_url = self.config.bitbucket_server_url.clone().or_else(|| self.detected_server());
-        let server = v_flex()
-            .gap_3()
-            .child(section("Bitbucket Server / Data Center", IconName::Server, cx))
-            .child(note("Use an HTTP access token with project and repository read permission."))
-            .child(field("Server URL", &self.settings.server_url))
-            .when_some(detected, |el, host| {
-                let fill = host.clone();
-                el.child(
-                    h_flex().gap_1().text_size(px(13.)).text_color(c(TEXT_MUTED)).child("Found in your remotes:").child(
-                        div()
-                            .id("use-detected-server")
-                            .text_color(c(PRIMARY))
-                            .cursor_pointer()
-                            .hover(|d| d.underline())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let fill = fill.clone();
-                                this.settings.server_url.update(cx, |i, cx| i.set_value(fill, window, cx));
-                            }))
-                            .child(host),
-                    ),
-                )
-            })
-            .child(field("HTTP access token", &self.settings.server_token))
-            .when_some(server_url, |el, url| {
-                el.child(link("server-token", "Create a token", format!("{url}/plugins/servlet/access-tokens/manage")))
-            })
-            .child(actions(Provider::BitbucketServer, self.config.bitbucket_server_url.is_some()));
-
-        let github = v_flex()
-            .gap_3()
-            .child(section("GitHub", IconName::Github, cx))
-            .child(
-                h_flex()
-                    .id("toggle-gh")
-                    .gap_2()
-                    .cursor_pointer()
-                    .text_size(px(14.))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_gh(cx)))
-                    .child(
-                        div()
-                            .size(px(16.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(c(PRIMARY))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(self.config.github_use_gh, |el| {
-                                el.bg(c(PRIMARY)).child(Icon::new(IconName::Check).xsmall().text_color(c(theme::CARD)))
-                            }),
+                            .gap_1()
+                            .when(self.config.jira.is_some(), |el| el.child(ui::faint("Leave empty to keep the saved token ·")))
+                            .child(ui::link("jira-token", "Create a token", ATLASSIAN_TOKENS.into())),
                     )
-                    .child("Use the GitHub CLI login (gh auth token) when no token is saved"),
-            )
-            .child(field("Personal access token", &self.settings.github_token))
-            .child(link("github-token", "Create a token", GITHUB_TOKENS.into()))
-            .child(actions(Provider::GitHub, load_secret(secret::GITHUB).is_some() || self.config.github_use_gh));
-
-        let projects = v_flex()
-            .gap_2()
-            .child(section("Projects", IconName::FolderGit2, cx))
-            .child(note("Scanned folders"))
-            .children(self.roots.iter().map(|r| ui::faint(r.display().to_string())));
-
-        ui::card().size_full().child(ui::card_header(IconName::Settings, "Settings", div())).child(
-            v_flex().id("settings").flex_1().min_h_0().overflow_y_scroll().items_center().p_6().child(
+                    .child(save_row(
+                        None,
+                        self.config.jira.is_some(),
+                        h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text).into_any_element(),
+                    ))
+            }
+            SettingsSection::BitbucketCloud => v_flex()
+                .gap_5()
+                .child(ui::muted("Use an Atlassian API token with scopes: choose Bitbucket and grant read:pullrequest, write:pullrequest, read:repository and read:user. App passwords no longer work."))
+                .child(field("Login", &self.settings.cloud_login))
+                .child(field("API token", &self.settings.cloud_token))
+                .child(ui::link("cloud-token", "Create a token with scopes", ATLASSIAN_TOKENS.into()))
+                .child(save_row(
+                    Some(Provider::BitbucketCloud),
+                    self.config.bitbucket_cloud_login.is_some(),
+                    status_line(self.forge_status.iter().find(|s| s.provider == Provider::BitbucketCloud)).into_any_element(),
+                )),
+            SettingsSection::BitbucketServer => {
+                let detected = self.detected_server().filter(|d| Some(d) != self.config.bitbucket_server_url.as_ref());
+                let token_page = self.config.bitbucket_server_url.clone().or_else(|| self.detected_server());
                 v_flex()
-                    .w(px(600.))
-                    .gap_8()
-                    .child(jira.flex_shrink_0())
-                    .child(cloud.flex_shrink_0())
-                    .child(server.flex_shrink_0())
-                    .child(github.flex_shrink_0())
-                    .child(projects.flex_shrink_0()),
-            ),
-        )
+                    .gap_5()
+                    .child(ui::muted("Use an HTTP access token with project and repository write permission (write lets Ultira open pull requests)."))
+                    .child(field("Server URL", &self.settings.server_url))
+                    .when_some(detected, |el, host| {
+                        let fill = host.clone();
+                        el.child(
+                            h_flex().gap_1().child(ui::faint("Found in your remotes:")).child(
+                                div()
+                                    .id("use-detected-server")
+                                    .text_size(px(14.))
+                                    .text_color(c(crate::theme::LINK))
+                                    .cursor_pointer()
+                                    .hover(|d| d.underline())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let fill = fill.clone();
+                                        this.settings.server_url.update(cx, |i, cx| i.set_value(fill, window, cx));
+                                    }))
+                                    .child(host),
+                            ),
+                        )
+                    })
+                    .child(field("HTTP access token", &self.settings.server_token))
+                    .when_some(token_page, |el, url| el.child(ui::link("server-token", "Create a token", format!("{url}/plugins/servlet/access-tokens/manage"))))
+                    .child(save_row(
+                        Some(Provider::BitbucketServer),
+                        self.config.bitbucket_server_url.is_some(),
+                        status_line(self.forge_status.iter().find(|s| s.provider == Provider::BitbucketServer)).into_any_element(),
+                    ))
+            }
+            SettingsSection::GitHub => v_flex()
+                .gap_5()
+                .child(
+                    h_flex()
+                        .id("toggle-gh")
+                        .gap_3()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_gh(cx)))
+                        .child(
+                            div()
+                                .w(px(40.))
+                                .h(px(24.))
+                                .rounded_full()
+                                .p(px(3.))
+                                .bg(if self.config.github_use_gh { c(GREEN) } else { c(0x4e5058) })
+                                .flex()
+                                .when(self.config.github_use_gh, |el| el.justify_end())
+                                .child(div().size(px(18.)).rounded_full().bg(c(TEXT))),
+                        )
+                        .child(
+                            v_flex()
+                                .child(div().text_size(px(15.)).font_medium().child("Use the GitHub CLI login"))
+                                .child(ui::faint("Reuses `gh auth token` when no token is saved below.")),
+                        ),
+                )
+                .child(field("Personal access token", &self.settings.github_token))
+                .child(ui::link("github-token", "Create a token", GITHUB_TOKENS.into()))
+                .child(save_row(
+                    Some(Provider::GitHub),
+                    load_secret(secret::GITHUB).is_some() || self.config.github_use_gh,
+                    status_line(self.forge_status.iter().find(|s| s.provider == Provider::GitHub)).into_any_element(),
+                )),
+            SettingsSection::Projects => v_flex()
+                .gap_3()
+                .child(ui::muted("Ultira scans these folders for git repositories (three levels deep)."))
+                .child(ui::label("Scanned folders"))
+                .children(self.roots.iter().map(|r| {
+                    h_flex()
+                        .h(px(36.))
+                        .px_3()
+                        .gap_2()
+                        .rounded(px(6.))
+                        .bg(c(crate::theme::SURFACE))
+                        .child(Icon::new(IconName::Folder).small().text_color(c(TEXT_FAINT)))
+                        .child(div().text_size(px(14.)).child(r.display().to_string()))
+                }))
+                .child(ui::faint(format!("{} projects · {} IDEs installed", self.projects.len(), self.catalog.installed.len()))),
+        };
+
+        v_flex()
+            .size_full()
+            .child(ui::header().child(Icon::new(section.icon()).small().text_color(c(TEXT_FAINT))).child(div().font_semibold().child(section.label())))
+            .child(
+                ui::main_column("settings-page").child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .max_w(px(660.))
+                        .px_10()
+                        .py_8()
+                        .gap_6()
+                        .child(div().text_size(px(22.)).font_bold().child(section.label()))
+                        .child(div().h(px(1.)).bg(c(BORDER)))
+                        .child(form),
+                ),
+            )
+            .into_any_element()
     }
 }

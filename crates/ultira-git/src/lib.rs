@@ -199,6 +199,23 @@ pub fn checkout_branch(repo: &Path, branch: &str) -> Result<Checkout> {
     Ok(Checkout::NewWorktree(path))
 }
 
+/// The upstream (`origin/x`) of a local branch, if it tracks one.
+pub fn upstream(repo: &Path, branch: &str) -> Option<String> {
+    git(repo, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{upstream}}")]).ok().map(|s| s.trim().to_string())
+}
+
+/// Commits on `branch` that its upstream doesn't have yet (`None` without upstream).
+pub fn unpushed(repo: &Path, branch: &str) -> Option<usize> {
+    upstream(repo, branch)?;
+    let out = git(repo, &["rev-list", "--count", &format!("{branch}@{{upstream}}..{branch}")]).ok()?;
+    out.trim().parse().ok()
+}
+
+/// Pushes `branch` to `origin` and sets it as upstream. Uses the user's SSH agent / credential helper.
+pub fn push(repo: &Path, branch: &str) -> Result<()> {
+    git(repo, &["push", "--set-upstream", "origin", branch]).map(|_| ())
+}
+
 pub fn worktree_path(repo: &Path, branch: &str) -> PathBuf {
     let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     repo.with_file_name(format!("{name}.worktrees")).join(branch.replace('/', "-"))
@@ -268,6 +285,20 @@ mod tests {
         assert!(branch_mentions("feature/ABC-12-x", "ABC-12"));
         assert!(!branch_mentions("ABC-123", "ABC-12"));
         assert!(!branch_mentions("XABC-12", "ABC-12"));
+    }
+
+    #[test]
+    fn pushes_to_origin_and_tracks_upstream() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["switch", "-q", "-c", "ABC-1"]);
+        assert_eq!(upstream(&repo, "ABC-1"), None);
+        assert_eq!(unpushed(&repo, "ABC-1"), None);
+        push(&repo, "ABC-1").unwrap();
+        assert_eq!(upstream(&repo, "ABC-1").as_deref(), Some("origin/ABC-1"));
+        assert_eq!(unpushed(&repo, "ABC-1"), Some(0));
     }
 
     #[test]

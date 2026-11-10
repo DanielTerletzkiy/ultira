@@ -6,6 +6,7 @@ use gpui_kit::*;
 #[derive(Default)]
 pub struct Screenshot {
     frames_after_load: u32,
+    pub dialog_opened: bool,
 }
 
 impl Screenshot {
@@ -41,11 +42,13 @@ impl Screenshot {
 
 /// `ULTIRA_VIEW=projects|tickets|settings` picks the view; `ULTIRA_DEMO_ISSUE=<issue.json>` fills the
 /// Tickets view from a raw Jira response instead of the network; `ULTIRA_CONTEXT=1` pins it.
-pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Context<crate::hub::Hub>) {
+pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, _: &mut Context<crate::hub::Hub>) {
     use crate::hub::View;
     hub.view = match std::env::var("ULTIRA_VIEW").as_deref() {
         Ok("tickets") => View::Tickets,
         Ok("settings") => View::Settings,
+        Ok("prs") => View::PullRequests,
+        Ok("projects") => View::Projects,
         _ => hub.view,
     };
     let Ok(path) = std::env::var("ULTIRA_DEMO_ISSUE") else { return };
@@ -89,7 +92,41 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Context<crate::hub::Hub>) {
     if std::env::var("ULTIRA_CONTEXT").is_ok() {
         hub.context = Some(issue.summary.clone());
     }
+    if std::env::var("ULTIRA_SERVER").is_ok() {
+        hub.branch_tab = crate::hub::BranchTab::Server;
+    }
+    hub.remote_branches = demo_branches(&issue.summary.key);
+    hub.commits = hub.remote_branches.iter().filter_map(|b| b.last_commit.clone()).collect();
     hub.issue = Some(issue);
+}
+
+fn demo_branches(key: &str) -> Vec<ultira_forge::dev_status::RemoteBranch> {
+    use ultira_forge::dev_status::{Commit, RemoteBranch};
+    let commit = |id: &str, message: &str, merge: bool, ts: &str| Commit {
+        id: id.into(),
+        message: message.into(),
+        author: "Daniel Terletzkiy".into(),
+        timestamp: ts.into(),
+        url: "https://bitbucket.org/check24/check24-registry/commits".into(),
+        merge,
+        repo: "check24/check24-registry".into(),
+    };
+    vec![
+        RemoteBranch {
+            name: format!("{key}-registry-mapping"),
+            repo: "check24/check24-registry".into(),
+            url: "https://bitbucket.org/check24/check24-registry/branch".into(),
+            create_pr_url: None,
+            last_commit: Some(commit("a1b2c3d4e5", &format!("{key} add owner mapping for VUFRAOIT"), false, "2025-11-12T09:30:00+01:00")),
+        },
+        RemoteBranch {
+            name: format!("{key}-schema"),
+            repo: "check24/check24-registry".into(),
+            url: "https://bitbucket.org/check24/check24-registry/branch".into(),
+            create_pr_url: Some("https://bitbucket.org/check24/check24-registry/pull-requests/new".into()),
+            last_commit: Some(commit("9f8e7d6c5b", "Merge pull request #98 from schema", true, "2025-11-10T14:00:00+01:00")),
+        },
+    ]
 }
 
 fn demo_prs(key: &str) -> ultira_forge::Found {

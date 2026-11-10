@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{PrState, Provider, PullRequest, Query, RepoRef};
+use crate::{NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef};
 
 const API: &str = "https://api.github.com";
 
@@ -34,6 +34,32 @@ impl GitHub {
         let url = format!("{API}/search/issues?q={}&per_page=50&sort=updated", encode(q));
         let page = http::get(&self.agent, &url, &self.auth)?;
         Ok(page["items"].as_array().into_iter().flatten().filter_map(parse_item).collect())
+    }
+
+    pub fn create(&self, repo: &RepoRef, pr: &NewPullRequest) -> Result<PullRequest> {
+        let body = serde_json::json!({
+            "title": pr.title,
+            "body": pr.description,
+            "head": pr.source_branch,
+            "base": pr.target_branch,
+            "draft": pr.draft,
+        });
+        let url = format!("{API}/repos/{}/{}/pulls", repo.owner, repo.name);
+        let v = http::post(&self.agent, &url, &self.auth, &body)?;
+        Ok(PullRequest {
+            provider: Provider::GitHub,
+            repo: repo.full_name(),
+            number: v["number"].as_u64().context("no number in response")?,
+            title: v["title"].as_str().unwrap_or_default().into(),
+            state: if pr.draft { PrState::Draft } else { PrState::Open },
+            author: v["user"]["login"].as_str().unwrap_or_default().into(),
+            source_branch: Some(pr.source_branch.clone()),
+            target_branch: Some(pr.target_branch.clone()),
+            url: v["html_url"].as_str().context("no url in response")?.into(),
+            updated: v["updated_at"].as_str().unwrap_or_default().into(),
+            reviewers: Vec::new(),
+            comments: Some(0),
+        })
     }
 
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {

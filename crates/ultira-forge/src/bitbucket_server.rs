@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, parallel};
+use crate::{NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, parallel};
 
 pub struct BitbucketServer {
     /// `https://bitbucket.example.com`, without trailing slash.
@@ -36,6 +36,24 @@ impl BitbucketServer {
         // The dashboard needs a valid user token, so it doubles as an auth check.
         self.get("/rest/api/latest/dashboard/pull-requests?limit=1")?;
         Ok("connected".into())
+    }
+
+    pub fn create(&self, repo: &RepoRef, pr: &NewPullRequest) -> Result<PullRequest> {
+        let body = serde_json::json!({
+            "title": pr.title,
+            "description": pr.description,
+            "draft": pr.draft,
+            "fromRef": { "id": format!("refs/heads/{}", pr.source_branch) },
+            "toRef": { "id": format!("refs/heads/{}", pr.target_branch) },
+        });
+        let url = format!(
+            "{}/rest/api/latest/projects/{}/repos/{}/pull-requests",
+            self.base,
+            encode(&repo.owner),
+            encode(&repo.name)
+        );
+        parse_pr(&http::post(&self.agent, &url, &self.auth, &body)?)
+            .ok_or_else(|| anyhow::anyhow!("unexpected response to create pull request"))
     }
 
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {

@@ -36,7 +36,16 @@ hub for all your local projects, wired into Jira and Bitbucket. Rust + [GPUI](ht
   remotes) and GitHub (reuses `gh auth token`, or a personal access token). All tokens live in the keychain.
 - Repositories are taken from the scanned projects' `origin` remotes (scp, ssh, https and `/scm/` forms).
 
-Next: the Server tab in Branches & Commits (remote branches and commits per ticket), creating PRs from a ticket branch.
+## Milestone 3: Discord look, Server tab, creating PRs
+
+- **Discord-style UI**: server rail (Tickets, Projects, Pull Requests, Settings), channel-style sidebars, the ticket as
+  a channel page (description and comments as messages, comment box at the bottom), a member-list-style details panel,
+  and the user panel with your Jira presence.
+- **Branches: Local / Server** in the ticket panel. Server lists the branches and commits Jira links to the ticket.
+- **Create pull request** from any ticket branch (ticket panel, Projects → branches): pushes the branch if needed, then
+  opens the PR on Bitbucket Cloud, Bitbucket Server or GitHub. "Open in browser" uses the provider's own form instead.
+  Creating PRs needs write scope: `write:pullrequest` for Bitbucket Cloud, write permission on the HTTP access token.
+- **Pull Requests view**: Opened by me / Waiting for my review / the ticket's PRs, with provider status.
 
 ## Run
 
@@ -51,6 +60,7 @@ Render the window to a PNG without a display permission (dev aid). `ULTIRA_VIEW=
 
 ```bash
 ULTIRA_SCREENSHOT=/tmp/ultira.png ULTIRA_SIZE=1500x920 ULTIRA_VIEW=tickets \
+  ULTIRA_SERVER=1 ULTIRA_DIALOG=1 \
   ULTIRA_DEMO_ISSUE=crates/ultira-atlassian/tests/fixtures/issue.json \
   cargo run -p ultira-app --features screenshot
 ```

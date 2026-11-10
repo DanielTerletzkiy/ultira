@@ -26,6 +26,16 @@ pub fn get(agent: &ureq::Agent, url: &str, auth: &str) -> Result<Value> {
     read(response)
 }
 
+pub fn post(agent: &ureq::Agent, url: &str, auth: &str, body: &Value) -> Result<Value> {
+    let response = agent
+        .post(url)
+        .header("Authorization", auth)
+        .header("Accept", "application/json")
+        .header("User-Agent", "ultira")
+        .send_json(body)?;
+    read(response)
+}
+
 fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     let code = response.status().as_u16();
     let text = response.body_mut().read_to_string().unwrap_or_default();

@@ -95,6 +95,16 @@ pub fn mentions_key(text: &str, key: &str) -> bool {
     })
 }
 
+/// A pull request to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewPullRequest {
+    pub title: String,
+    pub description: String,
+    pub source_branch: String,
+    pub target_branch: String,
+    pub draft: bool,
+}
+
 /// What a lookup asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Query {
@@ -139,6 +149,24 @@ pub struct Forges {
 impl Forges {
     pub fn is_empty(&self) -> bool {
         self.bitbucket_cloud.is_none() && self.bitbucket_server.is_none() && self.github.is_none()
+    }
+
+    /// Opens a pull request in `repo` with whichever provider hosts it.
+    pub fn create(&self, repo: &RepoRef, pr: &NewPullRequest) -> anyhow::Result<PullRequest> {
+        match repo.provider {
+            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.create(repo, pr)),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.create(repo, pr)),
+            Provider::GitHub => self.github.as_ref().map(|c| c.create(repo, pr)),
+        }
+        .unwrap_or_else(|| anyhow::bail!("{} is not connected — connect it in Settings", repo.provider.label()))
+    }
+
+    pub fn supports(&self, provider: Provider) -> bool {
+        match provider {
+            Provider::BitbucketCloud => self.bitbucket_cloud.is_some(),
+            Provider::BitbucketServer => self.bitbucket_server.is_some(),
+            Provider::GitHub => self.github.is_some(),
+        }
     }
 
     /// Runs `query` against every provider in parallel. `repos` are the local projects' remotes;

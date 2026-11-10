@@ -1,9 +1,12 @@
 mod adf_view;
+mod details;
+mod dialog;
 mod hub;
 mod projects;
 mod pulls;
 mod scan;
 mod settings;
+mod shell;
 mod theme;
 mod tickets;
 mod ui;
