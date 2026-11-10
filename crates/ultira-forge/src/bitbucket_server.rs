@@ -97,6 +97,9 @@ impl BitbucketServer {
             Query::Reviewing => {
                 Ok(parse_page(&self.get("/rest/api/latest/dashboard/pull-requests?role=REVIEWER&state=OPEN&limit=50")?))
             }
+            Query::MineFor(_) => {
+                Ok(parse_page(&self.get("/rest/api/latest/dashboard/pull-requests?role=AUTHOR&state=ALL&order=NEWEST&limit=100")?))
+            }
             Query::Issue(key) => parallel(repos, |repo| {
                 let path = format!(
                     "/rest/api/latest/projects/{}/repos/{}/pull-requests?state=ALL&filterText={}&limit=25",

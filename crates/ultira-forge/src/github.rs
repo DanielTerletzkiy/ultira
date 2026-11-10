@@ -124,6 +124,7 @@ impl GitHub {
                 }
                 Ok(prs)
             }
+            Query::MineFor(key) => self.search(&format!("is:pr author:@me \"{key}\"")),
             Query::Issue(key) => {
                 // Search only the owners of local GitHub projects; the whole of GitHub is noise.
                 let mut owners: Vec<&str> = repos.iter().map(|r| r.owner.as_str()).collect();

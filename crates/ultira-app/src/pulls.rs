@@ -185,13 +185,18 @@ impl Hub {
         }
         let forges = self.forges.clone();
         let repos = self.repos(Some(&key));
+        let all_repos = self.repos(None);
         let request = key.clone();
         self.prs_request = request.clone();
         self.prs_loading = true;
         self.background(
             cx,
             move || {
-                let mut found = forges.find(&Query::Issue(key), &repos);
+                let mut found = forges.find(&Query::Issue(key.clone()), &repos);
+                // Merged PRs lose their branch, and with it the repo above; find yours regardless.
+                let mine = forges.find(&Query::MineFor(key), &all_repos);
+                found.merge(mine.pull_requests);
+                found.errors.extend(mine.errors);
                 if let Some(jira) = jira {
                     for app in dev_status::APPLICATION_TYPES {
                         if let Ok(response) = jira.get_json(&dev_status::path(&id, app)) {

@@ -58,15 +58,18 @@ impl BitbucketCloud {
         let (uuid, _) = self.me()?;
         match query {
             // The account-wide /pullrequests/{user} endpoint is gone (404); ask each workspace instead.
-            Query::Mine => {
-                let mut workspaces: Vec<String> = repos.iter().map(|r| r.owner.clone()).collect();
-                workspaces.sort();
-                workspaces.dedup();
-                parallel(&workspaces, |ws| {
-                    let url = format!("{API}/workspaces/{ws}/pullrequests/{}?state=OPEN&pagelen=50&fields={FIELDS}", encode(&uuid));
-                    self.all_pages(url)
-                })
-            }
+            Query::Mine => parallel(&workspaces(repos), |ws| {
+                let url = format!("{API}/workspaces/{ws}/pullrequests/{}?state=OPEN&pagelen=50&fields={FIELDS}", encode(&uuid));
+                self.all_pages(url, 10)
+            }),
+            // Newest first; a ticket's PRs are recent, so a couple of pages is plenty.
+            Query::MineFor(_) => parallel(&workspaces(repos), |ws| {
+                let url = format!(
+                    "{API}/workspaces/{ws}/pullrequests/{}?state=OPEN&state=MERGED&state=DECLINED&sort=-updated_on&pagelen=50&fields={FIELDS}",
+                    encode(&uuid)
+                );
+                self.all_pages(url, 2)
+            }),
             Query::Reviewing => parallel(repos, |repo| {
                 let q = format!("state=\"OPEN\" AND reviewers.uuid=\"{uuid}\"");
                 self.repo_prs(repo, &q, "&state=OPEN")
@@ -119,9 +122,9 @@ impl BitbucketCloud {
     }
 
     /// Follows `next` links (capped) so long lists aren't cut at one page.
-    fn all_pages(&self, mut url: String) -> Result<Vec<PullRequest>> {
+    fn all_pages(&self, mut url: String, max_pages: usize) -> Result<Vec<PullRequest>> {
         let mut prs = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..max_pages {
             let page = self.get(&url)?;
             prs.extend(parse_page(&page));
             match page["next"].as_str() {
@@ -190,6 +193,15 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         tasks: None,
         build: None,
     })
+}
+
+
+/// Distinct workspaces of `repos`.
+fn workspaces(repos: &[RepoRef]) -> Vec<String> {
+    let mut workspaces: Vec<String> = repos.iter().map(|r| r.owner.clone()).collect();
+    workspaces.sort();
+    workspaces.dedup();
+    workspaces
 }
 
 #[cfg(test)]

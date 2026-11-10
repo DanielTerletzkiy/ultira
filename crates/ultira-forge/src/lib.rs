@@ -180,6 +180,9 @@ pub enum Query {
     Reviewing,
     /// PRs (any state) for a ticket, searched in the given repositories.
     Issue(String),
+    /// PRs you authored (any state) for a ticket, searched account- or workspace-wide, so merged
+    /// PRs are found after their branch is gone.
+    MineFor(String),
 }
 
 /// Result of a fan-out: whatever succeeded, plus one message per provider that failed.
@@ -307,7 +310,7 @@ impl Forges {
                 }
             }
         });
-        if let Query::Issue(key) = query {
+        if let Query::Issue(key) | Query::MineFor(key) = query {
             found.pull_requests.retain(|pr| pr.mentions(key));
         }
         found.sort();
