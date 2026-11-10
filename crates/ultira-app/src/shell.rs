@@ -429,7 +429,6 @@ impl Render for Hub {
 
         self.record_page();
         self.refocus_on_page_change(window, cx);
-        self.sync_status_select(window, cx);
         let page = match self.view {
             View::Home => self.render_home_page(cx),
             View::Tickets if self.ticket_open && self.current_issue().is_some() => self.render_ticket_page(cx),

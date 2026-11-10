@@ -33,6 +33,7 @@ actions!(
         OpenInBrowser,
         StartAgent,
         FocusComment,
+        ChangeStatus,
         OpenInIde,
         TabReview,
         TabMine,
@@ -103,6 +104,7 @@ fn table() -> Vec<Shortcut> {
         s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),
         s!("a", "A", StartAgent, Scope::Pages(&["ticket"]), "Start an agent on this ticket"),
         s!("c", "C", FocusComment, Scope::Pages(&["ticket"]), "Write a comment"),
+        s!("s", "S", ChangeStatus, Scope::Pages(&["ticket"]), "Change the status"),
     ]
 }
 
@@ -139,13 +141,13 @@ impl Hub {
     pub(crate) fn refocus_on_page_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Overlays: note whether one is open (for the `Modal` context), and when the last one
         // closes, give focus back to the page — its fields are gone with it.
-        let combobox_open = self.status_select.as_ref().is_some_and(|s| s.state.read(cx).focus_handle(cx).contains_focused(window, cx));
-        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some();
+        let menu_open = self.status_menu.open;
+        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some() || menu_open;
         if self.dialog_was_open && !dialog_open {
             window.focus(&self.focus, cx);
         }
         self.dialog_was_open = dialog_open;
-        self.modal_open = dialog_open || combobox_open;
+        self.modal_open = dialog_open;
 
         let page = self.page_id();
         if self.focused_page == page {
@@ -200,6 +202,7 @@ impl Hub {
             }))
             .on_action(cx.listener(|this, _: &StartAgent, window, cx| this.open_agent_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &FocusComment, window, cx| this.comment.update(cx, |s, cx| s.focus(window, cx))))
+            .on_action(cx.listener(|this, _: &ChangeStatus, _, cx| this.open_status_menu(cx)))
             .on_action(cx.listener(|this, _: &OpenInIde, _, cx| {
                 if let Some(project) = this.selected_project() {
                     let (ide, path) = (project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default(), project.path.clone());

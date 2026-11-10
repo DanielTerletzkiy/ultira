@@ -77,7 +77,7 @@ pub struct Hub {
     pub(crate) issue: Option<Issue>,
     pub(crate) issue_loading: bool,
     pub(crate) transitions: Vec<Transition>,
-    pub(crate) status_select: Option<crate::status_select::StatusSelect>,
+    pub(crate) status_menu: crate::status_select::StatusMenu,
     /// The root view's focus: page shortcuts apply while it (not a text field) has focus.
     pub(crate) focus: FocusHandle,
     /// Page the focus was last placed for (see `refocus_on_page_change`).
@@ -207,7 +207,7 @@ impl Hub {
             issue: None,
             issue_loading: false,
             transitions: Vec::new(),
-            status_select: None,
+            status_menu: crate::status_select::StatusMenu::new(cx),
             focus: cx.focus_handle(),
             focused_page: "",
             shortcuts_open: false,

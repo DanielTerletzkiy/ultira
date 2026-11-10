@@ -1,6 +1,8 @@
 //! Jira Cloud REST v3 (descriptions and comments as ADF).
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -107,11 +109,16 @@ pub struct Transition {
     pub to: Status,
 }
 
+/// How long the list of archived spaces is trusted before asking again.
+const ARCHIVED_TTL: Duration = Duration::from_secs(60 * 60);
+
 /// Blocking client; call it from a background thread.
 pub struct Jira {
     site: String,
     auth: String,
     agent: ureq::Agent,
+    /// Keys of archived (or trashed) projects, and when they were fetched.
+    archived: Mutex<Option<(Instant, HashSet<String>)>>,
 }
 
 impl Jira {
@@ -122,7 +129,7 @@ impl Jira {
             .http_status_as_error(false)
             .build()
             .into();
-        Jira { site: config.site.clone(), auth: format!("Basic {credentials}"), agent }
+        Jira { site: config.site.clone(), auth: format!("Basic {credentials}"), agent, archived: Mutex::new(None) }
     }
 
     pub fn issue_url(&self, key: &str) -> String {
@@ -172,9 +179,40 @@ impl Jira {
         user(&self.get("/rest/api/3/myself")?).context("unexpected /myself response")
     }
 
+    /// Tickets matching `jql`, minus those in archived spaces (nobody works on those).
     pub fn search(&self, jql: &str, max: u32) -> Result<Vec<IssueSummary>> {
         let body = json!({ "jql": jql, "fields": LIST_FIELDS, "maxResults": max });
-        parse_search(&self.post("/rest/api/3/search/jql", &body)?)
+        let mut issues = parse_search(&self.post("/rest/api/3/search/jql", &body)?)?;
+        let archived = self.archived_projects();
+        issues.retain(|i| !archived.contains(project_key(&i.key)));
+        Ok(issues)
+    }
+
+    /// Keys of archived and trashed projects ("spaces"), cached for an hour. A failed lookup
+    /// (e.g. no permission to list them) hides nothing and is retried with the next cache miss.
+    pub fn archived_projects(&self) -> HashSet<String> {
+        let mut cache = self.archived.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, keys)) = cache.as_ref()
+            && at.elapsed() < ARCHIVED_TTL
+        {
+            return keys.clone();
+        }
+        let mut keys = HashSet::new();
+        let mut start = 0;
+        loop {
+            let Ok(page) = self.get(&format!("/rest/api/3/project/search?status=archived&status=deleted&maxResults=100&startAt={start}")) else {
+                // Try again next time rather than trusting a partial list for an hour.
+                return keys;
+            };
+            let values = page["values"].as_array().cloned().unwrap_or_default();
+            keys.extend(values.iter().filter_map(|p| p["key"].as_str().map(str::to_string)));
+            start += values.len();
+            if values.is_empty() || page["isLast"].as_bool().unwrap_or(true) {
+                break;
+            }
+        }
+        *cache = Some((Instant::now(), keys.clone()));
+        keys
     }
 
     pub fn issue(&self, key: &str) -> Result<Issue> {
@@ -203,6 +241,11 @@ impl Jira {
         self.post(&format!("/rest/api/3/issue/{key}/comment"), &json!({ "body": ultira_adf::doc_from_text(text) }))?;
         Ok(())
     }
+}
+
+/// "FFMTF" for "FFMTF-2070".
+fn project_key(issue_key: &str) -> &str {
+    issue_key.rsplit_once('-').map_or(issue_key, |(project, _)| project)
 }
 
 fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
@@ -302,6 +345,12 @@ pub fn issue_from_json(v: &Value, url: &str) -> Result<Issue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_key_is_everything_before_the_number() {
+        assert_eq!(project_key("FFMTF-2070"), "FFMTF");
+        assert_eq!(project_key("MY-PROJ-12"), "MY-PROJ");
+    }
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../tests/fixtures/issue.json")).unwrap()

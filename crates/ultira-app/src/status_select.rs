@@ -1,121 +1,255 @@
-//! The ticket's status as a combobox: the trigger looks like the status pill, the list holds the
-//! workflow transitions (searchable when there are many). Picking one runs the transition.
+//! The ticket's status as a menu: the trigger is the status pill, the popover lists where the
+//! workflow can move the ticket — grouped by category, coloured like the pill — and picking one
+//! runs the transition. Arrow keys (or j/k) and Enter work while it's open.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
-use gpui_kit::component::searchable_list::SearchableVec;
-use gpui_kit::component::{Icon, Sizable, h_flex};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::*;
+use gpui_kit::prelude::FluentBuilder as _;
+use ultira_atlassian::{StatusCategory, Transition};
 
 use crate::hub::Hub;
-use crate::theme::c;
+use crate::theme::{self, HOVER, SELECTED, TEXT, TEXT_FAINT, c};
 
-type State = ComboboxState<SearchableVec<SharedString>>;
-
-pub(crate) struct StatusSelect {
-    /// Ticket and transition labels the items were built for.
-    signature: Vec<String>,
-    /// Built with a search box (many transitions); changing that needs a new state.
-    searchable: bool,
-    pub(crate) state: Entity<State>,
-    _changes: Subscription,
+/// Open state of the status menu and its keyboard cursor.
+pub(crate) struct StatusMenu {
+    pub(crate) open: bool,
+    cursor: usize,
+    /// Focused while open, so the list gets the arrow keys.
+    focus: FocusHandle,
 }
 
-/// "Review" or "Send back → In Progress" when the transition's name isn't the target status.
-fn label(t: &ultira_atlassian::Transition) -> String {
-    if t.name.eq_ignore_ascii_case(&t.to.name) { t.to.name.clone() } else { format!("{} → {}", t.name, t.to.name) }
+impl StatusMenu {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self { open: false, cursor: 0, focus: cx.focus_handle() }
+    }
+}
+
+/// One place the ticket can go.
+#[derive(Clone)]
+struct Option_ {
+    transition: Transition,
+    hex: u32,
+}
+
+/// "Send back" when the transition's name says more than the target status ("Review" for
+/// "In Review" doesn't).
+fn via(t: &Transition) -> Option<String> {
+    (!t.to.name.to_lowercase().contains(&t.name.to_lowercase())).then(|| t.name.clone())
+}
+
+fn rank(category: StatusCategory) -> u8 {
+    match category {
+        StatusCategory::ToDo => 0,
+        StatusCategory::InProgress => 1,
+        StatusCategory::Done => 2,
+    }
+}
+
+/// The pill that opens the menu.
+#[derive(IntoElement)]
+struct StatusPill {
+    label: SharedString,
+    hex: u32,
+    open: bool,
+}
+
+impl Selectable for StatusPill {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for StatusPill {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let hex = self.hex;
+        h_flex()
+            .id("status-pill")
+            .h(px(28.))
+            .px_3()
+            .gap_1p5()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .bg(c(hex).opacity(if self.open { 0.26 } else { 0.16 }))
+            .hover(move |s| s.bg(c(hex).opacity(0.24)))
+            .text_color(c(hex))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .child(div().size(px(7.)).rounded_full().bg(c(hex)))
+            .child(self.label)
+            .child(Icon::new(IconName::ChevronDown).xsmall().when(self.open, |i| i.rotate(percentage(0.5))))
+    }
 }
 
 impl Hub {
-    /// Keeps the combobox in step with the open ticket's transitions (needs the window to build).
-    pub(crate) fn sync_status_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(issue) = self.current_issue() else {
-            self.status_select = None;
-            return;
-        };
-        let key = issue.summary.key.clone();
-        let current = issue.summary.status.name.clone();
-        let labels: Vec<String> = self.transitions.iter().filter(|t| t.to.name != current).map(label).collect();
-        let signature: Vec<String> = std::iter::once(format!("{key}|{current}")).chain(labels.iter().cloned()).collect();
-        if self.status_select.as_ref().is_some_and(|s| s.signature == signature) {
-            return;
-        }
-        let items: Vec<SharedString> = labels.iter().cloned().map(SharedString::from).collect();
-        let searchable = items.len() > 6;
-        // Update in place: replacing the entity would drop the focus it may hold (after a pick
-        // the trigger keeps focus), leaving every shortcut dead until the next click.
-        if let Some(select) = self.status_select.as_mut().filter(|s| s.searchable == searchable) {
-            select.state.update(cx, |state, cx| state.set_items(SearchableVec::new(items), window, cx));
-            select.signature = signature;
-            return;
-        }
-        let had_focus = self.status_select.as_ref().is_some_and(|s| s.state.read(cx).focus_handle(cx).contains_focused(window, cx));
-        let state = cx.new(|cx| State::new(SearchableVec::new(items), vec![], window, cx).searchable(searchable));
-        let changes = cx.subscribe(&state, |this: &mut Hub, state, event: &ComboboxEvent<SearchableVec<SharedString>>, cx| {
-            // Single choice: Change fires on pick (Confirm again on close — ignore that one).
-            let ComboboxEvent::Change(values) = event else { return };
-            let Some(picked) = values.first() else { return };
-            // The ticket open *now*, not when the list was built.
-            let key = this.current_issue().map(|i| i.summary.key.clone());
-            if let (Some(key), Some(t)) = (key, this.transitions.iter().find(|t| label(t) == picked.as_ref()).cloned()) {
-                this.run_transition(key, t.id, t.name, cx);
-            }
-            state.update(cx, |state, cx| state.clear_selection(cx));
-        });
-        self.status_select = Some(StatusSelect { signature, searchable, state, _changes: changes });
-        if had_focus {
-            window.focus(&self.focus, cx);
+    /// Where the open ticket can be moved, to-do first and done last (Jira's order within each).
+    fn status_options(&self) -> Vec<Option_> {
+        let Some(issue) = self.current_issue() else { return vec![] };
+        let current = &issue.summary.status.name;
+        let mut options: Vec<Option_> = self
+            .transitions
+            .iter()
+            .filter(|t| &t.to.name != current)
+            .map(|t| Option_ { transition: t.clone(), hex: theme::status_hex(t.to.category) })
+            .collect();
+        options.sort_by_key(|o| rank(o.transition.to.category));
+        options
+    }
+
+    /// The `S` shortcut on a ticket page.
+    pub(crate) fn open_status_menu(&mut self, cx: &mut Context<Self>) {
+        if !self.status_options().is_empty() {
+            self.set_status_menu(true, cx);
         }
     }
 
-    /// The status pill; a dropdown of transitions when the workflow allows any.
-    pub(crate) fn render_status_select(&self, status: &str, hex: u32) -> AnyElement {
-        let status: SharedString = status.to_string().into();
-        let label = status.clone();
-        let pill = move |open: bool| {
-            h_flex()
-                .h(px(28.))
-                .px_3()
-                .gap_1p5()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .bg(c(hex).opacity(0.16))
-                .text_color(c(hex))
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(div().size(px(7.)).rounded_full().bg(c(hex)))
-                .child(label.clone())
-                .child(Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown }).xsmall())
-        };
-        match &self.status_select {
-            // The signature's first entry is the ticket; the rest are the transitions.
-            // No frame of its own and only as wide as the pill (the header would stretch it).
-            Some(select) if select.signature.len() > 1 => h_flex()
-                .flex_shrink_0()
-                .child(
-                    Combobox::new(&select.state)
-                        .small()
-                        .appearance(false)
-                        .w_auto()
-                        .menu_width(px(280.))
-                        .search_placeholder("Move to…")
-                        .render_trigger(move |ctx, _, _| pill(ctx.is_open())),
-                )
-                .into_any_element(),
-            _ => crate::ui::dot_pill(status, hex).into_any_element(),
+    fn set_status_menu(&mut self, open: bool, cx: &mut Context<Self>) {
+        // Closing counts as a dialog closing: the page takes focus back (see refocus_on_page_change).
+        self.status_menu.open = open;
+        self.status_menu.cursor = 0;
+        cx.notify();
+    }
+
+    fn pick_status(&mut self, transition: Transition, cx: &mut Context<Self>) {
+        self.set_status_menu(false, cx);
+        // The ticket open *now*, not when the menu was drawn.
+        if let Some(key) = self.current_issue().map(|i| i.summary.key.clone()) {
+            self.run_transition(key, transition.id, transition.name, cx);
         }
+    }
+
+    fn status_menu_key(&mut self, key: &str, options: &[Option_], cx: &mut Context<Self>) {
+        let last = options.len().saturating_sub(1);
+        let cursor = self.status_menu.cursor.min(last);
+        match key {
+            "down" | "j" | "tab" => self.status_menu.cursor = if cursor == last { 0 } else { cursor + 1 },
+            "up" | "k" => self.status_menu.cursor = if cursor == 0 { last } else { cursor - 1 },
+            "enter" => {
+                if let Some(o) = options.get(cursor) {
+                    self.pick_status(o.transition.clone(), cx);
+                }
+                return;
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// The status pill; a menu of transitions when the workflow allows any.
+    pub(crate) fn render_status_select(&self, status: &str, hex: u32, cx: &mut Context<Self>) -> AnyElement {
+        let label: SharedString = status.to_string().into();
+        let options = self.status_options();
+        if options.is_empty() {
+            return crate::ui::dot_pill(label, hex).into_any_element();
+        }
+        let open = self.status_menu.open;
+        let cursor = self.status_menu.cursor.min(options.len() - 1);
+        let hub = cx.entity().downgrade();
+        let toggle = hub.clone();
+        let focus = self.status_menu.focus.clone();
+
+        Popover::new("status-menu")
+            .anchor(Anchor::TopRight)
+            .open(open)
+            .track_focus(&focus)
+            .on_open_change(move |open, _, cx| {
+                toggle.update(cx, |this, cx| this.set_status_menu(*open, cx)).ok();
+            })
+            .trigger(StatusPill { label, hex, open })
+            .w(px(260.))
+            .p_1()
+            .content(move |_, _, _| {
+                let keys = hub.clone();
+                let keyed = options.clone();
+                let mut list = v_flex()
+                    .id("status-options")
+                    .track_focus(&focus)
+                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                        let key = event.keystroke.key.clone();
+                        keys.update(cx, |this, cx| this.status_menu_key(&key, &keyed, cx)).ok();
+                    })
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_1p5()
+                            .pb_1()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(TEXT_FAINT))
+                            .child("MOVE TO"),
+                    );
+                for (i, o) in options.iter().enumerate() {
+                    // A hairline between categories.
+                    if i > 0 && rank(options[i - 1].transition.to.category) != rank(o.transition.to.category) {
+                        list = list.child(div().mx_2().my_1().h(px(1.)).bg(c(HOVER)));
+                    }
+                    let picker = hub.clone();
+                    let hub = hub.clone();
+                    let transition = o.transition.clone();
+                    let hex = o.hex;
+                    list = list.child(
+                        h_flex()
+                            .id(i)
+                            .h(px(32.))
+                            .px_2()
+                            .gap_2p5()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .when(i == cursor, |r| r.bg(c(SELECTED)))
+                            .hover(|r| r.bg(c(HOVER)))
+                            .child(div().flex_shrink_0().size(px(8.)).rounded_full().bg(c(hex)))
+                            .child(div().flex_1().truncate().text_size(px(13.5)).text_color(c(TEXT)).child(o.transition.to.name.clone()))
+                            .when_some(via(&o.transition), |r, via| {
+                                r.child(div().flex_shrink_0().max_w(px(110.)).truncate().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(via))
+                            })
+                            .on_mouse_move(move |_, _, cx| {
+                                hub.update(cx, |this, cx| {
+                                    if this.status_menu.cursor != i {
+                                        this.status_menu.cursor = i;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                            })
+                            .on_click({
+                                let hub = picker.clone();
+                                move |_, _, cx| {
+                                    hub.update(cx, |this, cx| this.pick_status(transition.clone(), cx)).ok();
+                                }
+                            }),
+                    );
+                }
+                list
+            })
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::label;
+    use super::{rank, via};
     use ultira_atlassian::{Status, StatusCategory, Transition};
 
+    fn t(name: &str, to: &str, category: StatusCategory) -> Transition {
+        Transition { id: "1".into(), name: name.into(), to: Status { name: to.into(), category } }
+    }
+
     #[test]
-    fn labels_name_the_target_when_it_differs() {
-        let t = |name: &str, to: &str| Transition { id: "1".into(), name: name.into(), to: Status { name: to.into(), category: StatusCategory::InProgress } };
-        assert_eq!(label(&t("Done", "Done")), "Done");
-        assert_eq!(label(&t("Send back", "In Progress")), "Send back → In Progress");
+    fn names_the_transition_only_when_it_differs() {
+        assert_eq!(via(&t("Done", "Done", StatusCategory::Done)), None);
+        assert_eq!(via(&t("Review", "In Review", StatusCategory::InProgress)), None);
+        assert_eq!(via(&t("Send back", "In Progress", StatusCategory::InProgress)).as_deref(), Some("Send back"));
+    }
+
+    #[test]
+    fn categories_run_from_to_do_to_done() {
+        assert!(rank(StatusCategory::ToDo) < rank(StatusCategory::InProgress));
+        assert!(rank(StatusCategory::InProgress) < rank(StatusCategory::Done));
     }
 }

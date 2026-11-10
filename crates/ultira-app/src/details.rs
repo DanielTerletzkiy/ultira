@@ -36,7 +36,7 @@ impl Hub {
 
         let details = ui::card()
             .flex_shrink_0()
-            .child(ui::card_header("Details", "").child(self.render_status_select(&s.status.name, theme::status_hex(s.status.category))))
+            .child(ui::card_header("Details", "").child(self.render_status_select(&s.status.name, theme::status_hex(s.status.category), cx)))
             .child(
                 v_flex()
                     .pb_3()

@@ -26,27 +26,23 @@ impl Screenshot {
             return;
         }
         self.frames_after_load += 1;
-        // `ULTIRA_KEYS="cmd-3 j j"` replays keystrokes through the real key dispatch first.
-        if self.frames_after_load == 4
-            && let Ok(keys) = std::env::var("ULTIRA_KEYS")
-        {
-            let keys: Vec<String> = keys.split_whitespace().map(str::to_string).collect();
+        // `ULTIRA_KEYS="cmd-3 j j"` replays keystrokes through the real key dispatch first, one
+        // per frame so what a key opens (a menu, a page) is there for the next one.
+        let keys: Vec<String> = std::env::var("ULTIRA_KEYS").map(|k| k.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
+        if let Some(key) = (self.frames_after_load >= 4).then(|| keys.get((self.frames_after_load - 4) as usize)).flatten().cloned() {
             window.on_next_frame(move |window, cx| {
-                for key in keys {
-                    // Dev-only, once per run: the parser wants 'static text.
-                    let key: &'static str = Box::leak(key.into_boxed_str());
-                    let stroke = Keystroke::parse(key).map_err(|e| e.to_string());
-                    match stroke {
-                        Ok(stroke) => {
-                            let handled = window.dispatch_keystroke(stroke, cx);
-                            eprintln!("key {key}: {}", if handled { "handled" } else { "not handled" });
-                        }
-                        Err(err) => eprintln!("key {key}: {err}"),
+                // Dev-only, once per run: the parser wants 'static text.
+                let key: &'static str = Box::leak(key.into_boxed_str());
+                match Keystroke::parse(key) {
+                    Ok(stroke) => {
+                        let handled = window.dispatch_keystroke(stroke, cx);
+                        eprintln!("key {key}: {}", if handled { "handled" } else { "not handled" });
                     }
+                    Err(err) => eprintln!("key {key}: {err}"),
                 }
             });
         }
-        if self.frames_after_load != 12 {
+        if self.frames_after_load != 12 + keys.len() as u32 {
             return;
         }
         match window.render_to_image() {
@@ -105,18 +101,19 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
     }
     hub.issues = std::iter::once(issue.summary.clone()).chain(others).collect();
     hub.selected_issue = Some(issue.summary.key.clone());
-    hub.transitions = vec![
-        ultira_atlassian::Transition {
-            id: "31".into(),
-            name: "Review".into(),
-            to: ultira_atlassian::Status { name: "In Review".into(), category: ultira_atlassian::StatusCategory::InProgress },
-        },
-        ultira_atlassian::Transition {
-            id: "41".into(),
-            name: "Done".into(),
-            to: ultira_atlassian::Status { name: "Done".into(), category: ultira_atlassian::StatusCategory::Done },
-        },
-    ];
+    use ultira_atlassian::StatusCategory::{Done, InProgress, ToDo};
+    hub.transitions = [
+        ("11", "Draft", "Draft", ToDo),
+        ("21", "Reject", "Rejected", Done),
+        ("31", "Backlog", "Backlog", ToDo),
+        ("41", "Selected for Development", "Selected for Development", ToDo),
+        ("51", "Send back", "In Progress", InProgress),
+        ("61", "Review", "In Review", InProgress),
+        ("71", "Done", "Done", Done),
+    ]
+    .into_iter()
+    .map(|(id, name, to, category)| ultira_atlassian::Transition { id: id.into(), name: name.into(), to: ultira_atlassian::Status { name: to.into(), category } })
+    .collect();
     hub.prs = demo_prs(&issue.summary.key);
     hub.mine = demo_prs(&issue.summary.key);
     hub.mine.pull_requests.retain(|p| p.state.is_open());
