@@ -48,6 +48,7 @@ impl GitHub {
         let v = http::post(&self.agent, &url, &self.auth, &body)?;
         Ok(PullRequest {
             provider: Provider::GitHub,
+            details: false,
             repo: repo.full_name(),
             number: v["number"].as_u64().context("no number in response")?,
             title: v["title"].as_str().unwrap_or_default().into(),
@@ -150,6 +151,7 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
     };
     Some(PullRequest {
         provider: Provider::GitHub,
+        details: false,
         repo: v["repository_url"].as_str()?.trim_start_matches("https://api.github.com/repos/").into(),
         number: v["number"].as_u64()?,
         title: v["title"].as_str().unwrap_or_default().into(),
@@ -161,7 +163,9 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
         url: v["html_url"].as_str()?.into(),
         updated: v["updated_at"].as_str().unwrap_or_default().into(),
         reviewers: Vec::new(),
-        comments: v["comments"].as_u64().map(|c| c as u32),
+        // The search API only counts issue comments; enrich adds review comments. Leave it unknown
+        // until enriched so the two never get compared.
+        comments: None,
         tasks: None,
         build: None,
     })

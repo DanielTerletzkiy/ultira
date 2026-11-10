@@ -7,8 +7,12 @@
 //!   because a lookup failed last time, isn't news;
 //! - a detail change (approvals, builds, comments) only counts when both checks actually had
 //!   that detail, so a lookup that failed once doesn't look like a change later;
-//! - every event has a stable [`Event::key`]; the [`Ledger`] remembers keys already notified,
-//!   across restarts, so nothing is ever announced twice.
+//! - your own doings aren't news: your approvals and change requests are left out, a PR you
+//!   already reviewed isn't "review requested", and comments are only counted on your own PRs;
+//! - appearances carry the item's update time in their [`Event::key`]; the [`Ledger`]
+//!   remembers keys already notified, across restarts, so the same appearance is never announced
+//!   twice while a genuinely new one (re-assigned later, review re-requested) still is. Detail
+//!   changes need no ledger: they only fire on a transition between two checks.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -32,18 +36,25 @@ pub struct PrSnapshot {
     pub url: String,
     pub state: PrState,
     pub updated: Option<DateTime<Utc>>,
+    /// Details (verdicts, tasks, build, comments) were fetched, so "none" really means none.
+    pub details: bool,
     /// Whether reviewer verdicts were known (lists without them can't tell "nobody approved").
     pub reviewers_known: bool,
     pub approvers: BTreeSet<String>,
     pub blockers: BTreeSet<String>,
     pub build: Option<BuildState>,
     pub comments: Option<u32>,
-    /// Whether it showed up in "waiting for my review".
+    /// Waiting for my review: in the review list and not reviewed by me yet.
     pub review_requested: bool,
+    /// One of my own PRs.
+    pub mine: bool,
 }
 
 impl PrSnapshot {
-    pub fn of(pr: &PullRequest, review_requested: bool) -> Self {
+    /// `me` are your names on the providers, so your own verdicts can be left out.
+    pub fn of(pr: &PullRequest, in_review_list: bool, me: &[String]) -> Self {
+        let is_me = |name: &str| me.iter().any(|m| m.eq_ignore_ascii_case(name));
+        let reviewed_by_me = pr.reviewers.iter().any(|r| is_me(&r.name) && r.review != ultira_forge::Review::Pending);
         PrSnapshot {
             id: pr.identity(),
             title: pr.title.clone(),
@@ -52,12 +63,14 @@ impl PrSnapshot {
             url: pr.url.clone(),
             state: pr.state,
             updated: parse_time(&pr.updated),
-            reviewers_known: !pr.reviewers.is_empty(),
-            approvers: pr.approvers().into_iter().map(str::to_string).collect(),
-            blockers: pr.changes_requested_by().into_iter().map(str::to_string).collect(),
+            details: pr.details,
+            reviewers_known: pr.details || !pr.reviewers.is_empty(),
+            approvers: pr.approvers().into_iter().filter(|n| !is_me(n)).map(str::to_string).collect(),
+            blockers: pr.changes_requested_by().into_iter().filter(|n| !is_me(n)).map(str::to_string).collect(),
             build: pr.build.map(|b| b.state),
             comments: pr.comments,
-            review_requested,
+            review_requested: in_review_list && !reviewed_by_me,
+            mine: !in_review_list,
         }
     }
 }
@@ -79,13 +92,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn new(taken: DateTime<Utc>, assigned: &[IssueSummary], mine: &[PullRequest], reviewing: &[PullRequest]) -> Self {
+    pub fn new(taken: DateTime<Utc>, assigned: &[IssueSummary], mine: &[PullRequest], reviewing: &[PullRequest], me: &[String]) -> Self {
         let mut prs = BTreeMap::new();
         for pr in mine {
-            prs.insert(pr.identity(), PrSnapshot::of(pr, false));
+            prs.insert(pr.identity(), PrSnapshot::of(pr, false, me));
         }
+        // Your own PR never becomes "waiting for your review", whatever a list says.
         for pr in reviewing {
-            prs.insert(pr.identity(), PrSnapshot::of(pr, true));
+            prs.entry(pr.identity()).or_insert_with(|| PrSnapshot::of(pr, true, me));
         }
         let assigned = assigned.iter().map(|i| (i.key.clone(), TicketSnapshot { summary: i.summary.clone(), updated: parse_time(&i.updated) })).collect();
         Snapshot { taken, assigned, prs }
@@ -94,7 +108,7 @@ impl Snapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    Assigned { key: String, summary: String },
+    Assigned { key: String, summary: String, updated: Option<DateTime<Utc>> },
     ReviewRequested(PrSnapshot),
     Approved { pr: PrSnapshot, by: Vec<String> },
     ChangesRequested { pr: PrSnapshot, by: Vec<String> },
@@ -106,20 +120,16 @@ pub enum Event {
 }
 
 impl Event {
-    /// Stable identity of what happened, for the [`Ledger`]. Repeatable events (a build failing
-    /// again, more comments) include what makes this occurrence distinct.
-    pub fn key(&self) -> String {
-        let at = |pr: &PrSnapshot| pr.updated.map(|t| t.timestamp().to_string()).unwrap_or_default();
+    /// Ledger key for appearances (an item showing up in a list, which can flap when lookups
+    /// fail): the item plus its update time, so a later re-assignment or re-request is new
+    /// again. Transitions (approvals, builds, merges, comments) have none: they only fire when
+    /// two consecutive checks both saw the item and its details.
+    pub fn key(&self) -> Option<String> {
+        let at = |t: Option<DateTime<Utc>>| t.map(|t| t.timestamp().to_string()).unwrap_or_default();
         match self {
-            Event::Assigned { key, .. } => format!("assigned|{key}"),
-            Event::ReviewRequested(pr) => format!("review|{}", pr.id),
-            Event::Approved { pr, by } => format!("approved|{}|{}", pr.id, by.join(",")),
-            Event::ChangesRequested { pr, by } => format!("changes|{}|{}", pr.id, by.join(",")),
-            Event::BuildFailed(pr) => format!("build-failed|{}|{}", pr.id, at(pr)),
-            Event::BuildFixed(pr) => format!("build-fixed|{}|{}", pr.id, at(pr)),
-            Event::Merged(pr) => format!("merged|{}", pr.id),
-            Event::Declined(pr) => format!("declined|{}", pr.id),
-            Event::Comments { pr, .. } => format!("comments|{}|{}", pr.id, pr.comments.unwrap_or(0)),
+            Event::Assigned { key, updated, .. } => Some(format!("assigned|{key}|{}", at(*updated))),
+            Event::ReviewRequested(pr) => Some(format!("review|{}|{}", pr.id, at(pr.updated))),
+            _ => None,
         }
     }
 }
@@ -136,7 +146,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Event> {
     let mut events = Vec::new();
     for (key, ticket) in &after.assigned {
         if !before.assigned.contains_key(key) && fresh(ticket.updated, since) {
-            events.push(Event::Assigned { key: key.clone(), summary: ticket.summary.clone() });
+            events.push(Event::Assigned { key: key.clone(), summary: ticket.summary.clone(), updated: ticket.updated });
         }
     }
     for (id, now) in &after.prs {
@@ -159,9 +169,12 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Event> {
                 events.push(Event::ChangesRequested { pr: now.clone(), by: blocked });
             }
         }
-        // Only transitions between two known build states; "unknown → failed" is a lookup gap.
+        // A build becoming red: from another state, or from "no build yet" when both checks
+        // really fetched the details ("unknown → failed" would just be a lookup gap).
+        let both_detailed = was.details && now.details;
         match (was.build, now.build) {
             (Some(prev), Some(BuildState::Failed)) if prev != BuildState::Failed => events.push(Event::BuildFailed(now.clone())),
+            (None, Some(BuildState::Failed)) if both_detailed => events.push(Event::BuildFailed(now.clone())),
             (Some(BuildState::Failed), Some(BuildState::Passed)) => events.push(Event::BuildFixed(now.clone())),
             _ => {}
         }
@@ -172,8 +185,10 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Event> {
                 _ => {}
             }
         }
+        // Comments on your own PRs only: on others' PRs most new comments are your own replies.
         if let (Some(old), Some(new)) = (was.comments, now.comments)
             && new > old
+            && now.mine
         {
             events.push(Event::Comments { pr: now.clone(), new: new - old });
         }
@@ -200,14 +215,15 @@ impl Ledger {
         Ledger { path, seen }
     }
 
-    /// Keeps the events not notified before and records them as notified.
+    /// Drops appearances already notified and records the new ones; transitions pass through.
     pub fn take_new(&mut self, events: Vec<Event>, now: DateTime<Utc>) -> Vec<Event> {
-        let fresh: Vec<Event> = events.into_iter().filter(|e| !self.seen.contains_key(&e.key())).collect();
-        if fresh.is_empty() {
+        let fresh: Vec<Event> = events.into_iter().filter(|e| e.key().is_none_or(|k| !self.seen.contains_key(&k))).collect();
+        let keys: Vec<String> = fresh.iter().filter_map(Event::key).collect();
+        if keys.is_empty() {
             return fresh;
         }
-        for event in &fresh {
-            self.seen.insert(event.key(), now.timestamp());
+        for key in keys {
+            self.seen.insert(key, now.timestamp());
         }
         let cutoff = (now - Duration::days(LEDGER_DAYS)).timestamp();
         self.seen.retain(|_, at| *at >= cutoff);
@@ -251,12 +267,14 @@ mod tests {
             url: "https://x/7".into(),
             state: PrState::Open,
             updated: Some(t(1)),
+            details: true,
             reviewers_known: true,
             approvers: BTreeSet::new(),
             blockers: BTreeSet::new(),
             build: Some(BuildState::Running),
             comments: Some(comments),
             review_requested: false,
+            mine: true,
         }
     }
 
@@ -316,6 +334,7 @@ mod tests {
     #[test]
     fn details_missing_last_time_are_not_changes() {
         let mut before_pr = pr(0);
+        before_pr.details = false;
         before_pr.reviewers_known = false;
         before_pr.build = None;
         before_pr.comments = None;
@@ -336,13 +355,59 @@ mod tests {
     }
 
     #[test]
-    fn ledger_never_repeats() {
+    fn ledger_never_repeats_an_appearance_but_allows_a_new_one() {
         let mut ledger = Ledger::default();
         let mut review = pr(0);
         review.review_requested = true;
-        let event = Event::ReviewRequested(review);
+        let event = Event::ReviewRequested(review.clone());
         assert_eq!(ledger.take_new(vec![event.clone()], t(0)).len(), 1);
-        assert!(ledger.take_new(vec![event], t(0)).is_empty());
+        assert!(ledger.take_new(vec![event], t(0)).is_empty(), "flapping list: same appearance again");
+        review.updated = Some(t(-60));
+        assert_eq!(ledger.take_new(vec![Event::ReviewRequested(review)], t(0)).len(), 1, "re-requested later");
+        // Transitions aren't ledgered: a second approval round is news again.
+        let approved = Event::Approved { pr: pr(0), by: vec!["Alex".into()] };
+        assert_eq!(ledger.take_new(vec![approved.clone()], t(0)).len(), 1);
+        assert_eq!(ledger.take_new(vec![approved], t(0)).len(), 1);
+    }
+
+    #[test]
+    fn first_red_build_after_a_push_counts_when_details_were_fetched() {
+        let mut before = pr(0);
+        before.build = None;
+        let mut now = pr(0);
+        now.build = Some(BuildState::Failed);
+        assert!(matches!(diff(&snap(t(3), vec![before], &[]), &snap(t(0), vec![now], &[]))[0], Event::BuildFailed(_)));
+    }
+
+    #[test]
+    fn my_own_review_activity_is_not_news() {
+        use ultira_forge::{Provider, PullRequest, Review, Reviewer};
+        let me = vec!["Daniel Terletzkiy".to_string()];
+        let base = PullRequest {
+            provider: Provider::BitbucketCloud,
+            details: true,
+            repo: "ws/r".into(),
+            number: 1,
+            title: "ABC-1".into(),
+            state: PrState::Open,
+            author: "Alex".into(),
+            author_avatar: None,
+            source_branch: None,
+            target_branch: None,
+            url: "https://x/1".into(),
+            updated: "2026-11-10T11:59:00Z".into(),
+            reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending, avatar: None }],
+            comments: Some(0),
+            tasks: None,
+            build: None,
+        };
+        let mut approved = base.clone();
+        approved.reviewers[0].review = Review::Approved;
+        let before = Snapshot::new(t(3), &[], &[], &[base], &me);
+        let after = Snapshot::new(t(0), &[], &[], &[approved], &me);
+        assert!(before.prs.values().all(|p| p.review_requested));
+        assert!(after.prs.values().all(|p| !p.review_requested), "already reviewed by me");
+        assert!(diff(&before, &after).is_empty(), "my own approval isn't announced");
     }
 
     #[test]

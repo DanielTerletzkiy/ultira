@@ -168,6 +168,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
     };
     Some(PullRequest {
         provider: Provider::BitbucketCloud,
+        details: false,
         repo: v["destination"]["repository"]["full_name"].as_str().unwrap_or_default().into(),
         number: v["id"].as_u64()?,
         title: v["title"].as_str().unwrap_or_default().into(),

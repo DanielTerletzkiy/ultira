@@ -71,7 +71,7 @@ fn notification(event: &Event) -> SystemNotification {
         SystemNotification { tag: link.tag().into(), title: title.into(), body: format!("{}\n{} #{}", pr.title, pr.repo, pr.number).into(), actions }
     };
     match event {
-        Event::Assigned { key, summary } => SystemNotification {
+        Event::Assigned { key, summary, .. } => SystemNotification {
             tag: Link::Ticket(key.clone()).tag().into(),
             title: format!("New ticket for you · {key}").into(),
             body: summary.clone().into(),
@@ -159,6 +159,10 @@ impl Hub {
         let forges = self.forges.clone();
         let repos = self.repos(None);
         let previous: Vec<ultira_forge::PullRequest> = self.mine.pull_requests.iter().chain(&self.reviewing.pull_requests).cloned().collect();
+        // Only what was actually waiting for review carries over (never your own PRs from `mine`).
+        let previous_reviewing: Vec<ultira_forge::PullRequest> = self.reviewing.pull_requests.clone();
+        let mut me: Vec<String> = self.me.iter().map(|u| u.name.clone()).collect();
+        me.extend(self.my_names.iter().cloned());
         if full {
             self.last_full = Some(std::time::Instant::now());
         }
@@ -170,7 +174,7 @@ impl Hub {
                 let mut reviewing = forges.find_with(&Query::Reviewing, &repos, full);
                 if !full {
                     // Keep the Bitbucket Cloud review requests from the last full scan.
-                    reviewing.merge(previous.iter().filter(|p| p.provider == ultira_forge::Provider::BitbucketCloud && p.state.is_open()).cloned());
+                    reviewing.merge(previous_reviewing.iter().filter(|p| p.provider == ultira_forge::Provider::BitbucketCloud && p.state.is_open()).cloned());
                 }
                 // Details only change when the PR does (or while a build is still running).
                 let mut stale = std::collections::BTreeSet::new();
@@ -186,21 +190,33 @@ impl Hub {
                 }
                 forges.enrich_where(&mut mine, |pr| stale.contains(&pr.identity()));
                 forges.enrich_where(&mut reviewing, |pr| stale.contains(&pr.identity()));
-                (assigned, mine, reviewing)
+                if full || me.len() <= 1 {
+                    me.extend(forges.my_names());
+                }
+                (assigned, mine, reviewing, me)
             },
-            |this, (assigned, mine, reviewing), cx| {
+            |this, (assigned, mine, reviewing, mut me), cx| {
                 // A failed lookup must not look like "everything disappeared" next time.
                 let assigned = match assigned {
                     Some(list) => list,
                     None if this.jira.is_some() => return,
                     None => Vec::new(),
                 };
-                let snapshot = Snapshot::new(chrono::Utc::now(), &assigned, &mine.pull_requests, &reviewing.pull_requests);
+                // A provider that failed would make its PRs look gone and later "new" again: keep
+                // comparing against the last complete picture until every provider answers.
+                let complete = mine.errors.is_empty() && reviewing.errors.is_empty();
+                me.sort();
+                me.dedup();
+                this.my_names = me.clone();
+                let snapshot = Snapshot::new(chrono::Utc::now(), &assigned, &mine.pull_requests, &reviewing.pull_requests, &me);
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.fetch_avatars(cx);
                 if this.jira.is_some() {
                     this.load_issues(cx);
+                }
+                if !complete && this.watch.is_some() {
+                    return;
                 }
                 if let Some(previous) = this.watch.replace(snapshot.clone()) {
                     // Record even with notifications off, so turning them on doesn't replay history.

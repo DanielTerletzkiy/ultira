@@ -164,6 +164,7 @@ fn demo_prs(key: &str) -> ultira_forge::Found {
     use ultira_forge::{PrState, Provider, PullRequest, Review, Reviewer};
     let pr = |n: u64, title: &str, state, repo: &str, provider, reviewers: Vec<(&str, Review)>, updated: &str| PullRequest {
         provider,
+        details: false,
         repo: repo.into(),
         number: n,
         title: title.into(),
@@ -206,6 +207,7 @@ fn demo_reviews() -> ultira_forge::Found {
     use ultira_forge::{PrState, Provider, PullRequest, Review, Reviewer};
     let pr = |n: u64, title: &str, repo: &str, author: &str, updated: &str| PullRequest {
         provider: Provider::BitbucketCloud,
+        details: false,
         repo: repo.into(),
         number: n,
         title: title.into(),

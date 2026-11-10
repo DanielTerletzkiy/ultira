@@ -111,6 +111,8 @@ pub struct Hub {
     pub(crate) history: crate::nav::History,
     /// Notifications already shown (persisted), so nothing is announced twice.
     pub(crate) notified: crate::watch::Ledger,
+    /// Your names on the PR providers (plus Jira's), to tell your own activity apart.
+    pub(crate) my_names: Vec<String>,
     /// Running AI agents, refreshed live (see `agents.rs`).
     pub(crate) agents: Vec<ultira_agents::Agent>,
     pub(crate) agent_sources: Arc<ultira_agents::Agents>,
@@ -219,6 +221,7 @@ impl Hub {
             git_watch: None,
             history: Default::default(),
             notified: crate::watch::Ledger::load(),
+            my_names: Vec::new(),
             agents: Vec::new(),
             agent_sources: Arc::new(ultira_agents::Agents::detect()),
             agent_watch: None,

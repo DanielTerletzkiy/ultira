@@ -116,6 +116,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
     };
     Some(PullRequest {
         provider,
+        details: false,
         repo: v["repositoryName"].as_str().unwrap_or_default().into(),
         number: number.parse().ok()?,
         title: v["name"].as_str().unwrap_or_default().into(),

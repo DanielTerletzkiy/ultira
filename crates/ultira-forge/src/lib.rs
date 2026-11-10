@@ -69,6 +69,9 @@ pub struct PullRequest {
     pub url: String,
     /// ISO 8601.
     pub updated: String,
+    /// Reviewers' verdicts, tasks, build and comments were fetched (not just list data), so an
+    /// empty value means "none", not "unknown".
+    pub details: bool,
     pub reviewers: Vec<Reviewer>,
     pub comments: Option<u32>,
     /// Open / total review tasks (Bitbucket only).
@@ -126,6 +129,7 @@ impl PullRequest {
         self.tasks = earlier.tasks;
         self.build = earlier.build;
         self.comments = earlier.comments.or(self.comments);
+        self.details = earlier.details;
     }
 
     pub fn approvers(&self) -> Vec<&str> {
@@ -245,11 +249,16 @@ impl Forges {
                 s.spawn(move || {
                     for pr in part.iter_mut() {
                         // Best effort: on failure the PR simply keeps its list data.
-                        let _ = match pr.provider {
+                        let result = match pr.provider {
                             Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.enrich(pr)),
                             Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.enrich(pr)),
                             Provider::GitHub => self.github.as_ref().map(|c| c.enrich(pr)),
                         };
+                        if matches!(result, Some(Ok(()))) {
+                            pr.details = true;
+                            // Fetched and absent means zero (Bitbucket Server omits a zero count).
+                            pr.comments = pr.comments.or(Some(0));
+                        }
                     }
                 });
             }
@@ -267,6 +276,16 @@ impl Forges {
             None
         };
         http::get_bytes(&http::agent(), url, auth)
+    }
+
+    /// How the providers name you (Bitbucket Cloud display name, GitHub login), best effort.
+    /// Bitbucket Server has no "who am I"; its display name usually matches Jira's.
+    pub fn my_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        names.extend(self.bitbucket_cloud.as_ref().and_then(|c| c.me().ok()).map(|(_, name)| name));
+        names.extend(self.github.as_ref().and_then(|g| g.me().ok()));
+        names.retain(|n| !n.is_empty());
+        names
     }
 
     pub fn supports(&self, provider: Provider) -> bool {
@@ -365,6 +384,7 @@ mod tests {
     fn pr(url: &str, state: PrState, updated: &str) -> PullRequest {
         PullRequest {
             provider: Provider::GitHub,
+            details: false,
             repo: "o/r".into(),
             number: 1,
             title: "ABC-12 fix".into(),

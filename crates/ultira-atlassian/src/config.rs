@@ -183,14 +183,33 @@ fn vault_entry() -> Result<keyring::Entry> {
     Ok(keyring::Entry::new(KEYCHAIN_SERVICE, VAULT_ACCOUNT)?)
 }
 
+/// The vault's raw JSON. On macOS it's read through Apple's `security` tool: the keychain
+/// remembers "Always Allow" per *reading app*, and for an unsigned or self-signed app that is
+/// the exact build — so every rebuild of Ultira would ask again. `/usr/bin/security` is signed by
+/// Apple and never changes, so one "Always Allow" lasts. Falls back to the keychain API.
+fn read_vault() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", VAULT_ACCOUNT, "-w"])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return String::from_utf8(out.stdout).ok().map(|s| s.trim_end_matches('\n').to_string());
+        }
+        // 44 = item not found: nothing stored yet (or only legacy items). Other failures (denied)
+        // fall through to the keychain API, which can still ask.
+        if out.status.code() == Some(44) {
+            return None;
+        }
+    }
+    vault_entry().ok()?.get_password().ok()
+}
+
 fn with_vault<R>(f: impl FnOnce(&mut Vault) -> R) -> R {
     let mut guard = VAULT.lock().unwrap_or_else(|e| e.into_inner());
     let vault = guard.get_or_insert_with(|| Vault {
-        secrets: vault_entry()
-            .ok()
-            .and_then(|e| e.get_password().ok())
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default(),
+        secrets: read_vault().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default(),
         missing: BTreeSet::new(),
     });
     f(vault)

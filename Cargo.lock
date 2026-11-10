@@ -7225,6 +7225,7 @@ dependencies = [
  "ultira-forge",
  "ultira-git",
  "ultira-ide",
+ "ultira-mcp",
 ]
 
 [[package]]
@@ -7271,6 +7272,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ultira-mcp"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "serde_json",
 ]
 
 [[package]]

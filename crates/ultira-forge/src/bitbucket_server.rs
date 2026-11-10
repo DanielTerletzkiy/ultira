@@ -136,6 +136,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         .unwrap_or_default();
     Some(PullRequest {
         provider: Provider::BitbucketServer,
+        details: false,
         repo: format!("{}/{}", repo["project"]["key"].as_str().unwrap_or_default(), repo["slug"].as_str().unwrap_or_default()),
         number: v["id"].as_u64()?,
         title: v["title"].as_str().unwrap_or_default().into(),

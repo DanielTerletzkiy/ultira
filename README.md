@@ -63,19 +63,12 @@ scripts/bundle-macos.sh            # → target/release/Ultira.app
 scripts/bundle-macos.sh --install  # also copies it to ~/Applications
 ```
 
-### Stop the keychain prompts after rebuilds
+### Keychain access
 
-Tokens live in one keychain item, so macOS asks once ("Always Allow" covers all of them). With the default
-ad-hoc signature that answer is tied to the exact build, so it is asked again after each rebuild. To make
-it stick, create a local signing certificate once:
-
-```bash
-scripts/setup-signing.sh
-```
-
-It creates the self-signed **Ultira Local Signing** certificate in your login keychain (macOS asks for your
-password once, to trust it for code signing). Then run `scripts/bundle-macos.sh --install` again and answer
-the next keychain prompt with **Always Allow** — it stays allowed across rebuilds from then on.
+Tokens live in one keychain item ("ultira" / "tokens"). Ultira reads it through Apple's
+`/usr/bin/security` tool, so macOS asks **once** ("security wants to use your confidential
+information…") — answer **Always Allow** and it stays allowed across every rebuild of Ultira,
+because the keychain remembers the reading tool, not Ultira's own (ad-hoc) signature.
 
 ## Run
 
