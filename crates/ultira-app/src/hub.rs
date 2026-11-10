@@ -106,6 +106,10 @@ pub struct Hub {
     pub(crate) watch: Option<crate::watch::Snapshot>,
     pub(crate) git_watch: Option<crate::gitwatch::GitWatch>,
     pub(crate) history: crate::nav::History,
+    /// Running AI agents, refreshed live (see `agents.rs`).
+    pub(crate) agents: Vec<ultira_agents::Agent>,
+    pub(crate) agent_sources: Arc<ultira_agents::Agents>,
+    pub(crate) agent_watch: Option<crate::agents::AgentWatch>,
     pub(crate) dirty_repos: crate::gitwatch::DirtyRepos,
     /// When the last full (expensive) background check ran.
     pub(crate) last_full: Option<std::time::Instant>,
@@ -191,6 +195,9 @@ impl Hub {
             last_full: None,
             git_watch: None,
             history: Default::default(),
+            agents: Vec::new(),
+            agent_sources: Arc::new(ultira_agents::Agents::detect()),
+            agent_watch: None,
             dirty_repos: Default::default(),
             settings,
             settings_section: SettingsSection::Jira,
@@ -205,6 +212,7 @@ impl Hub {
         }
         hub.connect_forges(cx);
         hub.start_notifications(cx);
+        hub.start_agents(cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, window, cx);
         hub
@@ -246,6 +254,9 @@ impl Hub {
             this.projects = projects;
             this.watch_projects(cx);
             this.scanning = false;
+            if crate::pulls::demo_mode() {
+                this.agents = crate::agents::demo_agents(this);
+            }
             this.set_message(format!("{} projects", this.projects.len()));
             this.apply_filter(cx);
             this.selected = selected_path

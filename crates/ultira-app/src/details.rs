@@ -89,7 +89,8 @@ impl Hub {
             })
             .children(prs.into_iter().enumerate().map(|(i, pr)| compact_pr(i, pr)));
 
-        v_flex().w(px(380.)).flex_shrink_0().gap_5().child(details).child(branches).child(pulls).into_any_element()
+        let agents = self.render_agents_panel("ticket-agent", self.agents_for_ticket(&s.key), cx);
+        v_flex().w(px(380.)).flex_shrink_0().gap_5().child(details).child(branches).child(pulls).child(agents).into_any_element()
     }
 
     /// Local checkouts of the ticket's branches, with open / create-PR actions.

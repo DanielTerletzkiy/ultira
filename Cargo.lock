@@ -7196,6 +7196,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ultira-agents"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "ultira-git",
+]
+
+[[package]]
 name = "ultira-app"
 version = "0.1.0"
 dependencies = [
@@ -7209,6 +7220,7 @@ dependencies = [
  "notify",
  "serde_json",
  "ultira-adf",
+ "ultira-agents",
  "ultira-atlassian",
  "ultira-forge",
  "ultira-git",

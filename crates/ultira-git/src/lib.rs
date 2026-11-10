@@ -221,6 +221,22 @@ pub fn worktree_path(repo: &Path, branch: &str) -> PathBuf {
     repo.with_file_name(format!("{name}.worktrees")).join(branch.replace('/', "-"))
 }
 
+/// The checked-out branch of the repository or worktree containing `path`, read straight from
+/// `HEAD` (no `git` process), so it is cheap enough to call often. `None` when detached.
+pub fn head_branch(path: &Path) -> Option<String> {
+    let dot_git = path.ancestors().map(|dir| dir.join(".git")).find(|g| g.exists())?;
+    // In a linked worktree `.git` is a file pointing at the real git dir.
+    let git_dir = if dot_git.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let target = PathBuf::from(text.strip_prefix("gitdir:")?.trim());
+        if target.is_absolute() { target } else { dot_git.parent()?.join(target) }
+    } else {
+        dot_git
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    head.trim().strip_prefix("ref: refs/heads/").map(str::to_string)
+}
+
 /// Extracts a Jira-style issue key (`ABC-123`) from a branch name.
 pub fn issue_key(branch: &str) -> Option<String> {
     let bytes = branch.as_bytes();
@@ -263,6 +279,16 @@ mod tests {
     fn sh(dir: &Path, args: &[&str]) {
         let ok = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn head_branch_in_repo_subdir_and_worktree() {
+        let (_tmp, repo) = fixture();
+        std::fs::create_dir_all(repo.join("src/deep")).unwrap();
+        let main = head_branch(&repo.join("src/deep")).unwrap();
+        sh(&repo, &["worktree", "add", "-q", "-b", "ABC-7-agent", repo.with_file_name("wt").to_str().unwrap()]);
+        assert_eq!(head_branch(&repo.with_file_name("wt")).as_deref(), Some("ABC-7-agent"));
+        assert_eq!(head_branch(&repo).as_deref(), Some(main.as_str()));
     }
 
     fn fixture() -> (tempfile::TempDir, PathBuf) {

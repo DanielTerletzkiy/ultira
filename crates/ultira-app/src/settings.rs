@@ -24,17 +24,19 @@ pub enum SettingsSection {
     GitHub,
     Projects,
     Updates,
+    Agents,
     Appearance,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 7] = [
+    pub(crate) const ALL: [SettingsSection; 8] = [
         SettingsSection::Jira,
         SettingsSection::BitbucketCloud,
         SettingsSection::BitbucketServer,
         SettingsSection::GitHub,
         SettingsSection::Projects,
         SettingsSection::Updates,
+        SettingsSection::Agents,
         SettingsSection::Appearance,
     ];
 
@@ -46,6 +48,7 @@ impl SettingsSection {
             SettingsSection::GitHub => "GitHub",
             SettingsSection::Projects => "Projects",
             SettingsSection::Updates => "Refresh & notifications",
+            SettingsSection::Agents => "AI agents",
             SettingsSection::Appearance => "Appearance",
         }
     }
@@ -58,6 +61,7 @@ impl SettingsSection {
             SettingsSection::GitHub => IconName::Github,
             SettingsSection::Projects => IconName::FolderGit2,
             SettingsSection::Updates => IconName::Bell,
+            SettingsSection::Agents => IconName::Bot,
             SettingsSection::Appearance => IconName::Palette,
         }
     }
@@ -157,7 +161,7 @@ impl Hub {
         self.apply_filter(cx);
     }
 
-    fn save_config(&mut self) {
+    pub(crate) fn save_config(&mut self) {
         if let Err(err) = self.config.save() {
             self.set_message(format!("Could not save config: {err:#}"));
         }
@@ -285,6 +289,8 @@ impl Hub {
             SettingsSection::Projects | SettingsSection::Appearance => GREEN,
             SettingsSection::Updates if self.config.notifications => GREEN,
             SettingsSection::Updates => TEXT_FAINT,
+            SettingsSection::Agents if !self.agent_sources.is_empty() => GREEN,
+            SettingsSection::Agents => TEXT_FAINT,
         }
     }
 
@@ -554,6 +560,7 @@ impl Hub {
                 }))
                 .child(ui::faint(format!("{} projects · {} IDEs installed", self.projects.len(), self.catalog.installed.len()))),
             SettingsSection::Updates => self.render_updates(cx),
+            SettingsSection::Agents => self.render_agent_settings(cx),
             SettingsSection::Appearance => self.render_appearance(cx),
         };
 

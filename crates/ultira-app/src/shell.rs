@@ -189,11 +189,35 @@ impl Hub {
             .take(3)
             .map(|i| (i.key.clone(), i.summary.clone()))
             .collect();
-        if !reviews.is_empty() || !doing.is_empty() || self.context.is_some() {
+        let agents: Vec<ultira_agents::Agent> = self.agents_needing_you().into_iter().take(3).cloned().collect();
+        if !reviews.is_empty() || !doing.is_empty() || !agents.is_empty() || self.context.is_some() {
             out.push(ui::section_label("Needs you").into_any_element());
         }
         if let Some(ctx) = self.context.clone() {
             out.push(self.sidebar_link("pinned-context".into(), theme::accent(), format!("{} · {}", ctx.key, ctx.summary), ctx.key, cx));
+        }
+        // Agents waiting for an answer or stuck come first: they block work right now.
+        for (i, agent) in agents.into_iter().enumerate() {
+            let hex = crate::agents::state_hex(agent.state);
+            let tooltip = format!("{} · {}", agent.tool.name(), agent.state.label());
+            out.push(
+                h_flex()
+                    .id(("needs-agent", i))
+                    .flex_shrink_0()
+                    .h(px(34.))
+                    .px_3()
+                    .gap_3()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_size(px(15.))
+                    .text_color(c(TEXT_MUTED))
+                    .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT)))
+                    .tooltip_text(tooltip)
+                    .child(Icon::new(IconName::Bot).xsmall().text_color(c(hex)))
+                    .child(div().flex_1().truncate().child(agent.title()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_agent(&agent, cx)))
+                    .into_any_element(),
+            );
         }
         for (url, title, number) in reviews {
             out.push(

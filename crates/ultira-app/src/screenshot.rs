@@ -107,6 +107,7 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
     match std::env::var("ULTIRA_SETTINGS").as_deref() {
         Ok("appearance") => hub.settings_section = crate::settings::SettingsSection::Appearance,
         Ok("updates") => hub.settings_section = crate::settings::SettingsSection::Updates,
+        Ok("agents") => hub.settings_section = crate::settings::SettingsSection::Agents,
         _ => {}
     }
     if std::env::var("ULTIRA_SERVER").is_ok() {

@@ -87,6 +87,7 @@ impl Hub {
                                 .flex_shrink_0()
                                 .gap_5()
                                 .when_some(self.render_working_on(cx), |el, card| el.child(card))
+                                .child(self.render_home_agents(cx))
                                 .child(self.render_home_prs(cx)),
                         ),
                 ),

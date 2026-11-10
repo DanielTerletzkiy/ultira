@@ -35,6 +35,52 @@ pub struct Config {
     /// Seconds between background checks (30 s … 15 min).
     #[serde(default = "default_refresh")]
     pub refresh_secs: u64,
+    /// AI agents: how to start them and when one counts as stalled.
+    #[serde(default)]
+    pub agents: AgentPrefs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPrefs {
+    /// Agent tool started from a ticket (`claude`).
+    #[serde(default = "default_agent_tool")]
+    pub tool: String,
+    /// `desktop` (the tool's app) or `cli` (a terminal).
+    #[serde(default = "default_agent_launch")]
+    pub launch: String,
+    /// Terminal for CLI launches: `iterm2`, `terminal`, `ghostty`, `warp`, `wezterm`.
+    #[serde(default = "default_agent_terminal")]
+    pub terminal: String,
+    /// Minutes without activity after which a working agent counts as stalled.
+    #[serde(default = "default_stalled_minutes")]
+    pub stalled_minutes: u32,
+}
+
+impl Default for AgentPrefs {
+    fn default() -> Self {
+        AgentPrefs {
+            tool: default_agent_tool(),
+            launch: default_agent_launch(),
+            terminal: default_agent_terminal(),
+            stalled_minutes: default_stalled_minutes(),
+        }
+    }
+}
+
+fn default_agent_tool() -> String {
+    "claude".into()
+}
+
+fn default_agent_launch() -> String {
+    "desktop".into()
+}
+
+fn default_agent_terminal() -> String {
+    "iterm2".into()
+}
+
+fn default_stalled_minutes() -> u32 {
+    10
 }
 
 fn default_refresh() -> u64 {
@@ -53,6 +99,7 @@ impl Default for Config {
             open_counts: Default::default(),
             notifications: true,
             refresh_secs: default_refresh(),
+            agents: AgentPrefs::default(),
         }
     }
 }

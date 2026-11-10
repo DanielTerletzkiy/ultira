@@ -14,6 +14,7 @@ ultira-ide.workspace = true
 ultira-adf.workspace = true
 ultira-atlassian.workspace = true
 ultira-forge.workspace = true
+ultira-agents.workspace = true
 serde_json.workspace = true
 chrono = "0.4"
 notify = "8"

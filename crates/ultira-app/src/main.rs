@@ -1,4 +1,5 @@
 mod adf_view;
+mod agents;
 mod avatars;
 mod details;
 mod dialog;
