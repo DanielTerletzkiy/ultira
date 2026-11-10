@@ -121,6 +121,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         title: v["name"].as_str().unwrap_or_default().into(),
         state,
         author: v["author"]["name"].as_str().unwrap_or_default().into(),
+        author_avatar: v["author"]["avatar"].as_str().map(str::to_string),
         source_branch: v["source"]["branch"].as_str().map(str::to_string),
         target_branch: v["destination"]["branch"].as_str().map(str::to_string),
         url,
@@ -131,6 +132,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
             .flatten()
             .map(|r| Reviewer {
                 name: r["name"].as_str().unwrap_or_default().into(),
+                avatar: r["avatar"].as_str().map(str::to_string),
                 review: if r["approved"].as_bool() == Some(true) { Review::Approved } else { Review::Pending },
             })
             .collect(),

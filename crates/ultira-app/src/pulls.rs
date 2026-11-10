@@ -159,6 +159,7 @@ impl Hub {
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.overview_loading = false;
+                this.fetch_avatars(cx);
                 // The first full load is the baseline later checks are compared with.
                 if this.watch.is_none() {
                     this.check_for_changes(cx);
@@ -202,10 +203,11 @@ impl Hub {
                 forges.enrich(&mut found);
                 found
             },
-            move |this, found, _| {
+            move |this, found, cx| {
                 if this.prs_request == request {
                     this.prs = found;
                     this.prs_loading = false;
+                    this.fetch_avatars(cx);
                 }
             },
         );
@@ -302,6 +304,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> impl IntoEle
         .tooltip_text(format!("Open in {}", pr.provider.label()))
         .on_click(move |_, _, cx| cx.open_url(&url))
         .child(ui::icon_tile(pr_icon(pr.state), hex, 34.))
+        .child(ui::avatar_img(&pr.author, pr.author_avatar.as_deref(), 26.))
         .child(
             v_flex()
                 .flex_1()
@@ -318,7 +321,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> impl IntoEle
                     Review::ChangesRequested => c(RED),
                     Review::Pending => c(theme::CARD),
                 };
-                ui::avatar(&r.name, 26.).border_2().border_color(ring)
+                ui::avatar_img(&r.name, r.avatar.as_deref(), 26.).border_2().border_color(ring)
             })))
         })
         .child(ui::pill(pr.state.label().to_lowercase(), hex))

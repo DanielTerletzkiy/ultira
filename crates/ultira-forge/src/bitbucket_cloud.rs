@@ -10,15 +10,16 @@ use crate::http::{self, encode};
 use crate::{Build, BuildState, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
 
 const API: &str = "https://api.bitbucket.org/2.0";
-const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,\
+const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,values.author.links.avatar.href,\
 values.source.branch.name,values.destination.branch.name,values.destination.repository.full_name,\
 values.links.html.href,values.updated_on,values.comment_count,values.participants.role,\
-values.participants.approved,values.participants.state,values.participants.user.display_name";
+values.participants.approved,values.participants.state,values.participants.user.display_name,\
+values.participants.user.links.avatar.href";
 
 /// The same fields for a single pull request (no `values.` prefix).
-const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,source.branch.name,destination.branch.name,\
+const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,author.links.avatar.href,source.branch.name,destination.branch.name,\
 destination.repository.full_name,links.html.href,updated_on,comment_count,participants.role,participants.approved,\
-participants.state,participants.user.display_name";
+participants.state,participants.user.display_name,participants.user.links.avatar.href";
 
 pub struct BitbucketCloud {
     auth: String,
@@ -30,6 +31,10 @@ impl BitbucketCloud {
     /// `login` is the Atlassian account email (or Bitbucket username for older accounts).
     pub fn new(login: &str, token: &str) -> Self {
         BitbucketCloud { auth: http::basic(login, token), agent: http::agent(), me: OnceLock::new() }
+    }
+
+    pub(crate) fn auth_header(&self) -> &str {
+        &self.auth
     }
 
     fn get(&self, url: &str) -> Result<Value> {
@@ -161,6 +166,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         title: v["title"].as_str().unwrap_or_default().into(),
         state,
         author: v["author"]["display_name"].as_str().unwrap_or_default().into(),
+        author_avatar: v["author"]["links"]["avatar"]["href"].as_str().map(str::to_string),
         source_branch: v["source"]["branch"]["name"].as_str().map(str::to_string),
         target_branch: v["destination"]["branch"]["name"].as_str().map(str::to_string),
         url: v["links"]["html"]["href"].as_str()?.into(),
@@ -172,6 +178,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
             .filter(|p| p["role"].as_str() == Some("REVIEWER"))
             .map(|p| Reviewer {
                 name: p["user"]["display_name"].as_str().unwrap_or_default().into(),
+                avatar: p["user"]["links"]["avatar"]["href"].as_str().map(str::to_string),
                 review: match (p["approved"].as_bool(), p["state"].as_str()) {
                     (Some(true), _) | (_, Some("approved")) => Review::Approved,
                     (_, Some("changes_requested")) => Review::ChangesRequested,

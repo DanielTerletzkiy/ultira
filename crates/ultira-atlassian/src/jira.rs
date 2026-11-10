@@ -63,6 +63,8 @@ pub struct Status {
 pub struct User {
     pub account_id: String,
     pub name: String,
+    /// 48px avatar image URL.
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +127,20 @@ impl Jira {
 
     pub fn issue_url(&self, key: &str) -> String {
         format!("{}/browse/{key}", self.site)
+    }
+
+    /// Downloads an image; sends credentials only to the Jira site itself.
+    pub fn fetch_image(&self, url: &str) -> Result<Vec<u8>> {
+        let mut request = self.agent.get(url).header("User-Agent", "ultira");
+        if url.starts_with(&self.site) {
+            request = request.header("Authorization", &self.auth);
+        }
+        let mut response = request.call()?;
+        let code = response.status().as_u16();
+        if !(200..300).contains(&code) {
+            bail!("HTTP {code}");
+        }
+        Ok(response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec()?)
     }
 
     /// Raw GET for endpoints without a typed wrapper (e.g. the development panel).
@@ -218,7 +234,11 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
 }
 
 fn user(v: &Value) -> Option<User> {
-    Some(User { account_id: v["accountId"].as_str()?.into(), name: v["displayName"].as_str().unwrap_or_default().into() })
+    Some(User {
+        account_id: v["accountId"].as_str()?.into(),
+        name: v["displayName"].as_str().unwrap_or_default().into(),
+        avatar: v["avatarUrls"]["48x48"].as_str().map(str::to_string),
+    })
 }
 
 fn status(v: &Value) -> Status {

@@ -167,6 +167,14 @@ pub fn avatar(name: &str, size: f32) -> Div {
         .child(initials(name))
 }
 
+/// The person's real avatar once downloaded (see `avatars`), initials until then.
+pub fn avatar_img(name: &str, url: Option<&str>, size: f32) -> Div {
+    match url.and_then(crate::avatars::path) {
+        Some(path) => div().size(px(size)).flex_shrink_0().rounded_full().overflow_hidden().bg(c(SURFACE)).child(img(path).size_full().rounded_full()),
+        None => avatar(name, size),
+    }
+}
+
 /// Sidebar navigation item with an optional count on the right.
 pub fn nav_item(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>, count: Option<usize>, active: bool) -> Stateful<Div> {
     h_flex()

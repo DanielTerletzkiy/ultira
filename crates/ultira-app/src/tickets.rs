@@ -43,6 +43,7 @@ impl Hub {
                 Ok(me) => {
                     this.set_message(format!("Connected to Jira as {}", me.name));
                     this.me = Some(me);
+                    this.fetch_avatars(cx);
                     if context.is_some() {
                         this.context = context;
                         this.apply_filter(cx);
@@ -70,6 +71,7 @@ impl Hub {
                 Ok(issues) => {
                     this.issues = issues;
                     this.jira_error = None;
+                    this.fetch_avatars(cx);
                     if this.selected_issue.is_none()
                         && let Some(first) = this.issues.first().map(|i| i.key.clone())
                     {
@@ -98,6 +100,7 @@ impl Hub {
                         }
                         this.issue = Some(issue);
                         this.transitions = transitions;
+                        this.fetch_avatars(cx);
                         if this.pr_tab == crate::pulls::PrTab::Ticket {
                             this.load_prs(cx);
                         }
@@ -304,7 +307,7 @@ impl Hub {
     fn render_ticket_row(&self, issue: &IssueSummary, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let pinned = self.context.as_ref().is_some_and(|c| c.key == issue.key);
         let key = issue.key.clone();
-        let assignee = issue.assignee.as_ref().map(|a| a.name.clone());
+        let assignee = issue.assignee.as_ref().map(|a| (a.name.clone(), a.avatar.clone()));
         ui::table_row(SharedString::from(format!("issue-{}", issue.key)), self.selected_issue.as_deref() == Some(issue.key.as_str()))
             .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
             .child(
@@ -331,7 +334,7 @@ impl Hub {
             .child(div().w(px(90.)).text_size(px(14.)).text_color(c(TEXT_MUTED)).child(issue.priority.clone().unwrap_or_default()))
             .child(
                 h_flex().w(px(170.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match assignee {
-                    Some(name) => el.child(ui::avatar(&name, 22.)).child(div().truncate().child(name)),
+                    Some((name, avatar)) => el.child(ui::avatar_img(&name, avatar.as_deref(), 22.)).child(div().truncate().child(name)),
                     None => el.child("Unassigned"),
                 }),
             )
@@ -390,7 +393,8 @@ impl Hub {
             .child(ui::card_header("Activity", format!("{} comments", issue.comments.len())))
             .children(issue.comments.iter().enumerate().map(|(i, comment)| {
                 let author = comment.author.as_ref().map(|a| a.name.as_str()).unwrap_or("Someone");
-                comment_row(&format!("comment-{i}"), author, &comment.created, &comment.body, cx)
+                let avatar = comment.author.as_ref().and_then(|a| a.avatar.as_deref());
+                comment_row(&format!("comment-{i}"), author, avatar, &comment.created, &comment.body, cx)
             }))
             .child(
                 h_flex()
@@ -432,7 +436,7 @@ impl Hub {
 }
 
 /// One activity entry: avatar, name and time, then the ADF body.
-fn comment_row(id: &str, author: &str, time: &str, body: &[Block], cx: &App) -> AnyElement {
+fn comment_row(id: &str, author: &str, avatar: Option<&str>, time: &str, body: &[Block], cx: &App) -> AnyElement {
     h_flex()
         .flex_shrink_0()
         .items_start()
@@ -441,7 +445,7 @@ fn comment_row(id: &str, author: &str, time: &str, body: &[Block], cx: &App) -> 
         .gap_3()
         .border_t_1()
         .border_color(c(theme::BORDER_SUBTLE))
-        .child(ui::avatar(author, 32.))
+        .child(ui::avatar_img(author, avatar, 32.))
         .child(
             v_flex()
                 .flex_1()

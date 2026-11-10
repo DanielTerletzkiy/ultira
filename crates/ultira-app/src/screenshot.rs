@@ -26,7 +26,7 @@ impl Screenshot {
             return;
         }
         self.frames_after_load += 1;
-        if self.frames_after_load != 5 {
+        if self.frames_after_load != 12 {
             return;
         }
         match window.render_to_image() {
@@ -42,7 +42,7 @@ impl Screenshot {
 
 /// `ULTIRA_VIEW=projects|tickets|settings` picks the view; `ULTIRA_DEMO_ISSUE=<issue.json>` fills the
 /// Tickets view from a raw Jira response instead of the network; `ULTIRA_CONTEXT=1` pins it.
-pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, _: &mut Context<crate::hub::Hub>) {
+pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<crate::hub::Hub>) {
     use crate::hub::View;
     hub.view = match std::env::var("ULTIRA_VIEW").as_deref() {
         Ok("tickets") => View::Tickets,
@@ -112,7 +112,20 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, _: &mut Context<cra
     }
     hub.remote_branches = demo_branches(&issue.summary.key);
     hub.commits = hub.remote_branches.iter().filter_map(|b| b.last_commit.clone()).collect();
+    // A public avatar exercises the real download → cache → render path.
+    let avatar = Some("https://avatars.githubusercontent.com/DanielTerletzkiy".to_string());
+    if let Some(me) = hub.me.as_mut() {
+        me.avatar = avatar.clone();
+    }
+    let mut issue = issue;
+    if let Some(a) = issue.summary.assignee.as_mut() {
+        a.avatar = avatar.clone();
+    }
+    for pr in hub.prs.pull_requests.iter_mut().chain(hub.mine.pull_requests.iter_mut()) {
+        pr.author_avatar = avatar.clone();
+    }
     hub.issue = Some(issue);
+    hub.fetch_avatars(cx);
 }
 
 fn demo_branches(key: &str) -> Vec<ultira_forge::dev_status::RemoteBranch> {
@@ -153,11 +166,12 @@ fn demo_prs(key: &str) -> ultira_forge::Found {
         title: title.into(),
         state,
         author: "Daniel Terletzkiy".into(),
+        author_avatar: None,
         source_branch: Some(format!("{key}-registry-mapping")),
         target_branch: Some("main".into()),
         url: format!("https://bitbucket.org/{repo}/pull-requests/{n}"),
         updated: updated.into(),
-        reviewers: reviewers.into_iter().map(|(name, review)| Reviewer { name: name.into(), review }).collect(),
+        reviewers: reviewers.into_iter().map(|(name, review)| Reviewer { name: name.into(), review, avatar: None }).collect(),
         comments: Some(n as u32 % 5),
         tasks: None,
         build: None,
@@ -194,11 +208,12 @@ fn demo_reviews() -> ultira_forge::Found {
         title: title.into(),
         state: PrState::Open,
         author: author.into(),
+        author_avatar: None,
         source_branch: Some(format!("feature/{n}")),
         target_branch: Some("main".into()),
         url: format!("https://bitbucket.org/{repo}/pull-requests/{n}"),
         updated: updated.into(),
-        reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending }],
+        reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending, avatar: None }],
         comments: Some(2),
         tasks: None,
         build: None,

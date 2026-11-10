@@ -53,6 +53,7 @@ impl GitHub {
             title: v["title"].as_str().unwrap_or_default().into(),
             state: if pr.draft { PrState::Draft } else { PrState::Open },
             author: v["user"]["login"].as_str().unwrap_or_default().into(),
+            author_avatar: v["user"]["avatar_url"].as_str().map(str::to_string),
             source_branch: Some(pr.source_branch.clone()),
             target_branch: Some(pr.target_branch.clone()),
             url: v["html_url"].as_str().context("no url in response")?.into(),
@@ -78,19 +79,21 @@ impl GitHub {
         let mut verdicts: Vec<Reviewer> = Vec::new();
         for r in reviews.as_array().into_iter().flatten() {
             let (Some(name), Some(state)) = (r["user"]["login"].as_str(), r["state"].as_str()) else { continue };
+            let avatar = r["user"]["avatar_url"].as_str().map(str::to_string);
             let review = match state {
                 "APPROVED" => Review::Approved,
                 "CHANGES_REQUESTED" => Review::ChangesRequested,
                 _ => continue,
             };
             verdicts.retain(|v| v.name != name);
-            verdicts.push(Reviewer { name: name.into(), review });
+            verdicts.push(Reviewer { name: name.into(), review, avatar });
         }
         for r in v["requested_reviewers"].as_array().into_iter().flatten() {
             if let Some(name) = r["login"].as_str()
                 && !verdicts.iter().any(|v| v.name == name)
             {
-                verdicts.push(Reviewer { name: name.into(), review: Review::Pending });
+                let avatar = r["avatar_url"].as_str().map(str::to_string);
+                verdicts.push(Reviewer { name: name.into(), review: Review::Pending, avatar });
             }
         }
         pr.reviewers = verdicts;
@@ -151,6 +154,7 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
         title: v["title"].as_str().unwrap_or_default().into(),
         state,
         author: v["user"]["login"].as_str().unwrap_or_default().into(),
+        author_avatar: v["user"]["avatar_url"].as_str().map(str::to_string),
         source_branch: None,
         target_branch: None,
         url: v["html_url"].as_str()?.into(),

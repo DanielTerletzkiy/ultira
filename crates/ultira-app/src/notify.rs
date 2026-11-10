@@ -122,6 +122,7 @@ impl Hub {
                 let snapshot = Snapshot::new(&assigned, &mine.pull_requests, &reviewing.pull_requests);
                 this.mine = mine;
                 this.reviewing = reviewing;
+                this.fetch_avatars(cx);
                 if this.jira.is_some() {
                     this.load_issues(cx);
                 }

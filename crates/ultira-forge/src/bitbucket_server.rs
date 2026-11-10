@@ -27,6 +27,10 @@ impl BitbucketServer {
         &self.host
     }
 
+    pub(crate) fn auth_header(&self) -> &str {
+        &self.auth
+    }
+
     fn get(&self, path: &str) -> Result<Value> {
         http::get(&self.agent, &format!("{}{path}", self.base), &self.auth)
     }
@@ -134,6 +138,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         title: v["title"].as_str().unwrap_or_default().into(),
         state,
         author: v["author"]["user"]["displayName"].as_str().unwrap_or_default().into(),
+        author_avatar: v["author"]["user"]["links"]["self"][0]["href"].as_str().map(|href| format!("{href}/avatar.png?s=64")),
         source_branch: v["fromRef"]["displayId"].as_str().map(str::to_string),
         target_branch: v["toRef"]["displayId"].as_str().map(str::to_string),
         url: v["links"]["self"][0]["href"].as_str()?.into(),
@@ -144,6 +149,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
             .flatten()
             .map(|r| Reviewer {
                 name: r["user"]["displayName"].as_str().unwrap_or_default().into(),
+                avatar: r["user"]["links"]["self"][0]["href"].as_str().map(|href| format!("{href}/avatar.png?s=64")),
                 review: match r["status"].as_str() {
                     Some("APPROVED") => Review::Approved,
                     Some("NEEDS_WORK") => Review::ChangesRequested,

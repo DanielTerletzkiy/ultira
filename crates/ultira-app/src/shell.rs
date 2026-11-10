@@ -336,7 +336,7 @@ impl Hub {
             .gap_3()
             .border_t_1()
             .border_color(c(BORDER))
-            .child(ui::avatar(&name, 32.))
+            .child(ui::avatar_img(&name, self.me.as_ref().and_then(|m| m.avatar.as_deref()), 32.))
             .child(
                 v_flex()
                     .flex_1()

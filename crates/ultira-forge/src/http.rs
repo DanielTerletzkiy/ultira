@@ -36,6 +36,20 @@ pub fn post(agent: &ureq::Agent, url: &str, auth: &str, body: &Value) -> Result<
     read(response)
 }
 
+/// Raw bytes (images), with optional auth. Fails on non-2xx.
+pub fn get_bytes(agent: &ureq::Agent, url: &str, auth: Option<&str>) -> Result<Vec<u8>> {
+    let mut request = agent.get(url).header("User-Agent", "ultira");
+    if let Some(auth) = auth {
+        request = request.header("Authorization", auth);
+    }
+    let mut response = request.call()?;
+    let code = response.status().as_u16();
+    if !(200..300).contains(&code) {
+        bail!("HTTP {code}");
+    }
+    Ok(response.body_mut().with_config().limit(2 * 1024 * 1024).read_to_vec()?)
+}
+
 fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     let code = response.status().as_u16();
     let text = response.body_mut().read_to_string().unwrap_or_default();

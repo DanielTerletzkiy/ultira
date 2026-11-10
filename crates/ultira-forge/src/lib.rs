@@ -51,6 +51,7 @@ pub enum Review {
 pub struct Reviewer {
     pub name: String,
     pub review: Review,
+    pub avatar: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +63,7 @@ pub struct PullRequest {
     pub title: String,
     pub state: PrState,
     pub author: String,
+    pub author_avatar: Option<String>,
     pub source_branch: Option<String>,
     pub target_branch: Option<String>,
     pub url: String,
@@ -238,6 +240,19 @@ impl Forges {
         });
     }
 
+    /// Downloads an image (avatars), authenticating against whichever provider hosts it.
+    pub fn fetch_image(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        let host = url.split("://").nth(1).unwrap_or_default().split(['/', ':']).next().unwrap_or_default().to_lowercase();
+        let auth = if host.ends_with("bitbucket.org") {
+            self.bitbucket_cloud.as_ref().map(|c| c.auth_header())
+        } else if self.bitbucket_server.as_ref().is_some_and(|s| s.host() == host) {
+            self.bitbucket_server.as_ref().map(|s| s.auth_header())
+        } else {
+            None
+        };
+        http::get_bytes(&http::agent(), url, auth)
+    }
+
     pub fn supports(&self, provider: Provider) -> bool {
         match provider {
             Provider::BitbucketCloud => self.bitbucket_cloud.is_some(),
@@ -333,6 +348,7 @@ mod tests {
             title: "ABC-12 fix".into(),
             state,
             author: "me".into(),
+            author_avatar: None,
             source_branch: Some("feature/ABC-12-x".into()),
             target_branch: None,
             url: url.into(),

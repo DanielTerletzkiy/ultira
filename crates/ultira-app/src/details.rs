@@ -26,8 +26,12 @@ impl Hub {
                 .child(div().w(px(84.)).flex_shrink_0().text_size(px(14.)).text_color(c(TEXT_FAINT)).child(label))
                 .child(div().flex_1().min_w_0().text_size(px(14.)).child(value))
         };
-        let person = |name: Option<&str>| match name {
-            Some(n) => h_flex().gap_2().child(ui::avatar(n, 22.)).child(div().truncate().child(n.to_string())).into_any_element(),
+        let person = |user: Option<&ultira_atlassian::User>| match user {
+            Some(u) => h_flex()
+                .gap_2()
+                .child(ui::avatar_img(&u.name, u.avatar.as_deref(), 22.))
+                .child(div().truncate().child(u.name.clone()))
+                .into_any_element(),
             None => div().text_color(c(TEXT_MUTED)).child("Unassigned").into_any_element(),
         };
 
@@ -49,8 +53,8 @@ impl Hub {
             .child(
                 v_flex()
                     .pb_3()
-                    .child(prop("Assignee", person(s.assignee.as_ref().map(|u| u.name.as_str()))))
-                    .child(prop("Reporter", person(issue.reporter.as_ref().map(|u| u.name.as_str()))))
+                    .child(prop("Assignee", person(s.assignee.as_ref())))
+                    .child(prop("Reporter", person(issue.reporter.as_ref())))
                     .child(prop("Priority", div().child(s.priority.clone().unwrap_or_else(|| "None".into())).into_any_element()))
                     .child(prop("Created", div().child(ago(&issue.created)).into_any_element()))
                     .child(prop("Updated", div().child(ago(&s.updated)).into_any_element()))
