@@ -54,6 +54,9 @@ pub struct AgentPrefs {
     /// Minutes without activity after which a working agent counts as stalled.
     #[serde(default = "default_stalled_minutes")]
     pub stalled_minutes: u32,
+    /// Agent notifications: `off`, `cli` (terminal agents; desktop apps notify on their own) or `all`.
+    #[serde(default = "default_agent_notify")]
+    pub notify: String,
 }
 
 impl Default for AgentPrefs {
@@ -63,6 +66,7 @@ impl Default for AgentPrefs {
             launch: default_agent_launch(),
             terminal: default_agent_terminal(),
             stalled_minutes: default_stalled_minutes(),
+            notify: default_agent_notify(),
         }
     }
 }
@@ -77,6 +81,10 @@ fn default_agent_launch() -> String {
 
 fn default_agent_terminal() -> String {
     "iterm2".into()
+}
+
+fn default_agent_notify() -> String {
+    "cli".into()
 }
 
 fn default_stalled_minutes() -> u32 {

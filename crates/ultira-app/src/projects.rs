@@ -311,6 +311,10 @@ impl Hub {
                 .children(status.worktrees.iter().enumerate().map(|(i, wt)| {
                     let path = wt.path.clone();
                     let ide = project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default();
+                    let verdict = self.worktree_verdict(index, wt);
+                    let armed = self.confirm_remove.as_ref() == Some(&wt.path);
+                    let (remove_path, delete_branch) = (wt.path.clone(), verdict.as_ref().is_some_and(|v| v.delete_branch));
+                    let suggest = verdict.as_ref().is_some_and(|v| v.cleanable);
                     ui::table_row(("wt", i), false)
                         .min_h(px(48.))
                         .child(Icon::new(IconName::FolderGit2).small().text_color(c(TEXT_FAINT)))
@@ -322,11 +326,26 @@ impl Hub {
                                 .child(ui::faint(short_path(&wt.path, &project.path)).truncate()),
                         )
                         .when(wt.is_main, |el| el.child(ui::pill("main", TEXT_MUTED)))
+                        .when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
                         .child(
                             ui::ghost_icon(("open-wt", i), IconName::FolderOpen)
                                 .tooltip_text("Open worktree")
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx))),
                         )
+                        .when(!wt.is_main, |el| {
+                            el.child(if armed {
+                                ui::accent_button(("confirm-remove-wt", i), Some(IconName::Trash), "Remove?")
+                                    .h(px(28.))
+                                    .text_size(px(13.))
+                                    .tooltip_text(if delete_branch { "Removes the worktree folder and deletes the merged branch" } else { "Removes the worktree folder; the branch stays" })
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), delete_branch, cx)))
+                            } else {
+                                ui::ghost_icon(("remove-wt", i), IconName::Trash)
+                                    .when(suggest, |el| el.text_color(c(GREEN)))
+                                    .tooltip_text(if suggest { "Done here — remove this worktree" } else { "Remove this worktree (git refuses if it has changes)" })
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), delete_branch, cx)))
+                            })
+                        })
                 }))
         });
 

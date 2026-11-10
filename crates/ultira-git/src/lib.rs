@@ -19,6 +19,19 @@ pub struct Worktree {
     /// Short branch name, `None` when detached.
     pub branch: Option<String>,
     pub is_main: bool,
+    /// Changed or untracked files (linked worktrees only; the main one is in [`RepoStatus`]).
+    pub dirty_files: usize,
+}
+
+/// What git knows about a local branch, for spotting finished work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BranchInfo {
+    /// Fully merged into the default branch.
+    pub merged: bool,
+    /// It tracked a remote branch that no longer exists (typically deleted on PR merge).
+    pub upstream_gone: bool,
+    /// Last commit, Unix seconds.
+    pub last_commit: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -31,6 +44,7 @@ pub struct RepoStatus {
     pub remote_url: Option<String>,
     /// Local branches, most recently committed first.
     pub branches: Vec<String>,
+    pub branch_info: std::collections::BTreeMap<String, BranchInfo>,
     pub worktrees: Vec<Worktree>,
 }
 
@@ -145,11 +159,25 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
 
     status.remote_url = git(repo, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string());
     status.default_branch = default_branch(repo);
-    status.branches = git(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])?
-        .lines()
-        .map(str::to_string)
-        .collect();
+    let merged: HashSet<String> = match &status.default_branch {
+        Some(base) => git(repo, &["branch", "--merged", base, "--format=%(refname:short)"]).unwrap_or_default().lines().map(str::to_string).collect(),
+        None => HashSet::new(),
+    };
+    for line in git(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(upstream:track)%09%(committerdate:unix)", "refs/heads"])?.lines() {
+        let mut parts = line.split('\t');
+        let Some(name) = parts.next().filter(|n| !n.is_empty()) else { continue };
+        let info = BranchInfo {
+            merged: merged.contains(name) && status.default_branch.as_deref() != Some(name),
+            upstream_gone: parts.next().is_some_and(|t| t.contains("gone")),
+            last_commit: parts.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0),
+        };
+        status.branches.push(name.to_string());
+        status.branch_info.insert(name.to_string(), info);
+    }
     status.worktrees = worktrees(repo)?;
+    for wt in status.worktrees.iter_mut().filter(|w| !w.is_main) {
+        wt.dirty_files = git(&wt.path, &["status", "--porcelain"]).map(|s| s.lines().count()).unwrap_or(0);
+    }
     Ok(status)
 }
 
@@ -169,7 +197,7 @@ pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
     for line in git(repo, &["worktree", "list", "--porcelain"])?.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
             list.extend(current.take());
-            current = Some(Worktree { path: PathBuf::from(path), branch: None, is_main: list.is_empty() });
+            current = Some(Worktree { path: PathBuf::from(path), branch: None, is_main: list.is_empty(), dirty_files: 0 });
         } else if let Some(branch) = line.strip_prefix("branch ")
             && let Some(wt) = current.as_mut() {
                 wt.branch = Some(branch.trim_start_matches("refs/heads/").to_string());
@@ -261,6 +289,18 @@ pub fn exclude(repo: &Path, pattern: &str) -> Result<()> {
     let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
     std::fs::write(&file, format!("{current}{sep}{pattern}\n"))?;
     Ok(())
+}
+
+/// Removes a linked worktree. Git refuses when it has changes, so nothing unsaved is lost.
+/// With `delete_branch`, also deletes its branch if fully merged (`git branch -d`); returns
+/// whether the branch was deleted.
+pub fn remove_worktree(repo: &Path, path: &Path, delete_branch: bool) -> Result<bool> {
+    let branch = worktrees(repo)?.into_iter().find(|w| w.path == path && !w.is_main).context("not a linked worktree of this repository")?.branch;
+    git(repo, &["worktree", "remove", &path.to_string_lossy()])?;
+    match branch {
+        Some(branch) if delete_branch => Ok(git(repo, &["branch", "-d", &branch]).is_ok()),
+        _ => Ok(false),
+    }
 }
 
 /// The upstream (`origin/x`) of a local branch, if it tracks one.
@@ -412,6 +452,23 @@ mod tests {
         sh(&repo, &["worktree", "add", "-q", "-b", "wt", root.join("app-wt").to_str().unwrap()]);
         let found = discover(&[root], 2);
         assert_eq!(found, vec![repo]);
+    }
+
+    #[test]
+    fn branch_info_and_safe_worktree_removal() {
+        let (_tmp, repo) = fixture();
+        let wt = agent_worktree(&repo, "ABC-3-done").unwrap().path().to_path_buf();
+        let st = status(&repo).unwrap();
+        // Created from main with no own commits: counts as merged.
+        assert!(st.branch_info["ABC-3-done"].merged);
+        assert!(!st.branch_info["main"].merged, "the default branch itself is never 'merged'");
+        std::fs::write(wt.join("wip.txt"), "x").unwrap();
+        assert_eq!(status(&repo).unwrap().worktrees.iter().find(|w| w.path == wt).unwrap().dirty_files, 1);
+        assert!(remove_worktree(&repo, &wt, true).is_err(), "dirty worktree is kept");
+        std::fs::remove_file(wt.join("wip.txt")).unwrap();
+        assert!(remove_worktree(&repo, &wt, true).unwrap());
+        assert!(!status(&repo).unwrap().branches.contains(&"ABC-3-done".to_string()));
+        assert!(remove_worktree(&repo, &repo, false).is_err(), "the main checkout is never removed");
     }
 
     #[test]

@@ -25,15 +25,18 @@ pub(crate) const INTERVALS: &[(u64, &str)] = &[(30, "30 s"), (60, "1 min"), (180
 
 /// Where a notification leads; encoded in the notification tag so it survives the round trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Link {
+pub(crate) enum Link {
     Ticket(String),
+    /// An AI agent session, by session id.
+    Agent(String),
     Pr { url: String, ticket: Option<String> },
 }
 
 impl Link {
-    fn tag(&self) -> String {
+    pub(crate) fn tag(&self) -> String {
         match self {
             Link::Ticket(key) => format!("ticket|{key}"),
+            Link::Agent(id) => format!("agent|{id}"),
             Link::Pr { url, ticket } => format!("pr|{}|{url}", ticket.clone().unwrap_or_default()),
         }
     }
@@ -42,6 +45,7 @@ impl Link {
         let mut parts = tag.splitn(3, '|');
         match (parts.next()?, parts.next()?, parts.next()) {
             ("ticket", key, None) => Some(Link::Ticket(key.to_string())),
+            ("agent", id, None) => Some(Link::Agent(id.to_string())),
             ("pr", ticket, Some(url)) => Some(Link::Pr { url: url.to_string(), ticket: (!ticket.is_empty()).then(|| ticket.to_string()) }),
             _ => None,
         }
@@ -237,6 +241,14 @@ impl Hub {
                 self.open_ticket(key, cx);
             }
             (Some(Link::Pr { url, .. }), _) => cx.open_url(&url),
+            (Some(Link::Agent(id)), _) => {
+                cx.activate(true);
+                if let Some(agent) = self.agents.iter().find(|a| a.session_id == id).cloned() {
+                    self.open_agent(&agent, cx);
+                } else {
+                    self.set_view(View::Home, cx);
+                }
+            }
             (None, _) => {
                 cx.activate(true);
                 self.set_view(View::Home, cx);
@@ -255,6 +267,7 @@ mod tests {
             Link::Ticket("ABC-1".into()),
             Link::Pr { url: "https://bitbucket.org/ws/r/pull-requests/7".into(), ticket: Some("ABC-1".into()) },
             Link::Pr { url: "https://github.com/o/r/pull/3".into(), ticket: None },
+            Link::Agent("f0dd25de-5a36".into()),
         ] {
             assert_eq!(Link::parse(&link.tag()), Some(link));
         }

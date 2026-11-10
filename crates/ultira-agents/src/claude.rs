@@ -62,6 +62,8 @@ impl ClaudeCode {
             started: v["startedAt"].as_u64().map(millis),
             last_activity,
             branch: ultira_git::head_branch(&cwd),
+            dirty_files: None,
+            ahead: None,
             session_id,
             cwd,
         })

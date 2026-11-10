@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub use claude::ClaudeCode;
+
+/// Idle with uncommitted changes for this long counts as stalled.
+pub const FORGOTTEN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 pub use launch::{Start, Started, Target, Terminal, start};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -35,6 +38,8 @@ pub enum State {
     Working,
     /// Finished its turn; the session is still open.
     Idle,
+    /// The session ended (process gone); what it left behind is in `dirty_files` / `ahead`.
+    Done,
 }
 
 impl State {
@@ -44,6 +49,7 @@ impl State {
             State::Stalled => "Stalled",
             State::Working => "Working",
             State::Idle => "Idle",
+            State::Done => "Done",
         }
     }
 }
@@ -75,6 +81,10 @@ pub struct Agent {
     pub last_activity: Option<SystemTime>,
     /// Branch checked out in `cwd`.
     pub branch: Option<String>,
+    /// Uncommitted files in `cwd` (`None` when not a git checkout).
+    pub dirty_files: Option<usize>,
+    /// Commits not pushed to the upstream (`None` without upstream).
+    pub ahead: Option<u32>,
 }
 
 impl Agent {
@@ -96,11 +106,27 @@ impl Agent {
         self.name.clone().unwrap_or_else(|| self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
     }
 
-    /// Applies the stalled rule: working, but silent for longer than `after`.
+    /// Applies the stalled rules: working but silent for longer than `after`, or idle for a day
+    /// with uncommitted work (an agent that was left behind mid-task).
     fn check_stalled(&mut self, after: Duration, now: SystemTime) {
-        let silent = self.last_activity.and_then(|at| now.duration_since(at).ok()).is_some_and(|d| d > after);
-        if self.state == State::Working && silent {
+        let silent_for = |d: Duration| self.last_activity.and_then(|at| now.duration_since(at).ok()).is_some_and(|s| s > d);
+        let forgotten = self.state == State::Idle && self.dirty_files.unwrap_or(0) > 0 && silent_for(FORGOTTEN_AFTER);
+        if (self.state == State::Working && silent_for(after)) || forgotten {
             self.state = State::Stalled;
+        }
+    }
+
+    /// Fills `dirty_files` / `ahead` from git (a `git status` in `cwd`).
+    pub fn read_worktree(&mut self) {
+        match ultira_git::status(&self.cwd) {
+            Ok(status) => {
+                self.dirty_files = Some(status.dirty_files);
+                self.ahead = ultira_git::upstream(&self.cwd, self.branch.as_deref().unwrap_or("HEAD")).map(|_| status.ahead);
+            }
+            Err(_) => {
+                self.dirty_files = None;
+                self.ahead = None;
+            }
         }
     }
 }
@@ -150,6 +176,7 @@ impl Agents {
         let now = SystemTime::now();
         let mut agents: Vec<Agent> = self.sources.iter().flat_map(|s| s.agents()).collect();
         for agent in &mut agents {
+            agent.read_worktree();
             agent.check_stalled(stalled_after, now);
         }
         agents.sort_by(|a, b| a.state.cmp(&b.state).then(b.last_activity.cmp(&a.last_activity)));
@@ -158,7 +185,7 @@ impl Agents {
 }
 
 /// Whether a process is still running (unix: signal 0). Elsewhere assume it is.
-pub(crate) fn alive(pid: u32) -> bool {
+pub fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let Ok(pid) = i32::try_from(pid) else { return false };
@@ -198,6 +225,8 @@ mod tests {
             started: None,
             last_activity: Some(SystemTime::now() - idle_for),
             branch: Some("feature/ABC-12-thing".into()),
+            dirty_files: Some(0),
+            ahead: None,
         }
     }
 
@@ -213,6 +242,11 @@ mod tests {
         let mut idle = agent(State::Idle, Duration::from_secs(9000));
         idle.check_stalled(ten, SystemTime::now());
         assert_eq!(idle.state, State::Idle);
+        // Left idle for two days in the middle of uncommitted work.
+        let mut forgotten = agent(State::Idle, Duration::from_secs(2 * 86_400));
+        forgotten.dirty_files = Some(3);
+        forgotten.check_stalled(ten, SystemTime::now());
+        assert_eq!(forgotten.state, State::Stalled);
     }
 
     #[test]

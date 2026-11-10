@@ -2,6 +2,7 @@
 //! which need you, which stalled. Discovery lives in `ultira-agents`; this module keeps the
 //! list fresh (file watching + a slow timer for the stalled rule) and renders it.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,8 @@ use notify::{RecursiveMode, Watcher};
 use ultira_agents::{Agent, State, Surface, Tool};
 
 use crate::hub::{Hub, View};
-use crate::theme::{AMBER, GREEN, RED, TEXT_FAINT, c};
+use crate::notify::Link;
+use crate::theme::{AMBER, BLUE, GREEN, RED, TEXT_FAINT, c};
 use crate::ui::{self, TooltipText};
 
 const TICK: Duration = Duration::from_secs(2);
@@ -24,7 +26,12 @@ const REFRESH_EVERY: Duration = Duration::from_secs(20);
 pub(crate) const STALLED_CHOICES: &[u32] = &[5, 10, 15, 30, 60];
 pub(crate) const LAUNCH_CHOICES: &[(&str, &str)] = &[("desktop", "Desktop app"), ("cli", "Terminal (CLI)")];
 pub(crate) const TERMINALS: &[(&str, &str)] = &[("iterm2", "iTerm2"), ("terminal", "Terminal"), ("ghostty", "Ghostty"), ("warp", "Warp"), ("wezterm", "WezTerm")];
+pub(crate) const NOTIFY_CHOICES: &[(&str, &str)] = &[("off", "Off"), ("cli", "Terminal agents"), ("all", "All agents")];
 const HOME_ROWS: usize = 6;
+/// Ended sessions stay listed (as Done) this long, so you see what they left behind.
+const DONE_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+/// A finished turn is only worth a notification after working at least this long.
+const LONG_TURN: Duration = Duration::from_secs(120);
 
 pub struct AgentWatch {
     _watcher: Option<notify::RecommendedWatcher>,
@@ -36,7 +43,28 @@ pub(crate) fn state_hex(state: State) -> u32 {
         State::Stalled => RED,
         State::Working => GREEN,
         State::Idle => TEXT_FAINT,
+        State::Done => BLUE,
     }
+}
+
+/// What an agent leaves behind in its checkout, worst first.
+pub(crate) fn outcome(agent: &Agent) -> Option<(String, u32)> {
+    match (agent.dirty_files, agent.ahead) {
+        (Some(n), _) if n > 0 => Some((format!("{n} uncommitted"), AMBER)),
+        (_, Some(n)) if n > 0 => Some((format!("{n} unpushed"), AMBER)),
+        (Some(_), Some(_)) => Some(("pushed".into(), GREEN)),
+        (Some(_), None) if agent.state == State::Done => Some(("clean".into(), TEXT_FAINT)),
+        _ => None,
+    }
+}
+
+/// Bookkeeping between agent refreshes.
+#[derive(Default)]
+pub(crate) struct AgentTracking {
+    /// When each session started its current working stretch.
+    working_since: HashMap<String, Instant>,
+    /// Done sessions you dismissed.
+    dismissed: std::collections::HashSet<String>,
 }
 
 impl Hub {
@@ -81,12 +109,118 @@ impl Hub {
     pub(crate) fn refresh_agents(&mut self, cx: &mut Context<Self>) {
         let sources = self.agent_sources.clone();
         let stalled = Duration::from_secs(u64::from(self.config.agents.stalled_minutes.max(1)) * 60);
-        self.background(cx, move || sources.list(stalled), |this, agents, cx| {
-            if this.agents != agents {
-                this.agents = agents;
-                cx.notify();
-            }
+        let ended: Vec<Agent> = self.agents.iter().filter(|a| a.state == State::Done).cloned().collect();
+        self.background(
+            cx,
+            move || {
+                // Ended sessions' checkouts keep changing (you commit, push): re-read them too.
+                let ended: Vec<Agent> = ended
+                    .into_iter()
+                    .map(|mut a| {
+                        a.read_worktree();
+                        a
+                    })
+                    .collect();
+                (sources.list(stalled), ended)
+            },
+            |this, (live, ended), cx| {
+                let agents = this.merge_agents(live, ended);
+                this.notify_agent_changes(&agents, cx);
+                if this.agents != agents {
+                    this.agents = agents;
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Live sessions, then sessions that ended within a day (newest first). A session that
+    /// vanished since the last refresh becomes Done.
+    fn merge_agents(&self, live: Vec<Agent>, mut ended: Vec<Agent>) -> Vec<Agent> {
+        let now = SystemTime::now();
+        // A refresh still in flight from before may already have recorded some as ended.
+        // Only when the process is really gone: a session file read mid-rewrite can drop out once.
+        let vanished = |a: &&Agent| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id) && a.pid.is_none_or(|p| !ultira_agents::alive(p));
+        for gone in self.agents.iter().filter(vanished) {
+            let mut done = gone.clone();
+            done.state = State::Done;
+            done.status = "ended".into();
+            done.pid = None;
+            done.last_activity = Some(now);
+            ended.push(done);
+        }
+        // Still running but missing from this read: keep showing it as it was.
+        let missing: Vec<Agent> =
+            self.agents.iter().filter(|a| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id) && a.pid.is_some_and(ultira_agents::alive)).cloned().collect();
+        let live: Vec<Agent> = live.into_iter().chain(missing).collect();
+        let mut seen = std::collections::HashSet::new();
+        ended.retain(|a| {
+            !live.iter().any(|l| l.session_id == a.session_id)
+                && !self.agent_tracking.dismissed.contains(&a.session_id)
+                && a.last_activity.and_then(|t| now.duration_since(t).ok()).is_none_or(|d| d < DONE_KEPT)
+                && seen.insert(a.session_id.clone())
         });
+        ended.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
+        live.into_iter().chain(ended).collect()
+    }
+
+    /// Notifies about agents that started needing you, got stuck, finished a long turn, or ended
+    /// with work left in their checkout. Only transitions seen live; nothing on first sight.
+    fn notify_agent_changes(&mut self, agents: &[Agent], cx: &mut Context<Self>) {
+        let mode = self.config.agents.notify.clone();
+        let mut notes = Vec::new();
+        for agent in agents {
+            let id = &agent.session_id;
+            if agent.state == State::Working {
+                self.agent_tracking.working_since.entry(id.clone()).or_insert_with(Instant::now);
+            }
+            let worked = self.agent_tracking.working_since.get(id).map(Instant::elapsed);
+            if agent.state != State::Working && agent.state != State::Stalled {
+                self.agent_tracking.working_since.remove(id);
+            }
+            let Some(before) = self.agents.iter().find(|a| &a.session_id == id) else { continue };
+            if before.state == agent.state {
+                continue;
+            }
+            let wanted = match mode.as_str() {
+                "all" => true,
+                "cli" => agent.surface == Surface::Cli,
+                _ => false,
+            };
+            if !wanted || !self.config.notifications {
+                continue;
+            }
+            let tool = agent.tool.name();
+            let title = match agent.state {
+                State::NeedsInput => Some(format!("{tool} needs you")),
+                State::Stalled if before.state == State::Working => {
+                    Some(format!("{tool} seems stuck · nothing for {} min", self.config.agents.stalled_minutes))
+                }
+                State::Stalled => Some(format!("{tool} left uncommitted work for a day")),
+                State::Idle if before.state == State::Working && worked.is_some_and(|w| w >= LONG_TURN) => Some(format!("{tool} finished")),
+                State::Done if outcome(agent).is_some_and(|(_, hex)| hex == AMBER) => {
+                    Some(format!("{tool} session ended · {}", outcome(agent).map(|(t, _)| t).unwrap_or_default()))
+                }
+                _ => None,
+            };
+            if let Some(title) = title {
+                notes.push(SystemNotification {
+                    tag: Link::Agent(id.clone()).tag().into(),
+                    title: title.into(),
+                    body: format!("{}\n{}", agent.title(), self.agent_place(agent)).into(),
+                    actions: Vec::new(),
+                });
+            }
+        }
+        for note in notes {
+            cx.show_system_notification(note);
+        }
+    }
+
+    pub(crate) fn dismiss_agent(&mut self, id: String, cx: &mut Context<Self>) {
+        self.agent_tracking.dismissed.insert(id.clone());
+        self.agents.retain(|a| a.session_id != id || a.state != State::Done);
+        cx.notify();
     }
 
     /// The scanned project an agent works in: the folder itself, a subfolder, or one of its worktrees.
@@ -114,6 +248,7 @@ impl Hub {
     }
 
     pub(crate) fn agents_needing_you(&self) -> Vec<&Agent> {
+        // Done sessions are history, never "needs you".
         self.agents.iter().filter(|a| matches!(a.state, State::NeedsInput | State::Stalled)).collect()
     }
 
@@ -152,7 +287,10 @@ impl Hub {
     pub(crate) fn agent_row(&self, id: impl Into<ElementId>, agent: &Agent, cx: &mut Context<Self>) -> Stateful<Div> {
         let hex = state_hex(agent.state);
         let target = agent.clone();
+        let session = agent.session_id.clone();
+        let done = agent.state == State::Done;
         let since = agent.last_activity.map(crate::tickets::ago_time).unwrap_or_default();
+        let left = outcome(agent).filter(|_| matches!(agent.state, State::Done | State::Idle | State::Stalled));
         let how = match &agent.surface {
             Surface::Desktop { .. } => "desktop app",
             Surface::Cli => "terminal",
@@ -179,14 +317,28 @@ impl Hub {
                     .items_end()
                     .gap_0p5()
                     .child(ui::dot_pill(agent.state.label(), hex))
-                    .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(since)),
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .text_size(px(12.))
+                            .when_some(left, |el, (text, hex)| el.child(div().text_color(c(hex)).child(text)).child(div().text_color(c(TEXT_FAINT)).child("·")))
+                            .child(div().text_color(c(TEXT_FAINT)).child(since)),
+                    ),
             )
+            .when(done, |el| {
+                el.child(ui::ghost_icon(SharedString::from(format!("dismiss-{session}")), IconName::X).tooltip_text("Remove from the list").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_agent(session.clone(), cx);
+                    },
+                )))
+            })
     }
 
     fn agent_counts(agents: &[&Agent]) -> String {
         let count = |s: State| agents.iter().filter(|a| a.state == s).count();
         let mut parts = Vec::new();
-        for state in [State::NeedsInput, State::Stalled, State::Working, State::Idle] {
+        for state in [State::NeedsInput, State::Stalled, State::Working, State::Idle, State::Done] {
             let n = count(state);
             if n > 0 {
                 parts.push(format!("{n} {}", state.label().to_lowercase()));
@@ -212,7 +364,42 @@ impl Hub {
             })
             .children(rows)
             .when(all.len() > HOME_ROWS, |el| el.child(div().px_5().pb_4().child(ui::faint(format!("+{} more", all.len() - HOME_ROWS)))))
+            .when_some(self.cleanup_hint(cx), |el, hint| el.child(hint))
             .into_any_element()
+    }
+
+    /// "3 finished worktrees can be cleaned up" → opens the first project that has one.
+    fn cleanup_hint(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cleanable = self.cleanable_worktrees();
+        let (first, _) = cleanable.first().cloned()?;
+        let projects: std::collections::BTreeSet<usize> = cleanable.iter().map(|(p, _)| *p).collect();
+        let n = cleanable.len();
+        Some(
+            h_flex()
+                .id("cleanup-hint")
+                .mx_5()
+                .mb_4()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .bg(c(crate::theme::SURFACE))
+                .hover(|el| el.bg(c(crate::theme::HOVER)))
+                .tooltip_text("Merged, remote branch deleted, or untouched for 30 days — and no changes left")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_view(View::Projects, cx);
+                    this.open_project(first, cx);
+                }))
+                .child(gpui_kit::component::Icon::new(IconName::Trash).size(px(14.)).text_color(c(GREEN)))
+                .child(div().flex_1().text_size(px(13.)).child(format!(
+                    "{n} finished worktree{} in {} project{} can be cleaned up",
+                    if n == 1 { "" } else { "s" },
+                    projects.len(),
+                    if projects.len() == 1 { "" } else { "s" }
+                )))
+                .into_any_element(),
+        )
     }
 
     /// Ticket and project pages: the agents working there. On a ticket, `can_start` adds the
@@ -256,6 +443,13 @@ impl Hub {
                 cx.notify();
             }))
         }));
+        let notify = ui::segmented().children(NOTIFY_CHOICES.iter().map(|&(v, l)| {
+            ui::segment(SharedString::from(format!("agent-notify-{v}")), l, prefs.notify == v).on_click(cx.listener(move |this, _, _, cx| {
+                this.config.agents.notify = v.into();
+                this.save_config();
+                cx.notify();
+            }))
+        }));
         let tools = self.agent_sources.tools();
         v_flex()
             .gap_5()
@@ -275,7 +469,12 @@ impl Hub {
             .child(ui::label("Stalled after"))
             .child(h_flex().child(stalled))
             .child(ui::faint(
-                "A working agent that hasn't written anything for this long is marked stalled. Agents waiting for an answer or a permission count as needing you right away.",
+                "A working agent that hasn't written anything for this long is marked stalled, and so is one left idle for a day on uncommitted changes. Agents waiting for an answer or a permission count as needing you right away. Ended sessions stay listed as Done for a day with what they left behind.",
+            ))
+            .child(ui::label("Notify me"))
+            .child(h_flex().child(notify))
+            .child(ui::faint(
+                "When an agent needs you, seems stuck, finishes a turn longer than two minutes, or ends with uncommitted or unpushed work. The Claude app already notifies about its own sessions, hence terminal agents only by default.",
             ))
     }
 }
@@ -303,12 +502,15 @@ pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
         started: ago(mins + 30),
         last_activity: ago(mins),
         branch: Some(branch.into()),
+        dirty_files: Some(if state == State::Done { 3 } else { 0 }),
+        ahead: Some(0),
     };
     vec![
         agent("Fix HAProxy log shipping", project(0).join(".claude/worktrees/haproxy-logs"), "FFMTF-1531-haproxy-logs", State::NeedsInput, "requires_action", 2),
         agent("Registry credentials rotation", project(1), "FFMTF-1530-rotate", State::Stalled, "busy", 24),
         agent("Register VUFRAOIT", project(2), "FFMTF-1523-register", State::Working, "busy", 1),
         agent("Worktree workflow docs", project(3), "main", State::Idle, "idle", 45),
+        agent("Inventory resync job", project(4), "FFMTF-1523-resync", State::Done, "ended", 90),
     ]
 }
 

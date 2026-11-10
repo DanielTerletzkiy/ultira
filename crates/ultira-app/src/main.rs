@@ -3,6 +3,7 @@ mod agent_dialog;
 mod agents;
 mod avatars;
 mod brief;
+mod cleanup;
 mod details;
 mod dialog;
 mod gitwatch;

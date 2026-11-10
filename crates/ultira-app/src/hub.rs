@@ -115,6 +115,9 @@ pub struct Hub {
     pub(crate) agents: Vec<ultira_agents::Agent>,
     pub(crate) agent_sources: Arc<ultira_agents::Agents>,
     pub(crate) agent_watch: Option<crate::agents::AgentWatch>,
+    pub(crate) agent_tracking: crate::agents::AgentTracking,
+    /// Worktree whose Remove button was clicked once (asks to confirm).
+    pub(crate) confirm_remove: Option<std::path::PathBuf>,
     pub(crate) dirty_repos: crate::gitwatch::DirtyRepos,
     /// When the last full (expensive) background check ran.
     pub(crate) last_full: Option<std::time::Instant>,
@@ -219,6 +222,8 @@ impl Hub {
             agents: Vec::new(),
             agent_sources: Arc::new(ultira_agents::Agents::detect()),
             agent_watch: None,
+            agent_tracking: Default::default(),
+            confirm_remove: None,
             dirty_repos: Default::default(),
             settings,
             settings_section: SettingsSection::Jira,
