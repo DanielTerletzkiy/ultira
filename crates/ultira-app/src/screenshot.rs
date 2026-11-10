@@ -104,8 +104,10 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
     if std::env::var("ULTIRA_CONTEXT").is_ok() {
         hub.context = Some(issue.summary.clone());
     }
-    if std::env::var("ULTIRA_SETTINGS").as_deref() == Ok("appearance") {
-        hub.settings_section = crate::settings::SettingsSection::Appearance;
+    match std::env::var("ULTIRA_SETTINGS").as_deref() {
+        Ok("appearance") => hub.settings_section = crate::settings::SettingsSection::Appearance,
+        Ok("updates") => hub.settings_section = crate::settings::SettingsSection::Updates,
+        _ => {}
     }
     if std::env::var("ULTIRA_SERVER").is_ok() {
         hub.branch_tab = crate::hub::BranchTab::Server;

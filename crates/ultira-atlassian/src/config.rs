@@ -32,6 +32,13 @@ pub struct Config {
     /// Native notifications for new assignments and PR changes.
     #[serde(default = "yes")]
     pub notifications: bool,
+    /// Seconds between background checks (30 s … 15 min).
+    #[serde(default = "default_refresh")]
+    pub refresh_secs: u64,
+}
+
+fn default_refresh() -> u64 {
+    180
 }
 
 impl Default for Config {
@@ -45,6 +52,7 @@ impl Default for Config {
             accent: None,
             open_counts: Default::default(),
             notifications: true,
+            refresh_secs: default_refresh(),
         }
     }
 }

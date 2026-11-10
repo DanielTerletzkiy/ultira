@@ -162,7 +162,7 @@ impl Hub {
                 this.fetch_avatars(cx);
                 // The first full load is the baseline later checks are compared with.
                 if this.watch.is_none() {
-                    this.check_for_changes(cx);
+                    this.check_for_changes(true, cx);
                 }
             },
         );

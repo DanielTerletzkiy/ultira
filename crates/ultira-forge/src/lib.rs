@@ -120,6 +120,14 @@ impl Build {
 }
 
 impl PullRequest {
+    /// Takes reviewers, tasks, build and comments from an earlier fetch of the same PR.
+    pub fn reuse_details(&mut self, earlier: &PullRequest) {
+        self.reviewers = earlier.reviewers.clone();
+        self.tasks = earlier.tasks;
+        self.build = earlier.build;
+        self.comments = earlier.comments.or(self.comments);
+    }
+
     pub fn approvers(&self) -> Vec<&str> {
         self.reviewers.iter().filter(|r| r.review == Review::Approved).map(|r| r.name.as_str()).collect()
     }
@@ -222,12 +230,17 @@ impl Forges {
     /// Fills in reviewers' verdicts, tasks and build status for up to 60 PRs, in parallel.
     /// A PR whose details can't be fetched keeps the data it already had.
     pub fn enrich(&self, found: &mut Found) {
-        let n = found.pull_requests.len().min(60);
-        let chunk = n.div_ceil(8).max(1);
+        self.enrich_where(found, |_| true);
+    }
+
+    /// [`Forges::enrich`] for the PRs `needs` selects only.
+    pub fn enrich_where(&self, found: &mut Found, needs: impl Fn(&PullRequest) -> bool) {
+        let mut targets: Vec<&mut PullRequest> = found.pull_requests.iter_mut().filter(|pr| needs(pr)).take(60).collect();
+        let chunk = targets.len().div_ceil(8).max(1);
         std::thread::scope(|s| {
-            for part in found.pull_requests[..n].chunks_mut(chunk) {
+            for part in targets.chunks_mut(chunk) {
                 s.spawn(move || {
-                    for pr in part {
+                    for pr in part.iter_mut() {
                         // Best effort: on failure the PR simply keeps its list data.
                         let _ = match pr.provider {
                             Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.enrich(pr)),
@@ -264,11 +277,17 @@ impl Forges {
     /// Runs `query` against every provider in parallel. `repos` are the local projects' remotes;
     /// providers without a cross-repository API search those.
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Found {
+        self.find_with(query, repos, true)
+    }
+
+    /// Like [`Forges::find`]; with `scan_cloud_repos == false`, Bitbucket Cloud's "reviewing" lookup
+    /// (one request per repository) is skipped, for frequent lightweight checks.
+    pub fn find_with(&self, query: &Query, repos: &[RepoRef], scan_cloud_repos: bool) -> Found {
         let repos_for = |p: Provider| repos.iter().filter(|r| r.provider == p).cloned().collect::<Vec<_>>();
         let mut found = Found::default();
         std::thread::scope(|s| {
             let mut jobs = Vec::new();
-            if let Some(cloud) = &self.bitbucket_cloud {
+            if let Some(cloud) = self.bitbucket_cloud.as_ref().filter(|_| scan_cloud_repos || *query != Query::Reviewing) {
                 let repos = repos_for(Provider::BitbucketCloud);
                 jobs.push(("Bitbucket Cloud", s.spawn(move || cloud.find(query, &repos))));
             }

@@ -95,6 +95,10 @@ pub struct Hub {
     pub(crate) pr_dialog: Option<PrDialog>,
     /// What the last background check saw; notifications report the difference.
     pub(crate) watch: Option<crate::watch::Snapshot>,
+    pub(crate) git_watch: Option<crate::gitwatch::GitWatch>,
+    pub(crate) dirty_repos: crate::gitwatch::DirtyRepos,
+    /// When the last full (expensive) background check ran.
+    pub(crate) last_full: Option<std::time::Instant>,
 
     pub(crate) settings: SettingsForm,
     pub(crate) settings_section: SettingsSection,
@@ -173,6 +177,9 @@ impl Hub {
             prs_request: String::new(),
             pr_dialog: None,
             watch: None,
+            last_full: None,
+            git_watch: None,
+            dirty_repos: Default::default(),
             settings,
             settings_section: SettingsSection::Jira,
             #[cfg(feature = "screenshot")]
@@ -225,6 +232,7 @@ impl Hub {
             crate::projects::set_ide_icons(&catalog);
             this.catalog = catalog;
             this.projects = projects;
+            this.watch_projects(cx);
             this.scanning = false;
             this.set_message(format!("{} projects", this.projects.len()));
             this.apply_filter(cx);

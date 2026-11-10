@@ -23,16 +23,18 @@ pub enum SettingsSection {
     BitbucketServer,
     GitHub,
     Projects,
+    Updates,
     Appearance,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 6] = [
+    pub(crate) const ALL: [SettingsSection; 7] = [
         SettingsSection::Jira,
         SettingsSection::BitbucketCloud,
         SettingsSection::BitbucketServer,
         SettingsSection::GitHub,
         SettingsSection::Projects,
+        SettingsSection::Updates,
         SettingsSection::Appearance,
     ];
 
@@ -43,6 +45,7 @@ impl SettingsSection {
             SettingsSection::BitbucketServer => "Bitbucket Server",
             SettingsSection::GitHub => "GitHub",
             SettingsSection::Projects => "Projects",
+            SettingsSection::Updates => "Refresh & notifications",
             SettingsSection::Appearance => "Appearance",
         }
     }
@@ -54,6 +57,7 @@ impl SettingsSection {
             SettingsSection::BitbucketServer => IconName::Server,
             SettingsSection::GitHub => IconName::Github,
             SettingsSection::Projects => IconName::FolderGit2,
+            SettingsSection::Updates => IconName::Bell,
             SettingsSection::Appearance => IconName::Palette,
         }
     }
@@ -279,6 +283,8 @@ impl Hub {
             SettingsSection::BitbucketServer => forge(Provider::BitbucketServer),
             SettingsSection::GitHub => forge(Provider::GitHub),
             SettingsSection::Projects | SettingsSection::Appearance => GREEN,
+            SettingsSection::Updates if self.config.notifications => GREEN,
+            SettingsSection::Updates => TEXT_FAINT,
         }
     }
 
@@ -290,6 +296,57 @@ impl Hub {
         let text = crate::theme::hex_string(hex);
         self.settings.accent.update(cx, |i, cx| i.set_value(text, window, cx));
         cx.notify();
+    }
+
+    fn render_updates(&self, cx: &mut Context<Self>) -> Div {
+        let current = self.config.refresh_secs;
+        v_flex()
+            .gap_5()
+            .child(ui::muted("How often Ultira checks Jira and your pull requests in the background. Project folders are watched live, so git changes appear within seconds regardless."))
+            .child(ui::label("Check every"))
+            .child(h_flex().child(ui::segmented().children(crate::notify::INTERVALS.iter().map(|(secs, label)| {
+                let secs = *secs;
+                ui::segment(SharedString::from(format!("interval-{secs}")), *label, current == secs).on_click(cx.listener(move |this, _, _, cx| {
+                    this.config.refresh_secs = secs;
+                    this.save_config();
+                    this.set_message(format!("Checking every {}", crate::notify::INTERVALS.iter().find(|(s, _)| *s == secs).map(|(_, l)| *l).unwrap_or("")));
+                    cx.notify();
+                }))
+            }))))
+            .child(ui::faint(
+                "Each check reads your tickets, your open pull requests, reviews waiting for you and the ticket you have open. PR details are only re-fetched when a PR changed. Bitbucket Cloud's \"waiting for my review\" has to be searched repo by repo, so that scan runs at most every 5 minutes — Bitbucket allows about 1,000 API calls per hour.",
+            ))
+            .child(ui::label("Notifications"))
+            .child(
+                h_flex()
+                    .id("toggle-notifications")
+                    .gap_3()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.notifications = !this.config.notifications;
+                        this.save_config();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .h(px(24.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .p(px(3.))
+                            .bg(if self.config.notifications { c(GREEN) } else { c(0x4e5058) })
+                            .flex()
+                            .when(self.config.notifications, |el| el.justify_end())
+                            .child(div().size(px(18.)).rounded_full().bg(c(TEXT))),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(15.)).font_medium().child("System notifications"))
+                            .child(ui::faint("New tickets assigned to you, review requests, approvals, requested changes, builds, merges and comments. Clicking one opens it. Needs Ultira.app (scripts/bundle-macos.sh).")),
+                    ),
+            )
     }
 
     fn render_appearance(&self, cx: &mut Context<Self>) -> Div {
@@ -340,34 +397,6 @@ impl Hub {
                     .child(ui::outline_button("reset-accent", None, "Reset").on_click(cx.listener(|this, _, window, cx| {
                         this.apply_accent(crate::theme::DEFAULT_ACCENT, window, cx)
                     }))),
-            )
-            .child(ui::label("Notifications"))
-            .child(
-                h_flex()
-                    .id("toggle-notifications")
-                    .gap_3()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.config.notifications = !this.config.notifications;
-                        this.save_config();
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(40.))
-                            .h(px(24.))
-                            .rounded_full()
-                            .p(px(3.))
-                            .bg(if self.config.notifications { c(GREEN) } else { c(0x4e5058) })
-                            .flex()
-                            .when(self.config.notifications, |el| el.justify_end())
-                            .child(div().size(px(18.)).rounded_full().bg(c(TEXT))),
-                    )
-                    .child(
-                        v_flex()
-                            .child(div().text_size(px(15.)).font_medium().child("System notifications"))
-                            .child(ui::faint("New tickets assigned to you, review requests, approvals, requested changes, builds, merges and comments. Checked every 3 minutes; clicking one opens it. Needs Ultira.app (scripts/bundle-macos.sh).")),
-                    ),
             )
             .child(ui::label("Preview"))
             .child(
@@ -524,6 +553,7 @@ impl Hub {
                         .child(div().text_size(px(14.)).child(r.display().to_string()))
                 }))
                 .child(ui::faint(format!("{} projects · {} IDEs installed", self.projects.len(), self.catalog.installed.len()))),
+            SettingsSection::Updates => self.render_updates(cx),
             SettingsSection::Appearance => self.render_appearance(cx),
         };
 

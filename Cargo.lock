@@ -7206,6 +7206,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "notify",
  "serde_json",
  "ultira-adf",
  "ultira-atlassian",

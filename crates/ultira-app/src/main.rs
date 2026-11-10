@@ -2,6 +2,7 @@ mod adf_view;
 mod avatars;
 mod details;
 mod dialog;
+mod gitwatch;
 mod home;
 mod hub;
 mod notify;

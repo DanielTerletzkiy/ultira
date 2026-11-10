@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+
 use gpui_kit::*;
 use ultira_atlassian::IssueQuery;
 use ultira_forge::Query;
@@ -14,8 +15,13 @@ use ultira_forge::Query;
 use crate::hub::{Hub, View};
 use crate::watch::{self, Event, PrSnapshot, Snapshot};
 
-const CHECK_EVERY: Duration = Duration::from_secs(3 * 60);
+/// Granularity of the scheduler; the configured interval is a multiple of this.
+const TICK: Duration = Duration::from_secs(5);
+/// Bitbucket Cloud can only find "waiting for my review" repo by repo (~1 request each), so that
+/// scan and a full detail refresh run at most this often, whatever the interval.
+const FULL_EVERY: Duration = Duration::from_secs(5 * 60);
 const MAX_PER_CHECK: usize = 5;
+pub(crate) const INTERVALS: &[(u64, &str)] = &[(30, "30 s"), (60, "1 min"), (180, "3 min"), (300, "5 min"), (600, "10 min"), (900, "15 min")];
 
 /// Where a notification leads; encoded in the notification tag so it survives the round trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,9 +95,17 @@ impl Hub {
             return;
         }
         cx.spawn(async move |this, cx| {
+            let mut waited = Duration::ZERO;
             loop {
-                cx.background_executor().timer(CHECK_EVERY).await;
-                if this.update(cx, |this, cx| this.check_for_changes(cx)).is_err() {
+                cx.background_executor().timer(TICK).await;
+                waited += TICK;
+                // Re-read every tick so a changed interval applies right away.
+                let Ok(interval) = this.read_with(cx, |this, _| Duration::from_secs(this.config.refresh_secs.max(30))) else { break };
+                if waited < interval {
+                    continue;
+                }
+                waited = Duration::ZERO;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                     break;
                 }
             }
@@ -99,25 +113,83 @@ impl Hub {
         .detach();
     }
 
+    /// One scheduled refresh: light every interval, full every few minutes.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let full = self.last_full.is_none_or(|at| at.elapsed() >= FULL_EVERY);
+        self.check_for_changes(full, cx);
+        self.refresh_open_ticket(full, cx);
+    }
+
+    /// Re-reads the open ticket (status, description, comments) without flicker; on full ticks
+    /// also its pull requests, branches and commits.
+    fn refresh_open_ticket(&mut self, full: bool, cx: &mut Context<Self>) {
+        let (Some(jira), Some(key)) = (self.jira.clone(), self.selected_issue.clone()) else { return };
+        if self.current_issue().is_none() {
+            return;
+        }
+        self.background(
+            cx,
+            move || (jira.issue(&key).ok(), jira.transitions(&key).ok()),
+            move |this, (issue, transitions), cx| {
+                let Some(issue) = issue.filter(|i| Some(&i.summary.key) == this.selected_issue.as_ref()) else { return };
+                if this.context.as_ref().is_some_and(|c| c.key == issue.summary.key) {
+                    this.context = Some(issue.summary.clone());
+                }
+                this.issue = Some(issue);
+                if let Some(transitions) = transitions {
+                    this.transitions = transitions;
+                }
+                this.fetch_avatars(cx);
+                if full {
+                    this.load_prs(cx);
+                    this.load_dev(cx);
+                }
+            },
+        );
+    }
+
     /// Refreshes assigned tickets and PRs, then notifies about differences to the last check.
-    pub(crate) fn check_for_changes(&mut self, cx: &mut Context<Self>) {
+    /// Light checks reuse PR details that can't have changed and skip the per-repo review scan.
+    pub(crate) fn check_for_changes(&mut self, full: bool, cx: &mut Context<Self>) {
         let jira = self.jira.clone();
         let forges = self.forges.clone();
         let repos = self.repos(None);
+        let previous: Vec<ultira_forge::PullRequest> = self.mine.pull_requests.iter().chain(&self.reviewing.pull_requests).cloned().collect();
+        if full {
+            self.last_full = Some(std::time::Instant::now());
+        }
         self.background(
             cx,
             move || {
                 let assigned = jira.and_then(|j| j.search(IssueQuery::Assigned.jql(), 100).ok());
-                let (mut mine, mut reviewing) = (forges.find(&Query::Mine, &repos), forges.find(&Query::Reviewing, &repos));
-                forges.enrich(&mut mine);
-                forges.enrich(&mut reviewing);
+                let mut mine = forges.find(&Query::Mine, &repos);
+                let mut reviewing = forges.find_with(&Query::Reviewing, &repos, full);
+                if !full {
+                    // Keep the Bitbucket Cloud review requests from the last full scan.
+                    reviewing.merge(previous.iter().filter(|p| p.provider == ultira_forge::Provider::BitbucketCloud && p.state.is_open()).cloned());
+                }
+                // Details only change when the PR does (or while a build is still running).
+                let mut stale = std::collections::BTreeSet::new();
+                for pr in mine.pull_requests.iter_mut().chain(reviewing.pull_requests.iter_mut()) {
+                    match previous.iter().find(|p| p.identity() == pr.identity()) {
+                        Some(earlier) if !full && earlier.updated == pr.updated && earlier.build.is_none_or(|b| b.state != ultira_forge::BuildState::Running) => {
+                            pr.reuse_details(earlier)
+                        }
+                        _ => {
+                            stale.insert(pr.identity());
+                        }
+                    }
+                }
+                forges.enrich_where(&mut mine, |pr| stale.contains(&pr.identity()));
+                forges.enrich_where(&mut reviewing, |pr| stale.contains(&pr.identity()));
                 (assigned, mine, reviewing)
             },
             |this, (assigned, mine, reviewing), cx| {
                 // A failed lookup must not look like "everything disappeared" next time.
                 let assigned = match assigned {
                     Some(list) => list,
-                    None => return,
+                    None if this.jira.is_some() => return,
+                    None => Vec::new(),
                 };
                 let snapshot = Snapshot::new(&assigned, &mine.pull_requests, &reviewing.pull_requests);
                 this.mine = mine;
