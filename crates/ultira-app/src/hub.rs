@@ -109,6 +109,8 @@ pub struct Hub {
     pub(crate) watch: Option<crate::watch::Snapshot>,
     pub(crate) git_watch: Option<crate::gitwatch::GitWatch>,
     pub(crate) history: crate::nav::History,
+    /// Notifications already shown (persisted), so nothing is announced twice.
+    pub(crate) notified: crate::watch::Ledger,
     /// Running AI agents, refreshed live (see `agents.rs`).
     pub(crate) agents: Vec<ultira_agents::Agent>,
     pub(crate) agent_sources: Arc<ultira_agents::Agents>,
@@ -213,6 +215,7 @@ impl Hub {
             last_full: None,
             git_watch: None,
             history: Default::default(),
+            notified: crate::watch::Ledger::load(),
             agents: Vec::new(),
             agent_sources: Arc::new(ultira_agents::Agents::detect()),
             agent_watch: None,

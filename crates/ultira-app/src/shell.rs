@@ -121,8 +121,8 @@ impl Hub {
             )
             .child(item("rail-home", IconName::House, "Home", View::Home, 0))
             .child(item("rail-tickets", IconName::Ticket, "Tickets", View::Tickets, doing))
-            .child(item("rail-projects", IconName::FolderGit2, "Projects", View::Projects, 0))
             .child(item("rail-prs", IconName::GitPullRequest, "Pull requests", View::PullRequests, self.reviewing.pull_requests.len()))
+            .child(item("rail-projects", IconName::FolderGit2, "Projects", View::Projects, 0))
             .child(div().flex_1())
             .child(item("rail-settings", IconName::Settings, "Settings", View::Settings, 0))
     }

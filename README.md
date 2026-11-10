@@ -69,9 +69,13 @@ Tokens live in one keychain item, so macOS asks once ("Always Allow" covers all 
 ad-hoc signature that answer is tied to the exact build, so it is asked again after each rebuild. To make
 it stick, create a local signing certificate once:
 
-1. Keychain Access → menu **Keychain Access → Certificate Assistant → Create a Certificate…**
-2. Name **Ultira Local Signing**, Identity Type **Self Signed Root**, Certificate Type **Code Signing** → Create.
-3. Run `scripts/bundle-macos.sh --install` again; it signs with that certificate from now on.
+```bash
+scripts/setup-signing.sh
+```
+
+It creates the self-signed **Ultira Local Signing** certificate in your login keychain (macOS asks for your
+password once, to trust it for code signing). Then run `scripts/bundle-macos.sh --install` again and answer
+the next keychain prompt with **Always Allow** — it stays allowed across rebuilds from then on.
 
 ## Run
 

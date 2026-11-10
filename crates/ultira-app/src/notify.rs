@@ -191,17 +191,19 @@ impl Hub {
                     None if this.jira.is_some() => return,
                     None => Vec::new(),
                 };
-                let snapshot = Snapshot::new(&assigned, &mine.pull_requests, &reviewing.pull_requests);
+                let snapshot = Snapshot::new(chrono::Utc::now(), &assigned, &mine.pull_requests, &reviewing.pull_requests);
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.fetch_avatars(cx);
                 if this.jira.is_some() {
                     this.load_issues(cx);
                 }
-                if let Some(previous) = this.watch.replace(snapshot.clone())
-                    && this.config.notifications
-                {
-                    this.notify_events(watch::diff(&previous, &snapshot), cx);
+                if let Some(previous) = this.watch.replace(snapshot.clone()) {
+                    // Record even with notifications off, so turning them on doesn't replay history.
+                    let events = this.notified.take_new(watch::diff(&previous, &snapshot), snapshot.taken);
+                    if this.config.notifications {
+                        this.notify_events(events, cx);
+                    }
                 }
             },
         );
