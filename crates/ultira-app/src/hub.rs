@@ -96,6 +96,7 @@ pub struct Hub {
     /// What the last background check saw; notifications report the difference.
     pub(crate) watch: Option<crate::watch::Snapshot>,
     pub(crate) git_watch: Option<crate::gitwatch::GitWatch>,
+    pub(crate) history: crate::nav::History,
     pub(crate) dirty_repos: crate::gitwatch::DirtyRepos,
     /// When the last full (expensive) background check ran.
     pub(crate) last_full: Option<std::time::Instant>,
@@ -179,6 +180,7 @@ impl Hub {
             watch: None,
             last_full: None,
             git_watch: None,
+            history: Default::default(),
             dirty_repos: Default::default(),
             settings,
             settings_section: SettingsSection::Jira,

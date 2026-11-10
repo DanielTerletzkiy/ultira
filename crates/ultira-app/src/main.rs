@@ -5,6 +5,7 @@ mod dialog;
 mod gitwatch;
 mod home;
 mod hub;
+mod nav;
 mod notify;
 mod projects;
 mod pulls;
@@ -39,6 +40,7 @@ fn main() {
         gpui_kit::init(cx);
         let accent = ultira_atlassian::Config::load().accent.as_deref().and_then(theme::parse_hex).unwrap_or(theme::DEFAULT_ACCENT);
         theme::init(cx, accent);
+        nav::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

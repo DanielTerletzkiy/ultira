@@ -11,6 +11,7 @@ use ultira_forge::PrState;
 use ultira_atlassian::IssueQuery;
 
 use crate::hub::{Hub, View};
+use crate::nav;
 use crate::pulls::PrTab;
 use crate::theme::{self, APP, BORDER, CARD, GREEN, MAIN, SIDEBAR, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
@@ -394,6 +395,7 @@ impl Render for Hub {
             self.screenshot.tick(!self.scanning && !self.projects.is_empty() && !self.issue_loading, window, cx);
         }
 
+        self.record_page();
         let page = match self.view {
             View::Home => self.render_home_page(cx),
             View::Tickets if self.ticket_open && self.current_issue().is_some() => self.render_ticket_page(cx),
@@ -407,6 +409,10 @@ impl Render for Hub {
         div()
             .relative()
             .size_full()
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, _, cx| this.go(-1, cx)))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, _, cx| this.go(1, cx)))
+            .on_action(cx.listener(|this, _: &nav::Back, _, cx| this.go(-1, cx)))
+            .on_action(cx.listener(|this, _: &nav::Forward, _, cx| this.go(1, cx)))
             .bg(c(APP))
             .text_color(c(TEXT))
             .text_size(px(15.))
