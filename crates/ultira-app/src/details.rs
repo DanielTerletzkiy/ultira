@@ -89,7 +89,7 @@ impl Hub {
             })
             .children(prs.into_iter().enumerate().map(|(i, pr)| compact_pr(i, pr)));
 
-        let agents = self.render_agents_panel("ticket-agent", self.agents_for_ticket(&s.key), cx);
+        let agents = self.render_agents_panel("ticket-agent", self.agents_for_ticket(&s.key), true, cx);
         v_flex().w(px(380.)).flex_shrink_0().gap_5().child(details).child(branches).child(pulls).child(agents).into_any_element()
     }
 

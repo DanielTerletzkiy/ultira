@@ -215,12 +215,20 @@ impl Hub {
             .into_any_element()
     }
 
-    /// Ticket and project pages: the agents working there.
-    pub(crate) fn render_agents_panel(&self, id: &'static str, agents: Vec<&Agent>, cx: &mut Context<Self>) -> AnyElement {
+    /// Ticket and project pages: the agents working there. On a ticket, `can_start` adds the
+    /// "Start agent" button.
+    pub(crate) fn render_agents_panel(&self, id: &'static str, agents: Vec<&Agent>, can_start: bool, cx: &mut Context<Self>) -> AnyElement {
         let rows: Vec<AnyElement> = agents.iter().enumerate().map(|(i, a)| self.agent_row((id, i), a, cx).into_any_element()).collect();
         ui::card()
             .flex_shrink_0()
-            .child(ui::card_header("Agents", Self::agent_counts(&agents)))
+            .child(ui::card_header("Agents", Self::agent_counts(&agents)).when(can_start, |el| {
+                el.child(
+                    ui::accent_button("start-agent-open", Some(IconName::Play), "Start agent")
+                        .h(px(30.))
+                        .text_size(px(13.))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_agent_dialog(window, cx))),
+                )
+            }))
             .when(agents.is_empty(), |el| el.child(div().px_5().pb_4().child(ui::faint("No agent is working here."))))
             .children(rows)
             .into_any_element()

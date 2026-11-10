@@ -416,6 +416,10 @@ impl Render for Hub {
                     self.open_pr_dialog(project, branch, window, cx);
                 }
             }
+            // `ULTIRA_AGENT_DIALOG=1` opens the Start agent dialog on the demo ticket.
+            if std::env::var_os("ULTIRA_AGENT_DIALOG").is_some() && self.agent_dialog.is_none() && !self.projects.is_empty() && self.current_issue().is_some() {
+                self.open_agent_dialog(window, cx);
+            }
             self.screenshot.tick(!self.scanning && !self.projects.is_empty() && !self.issue_loading, window, cx);
         }
 
@@ -451,5 +455,6 @@ impl Render for Hub {
                 ),
             )
             .when_some(self.render_pr_dialog(cx), |el, dialog| el.child(dialog))
+            .when_some(self.render_agent_dialog(cx), |el, dialog| el.child(dialog))
     }
 }

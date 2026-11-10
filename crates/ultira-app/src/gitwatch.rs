@@ -77,7 +77,7 @@ impl Hub {
         .detach();
     }
 
-    fn refresh_projects(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_projects(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let catalog = self.catalog.clone();
         self.background(
             cx,

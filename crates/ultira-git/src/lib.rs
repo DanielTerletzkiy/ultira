@@ -199,6 +199,40 @@ pub fn checkout_branch(repo: &Path, branch: &str) -> Result<Checkout> {
     Ok(Checkout::NewWorktree(path))
 }
 
+/// A checkout of `branch` for an AI agent: wherever it is already checked out, else a new
+/// sibling worktree. Unlike [`checkout_branch`] it never switches an existing checkout, so an
+/// agent can't pull the branch out from under you or another agent.
+pub fn agent_worktree(repo: &Path, branch: &str) -> Result<Checkout> {
+    let status = status(repo)?;
+    if let Some(wt) = status.worktree_for(branch) {
+        return Ok(Checkout::AlreadyThere(wt.path.clone()));
+    }
+    let path = worktree_path(repo, branch);
+    let path_str = path.to_string_lossy();
+    if status.branches.iter().any(|b| b == branch) {
+        git(repo, &["worktree", "add", &path_str, branch])?;
+    } else {
+        let base = status.default_branch.clone().unwrap_or_else(|| "HEAD".into());
+        git(repo, &["worktree", "add", "-b", branch, &path_str, &base])?;
+    }
+    Ok(Checkout::NewWorktree(path))
+}
+
+/// Adds `pattern` to the repository's local ignore list (`info/exclude`, shared by all
+/// worktrees, never committed) unless it's already there.
+pub fn exclude(repo: &Path, pattern: &str) -> Result<()> {
+    let common = PathBuf::from(git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim());
+    let file = common.join("info/exclude");
+    let current = std::fs::read_to_string(&file).unwrap_or_default();
+    if current.lines().any(|l| l.trim() == pattern) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(common.join("info"))?;
+    let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
+    std::fs::write(&file, format!("{current}{sep}{pattern}\n"))?;
+    Ok(())
+}
+
 /// The upstream (`origin/x`) of a local branch, if it tracks one.
 pub fn upstream(repo: &Path, branch: &str) -> Option<String> {
     git(repo, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{upstream}}")]).ok().map(|s| s.trim().to_string())
@@ -279,6 +313,20 @@ mod tests {
     fn sh(dir: &Path, args: &[&str]) {
         let ok = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success();
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn agent_worktree_never_switches_and_exclude_is_idempotent() {
+        let (_tmp, repo) = fixture();
+        let before = head_branch(&repo);
+        let first = agent_worktree(&repo, "ABC-9-agent").unwrap();
+        assert!(matches!(first, Checkout::NewWorktree(_)));
+        assert_eq!(head_branch(&repo), before, "main checkout untouched");
+        assert!(matches!(agent_worktree(&repo, "ABC-9-agent").unwrap(), Checkout::AlreadyThere(p) if p == first.path()));
+        exclude(first.path(), ".ultira/").unwrap();
+        exclude(&repo, ".ultira/").unwrap();
+        let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+        assert_eq!(text.lines().filter(|l| *l == ".ultira/").count(), 1);
     }
 
     #[test]

@@ -338,7 +338,7 @@ impl Hub {
                     .when_some(self.render_context_embed(index, cx), |el, embed| el.child(embed))
                     .child(ides)
                     .when(!self.agents_for_project(index).is_empty(), |el| {
-                        el.child(self.render_agents_panel("project-agent", self.agents_for_project(index), cx))
+                        el.child(self.render_agents_panel("project-agent", self.agents_for_project(index), false, cx))
                     })
                     .child(branches)
                     .children(worktrees),

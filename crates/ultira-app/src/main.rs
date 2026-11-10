@@ -1,6 +1,8 @@
 mod adf_view;
+mod agent_dialog;
 mod agents;
 mod avatars;
+mod brief;
 mod details;
 mod dialog;
 mod gitwatch;

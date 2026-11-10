@@ -102,6 +102,7 @@ pub struct Hub {
     /// Identifies the latest lookup, so slower stale ones are dropped.
     pub(crate) prs_request: String,
     pub(crate) pr_dialog: Option<PrDialog>,
+    pub(crate) agent_dialog: Option<crate::agent_dialog::AgentDialog>,
     /// What the last background check saw; notifications report the difference.
     pub(crate) watch: Option<crate::watch::Snapshot>,
     pub(crate) git_watch: Option<crate::gitwatch::GitWatch>,
@@ -197,6 +198,7 @@ impl Hub {
             overview_loading: false,
             prs_request: String::new(),
             pr_dialog: None,
+            agent_dialog: None,
             watch: None,
             last_full: None,
             git_watch: None,

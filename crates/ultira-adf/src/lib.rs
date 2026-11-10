@@ -6,6 +6,10 @@
 
 use serde_json::Value;
 
+mod markdown;
+
+pub use markdown::to_markdown;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Paragraph(Vec<Inline>),

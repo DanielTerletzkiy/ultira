@@ -5,11 +5,13 @@
 //! only sees [`Agent`], never a particular tool.
 
 mod claude;
+mod launch;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub use claude::ClaudeCode;
+pub use launch::{Start, Started, Target, Terminal, start};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tool {
