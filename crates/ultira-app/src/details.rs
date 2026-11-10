@@ -55,7 +55,7 @@ impl Hub {
                     .pb_3()
                     .child(prop("Assignee", person(s.assignee.as_ref())))
                     .child(prop("Reporter", person(issue.reporter.as_ref())))
-                    .child(prop("Priority", div().child(s.priority.clone().unwrap_or_else(|| "None".into())).into_any_element()))
+                    .child(prop("Priority", crate::tickets::priority_badge(s.priority.as_deref()).text_size(px(15.)).text_color(c(TEXT)).into_any_element()))
                     .child(prop("Created", div().child(ago(&issue.created)).into_any_element()))
                     .child(prop("Updated", div().child(ago(&s.updated)).into_any_element()))
                     .when(!issue.labels.is_empty(), |el| {

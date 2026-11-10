@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_adf::Block;
@@ -13,9 +13,9 @@ use ultira_atlassian::{Issue, IssueQuery, IssueSummary, Jira, JiraConfig};
 use ultira_forge::dev_status;
 
 use crate::adf_view;
-use crate::hub::{Hub, View};
+use crate::hub::{Hub, TicketSort, View};
 use crate::shell::{page_body, page_header};
-use crate::theme::{self, BORDER, GREEN, RED, SURFACE, TEXT_FAINT, TEXT_MUTED, c};
+use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, RED, SURFACE, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
 
 impl Hub {
@@ -152,10 +152,21 @@ impl Hub {
 
     fn filtered_issues(&self, cx: &App) -> Vec<&IssueSummary> {
         let q = self.search.read(cx).value().to_lowercase();
-        self.issues
+        let mut issues: Vec<&IssueSummary> = self
+            .issues
             .iter()
             .filter(|i| q.is_empty() || i.key.to_lowercase().contains(&q) || i.summary.to_lowercase().contains(&q))
-            .collect()
+            .collect();
+        if self.ticket_sort == TicketSort::Priority {
+            // Stable: equal priorities keep Jira's order.
+            issues.sort_by_key(|i| priority_rank(i.priority.as_deref()));
+        }
+        issues
+    }
+
+    pub(crate) fn set_ticket_sort(&mut self, sort: TicketSort, cx: &mut Context<Self>) {
+        self.ticket_sort = sort;
+        cx.notify();
     }
 
     /// Branches and commits Jira's development panel links to the ticket (the Server tab).
@@ -269,10 +280,17 @@ impl Hub {
                 stat_caption(self.context.as_ref().map(|c| c.status.name.clone()).unwrap_or_else(|| "Pin a ticket to scope your work".into())),
             ));
 
+        let jira_order = if self.query == IssueQuery::Recent { "Last viewed" } else { "Updated" };
+        let sort = |id: &'static str, label: &'static str, value: TicketSort| {
+            ui::segment(id, label, self.ticket_sort == value).on_click(cx.listener(move |this, _, _, cx| this.set_ticket_sort(value, cx)))
+        };
         let table = ui::card()
             .flex_shrink_0()
             .child(
-                ui::card_header(self.query.label(), format!("{shown} tickets")).when(self.issues_loading, |el| el.child(ui::faint("Loading…"))),
+                ui::card_header(self.query.label(), format!("{shown} tickets"))
+                    .when(self.issues_loading, |el| el.child(ui::faint("Loading…")))
+                    .child(ui::faint("Sort"))
+                    .child(ui::segmented().child(sort("sort-jira", jira_order, TicketSort::Jira)).child(sort("sort-priority", "Priority", TicketSort::Priority))),
             )
             .child(
                 h_flex()
@@ -331,7 +349,7 @@ impl Hub {
                     ),
             )
             .child(h_flex().w(px(150.)).child(ui::pill(issue.status.name.clone(), theme::status_hex(issue.status.category))))
-            .child(div().w(px(90.)).text_size(px(14.)).text_color(c(TEXT_MUTED)).child(issue.priority.clone().unwrap_or_default()))
+            .child(h_flex().w(px(90.)).child(priority_badge(issue.priority.as_deref())))
             .child(
                 h_flex().w(px(170.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match assignee {
                     Some((name, avatar)) => el.child(ui::avatar_img(&name, avatar.as_deref(), 22.)).child(div().truncate().child(name)),
@@ -501,5 +519,49 @@ pub(crate) fn ago(iso: &str) -> String {
         3600..86400 => format!("{}h ago", secs / 3600),
         86400..604800 => format!("{}d ago", secs / 86400),
         _ => time.format("%d %b %Y").to_string(),
+    }
+}
+
+/// Sort rank of a Jira priority, most urgent first. Names cover Jira's default scheme and the
+/// classic Blocker…Trivial one; unknown or missing priorities sit with Medium.
+pub(crate) fn priority_rank(name: Option<&str>) -> u8 {
+    match name.unwrap_or_default().to_lowercase().as_str() {
+        "blocker" | "highest" | "critical" | "showstopper" | "urgent" => 0,
+        "high" | "major" => 1,
+        "low" | "minor" => 3,
+        "lowest" | "trivial" => 4,
+        _ => 2,
+    }
+}
+
+/// Jira-style priority marker: coloured arrows plus the name.
+pub(crate) fn priority_badge(name: Option<&str>) -> Div {
+    let (icon, hex) = match (name, priority_rank(name)) {
+        (None, _) => (IconName::Minus, TEXT_FAINT),
+        (_, 0) => (IconName::ChevronsUp, RED),
+        (_, 1) => (IconName::ChevronUp, RED),
+        (_, 3) => (IconName::ChevronDown, BLUE),
+        (_, 4) => (IconName::ChevronsDown, BLUE),
+        _ => (IconName::Equal, AMBER),
+    };
+    h_flex()
+        .gap_1p5()
+        .text_size(px(14.))
+        .text_color(c(TEXT_MUTED))
+        .child(Icon::new(icon).small().text_color(c(hex)))
+        .child(div().truncate().child(name.unwrap_or("None").to_string()))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::priority_rank;
+
+    #[test]
+    fn priorities_rank_most_urgent_first() {
+        let names = [Some("Lowest"), None, Some("Critical"), Some("Medium"), Some("High"), Some("Minor"), Some("Blocker")];
+        let mut sorted = names;
+        sorted.sort_by_key(|n| priority_rank(*n));
+        assert_eq!(sorted, [Some("Critical"), Some("Blocker"), Some("High"), None, Some("Medium"), Some("Minor"), Some("Lowest")]);
     }
 }

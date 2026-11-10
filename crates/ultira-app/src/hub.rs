@@ -33,6 +33,14 @@ pub enum ProjectSort {
     Name,
 }
 
+/// Ticket list order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TicketSort {
+    /// As Jira returns them (most recently updated or viewed first).
+    Jira,
+    Priority,
+}
+
 /// Which branches the ticket panel lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BranchTab {
@@ -61,6 +69,7 @@ pub struct Hub {
     pub(crate) jira: Option<Arc<Jira>>,
     pub(crate) me: Option<User>,
     pub(crate) query: IssueQuery,
+    pub(crate) ticket_sort: TicketSort,
     pub(crate) issues: Vec<IssueSummary>,
     pub(crate) issues_loading: bool,
     pub(crate) jira_error: Option<SharedString>,
@@ -152,6 +161,7 @@ impl Hub {
             jira: None,
             me: None,
             query: IssueQuery::Assigned,
+            ticket_sort: TicketSort::Jira,
             issues: Vec::new(),
             issues_loading: false,
             jira_error: None,
