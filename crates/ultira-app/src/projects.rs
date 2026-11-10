@@ -161,7 +161,7 @@ impl Hub {
                     .flex_1()
                     .min_w_0()
                     .gap_3()
-                    .child(ui::letter_tile(&ui::initials(&project.name.replace(['-', '_'], " ")), ui::name_hex(&project.name), 34.))
+                    .child(project_tile(project, 34.))
                     .child(
                         v_flex()
                             .min_w_0()
@@ -225,6 +225,7 @@ impl Hub {
                 this.project_open = false;
                 cx.notify();
             })))
+            .child(div().pl_4().child(project_tile(project, 44.)))
             .child(header);
 
         let ides = ui::card()
@@ -459,6 +460,22 @@ pub(crate) fn ide_badge(ide_id: Option<&String>, suggested: bool) -> Div {
         base.bg(color).text_color(gpui_kit::white())
     };
     tile.child(short_label(id).to_string())
+}
+
+/// The project's own icon (from `.idea/`), otherwise its initials on a tinted tile.
+pub(crate) fn project_tile(project: &scan::Project, size: f32) -> Div {
+    match &project.icon {
+        Some(icon) => div()
+            .size(px(size))
+            .flex_shrink_0()
+            .rounded(px(8.))
+            .bg(c(theme::SURFACE))
+            .border_1()
+            .border_color(c(BORDER))
+            .p(px(size * 0.14))
+            .child(img(icon.clone()).size_full()),
+        None => ui::letter_tile(&ui::initials(&project.name.replace(['-', '_'], " ")), ui::name_hex(&project.name), size),
+    }
 }
 
 /// `~/Projects/x` instead of the full home path.

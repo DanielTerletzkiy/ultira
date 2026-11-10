@@ -23,6 +23,8 @@ pub struct Project {
     pub last_used: Option<SystemTime>,
     /// How many IDE history entries point at it (subfolders and worktrees included).
     pub ide_uses: usize,
+    /// The project's own icon (JetBrains `.idea/icon*.svg|png`), dark variant preferred.
+    pub icon: Option<PathBuf>,
 }
 
 impl Project {
@@ -89,7 +91,10 @@ pub fn project(catalog: &Catalog, path: &Path) -> Project {
     let ide_last = usage.iter().filter_map(|u| u.last_opened).max();
     let git_last = std::fs::metadata(path.join(".git/index")).and_then(|m| m.modified()).ok();
 
+    let icon = ["icon_dark.svg", "icon.svg", "icon_dark.png", "icon.png"].iter().map(|f| path.join(".idea").join(f)).find(|p| p.is_file());
+
     Project {
+        icon,
         last_used: ide_last.max(git_last),
         ide_uses: usage.len(),
         name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
