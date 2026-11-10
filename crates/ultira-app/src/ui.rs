@@ -6,7 +6,7 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::theme::{self, BORDER, CARD, HOVER, SELECTED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, WHITE, c, tint};
+use crate::theme::{self, AMBER, BORDER, CARD, HOVER, SELECTED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, WHITE, c, tint};
 
 /// Plain-text tooltip on any interactive element.
 pub trait TooltipText {
@@ -357,4 +357,34 @@ pub fn table_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .cursor_pointer()
         .when(selected, |el| el.bg(c(HOVER)))
         .hover(|el| el.bg(c(HOVER)))
+}
+
+/// Amber notice for providers that didn't answer, e.g. "Bitbucket Cloud: too many requests (429)…".
+/// `carried`: the list below holds what those providers returned last time.
+pub fn warning_banner(errors: &[String], carried: bool) -> Div {
+    v_flex()
+        .mx_5()
+        .mb_3()
+        .px_3()
+        .py_2p5()
+        .gap_1()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(tint(AMBER, 0.35))
+        .bg(tint(AMBER, 0.10))
+        .text_size(px(13.))
+        .children(errors.iter().map(|e| {
+            h_flex()
+                .gap_2()
+                .items_start()
+                .text_color(c(AMBER))
+                .child(Icon::new(IconName::TriangleAlert).small().mt(px(2.)))
+                .child(div().flex_1().min_w_0().child(e.clone()))
+        }))
+        .child(div().pl(px(22.)).text_color(c(TEXT_MUTED)).child(match (carried, errors.len() > 1) {
+            (true, false) => "Showing the last pull requests Ultira got from it; it tries again on the next refresh.",
+            (true, true) => "Showing the last pull requests Ultira got from them; it tries again on the next refresh.",
+            (false, false) => "Its pull requests are missing until it answers; Ultira tries again on the next refresh.",
+            (false, true) => "Their pull requests are missing until they answer; Ultira tries again on the next refresh.",
+        }))
 }

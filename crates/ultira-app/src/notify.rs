@@ -201,7 +201,7 @@ impl Hub {
                 }
                 (assigned, mine, reviewing, me)
             },
-            |this, (assigned, mine, reviewing, mut me), cx| {
+            |this, (assigned, mut mine, mut reviewing, mut me), cx| {
                 // A failed lookup must not look like "everything disappeared" next time.
                 let assigned = match assigned {
                     Some(list) => list,
@@ -215,6 +215,9 @@ impl Hub {
                 me.dedup();
                 this.my_names = me.clone();
                 let snapshot = Snapshot::new(chrono::Utc::now(), &assigned, &mine.pull_requests, &reviewing.pull_requests, &me);
+                // The snapshot above is the raw answer; the screen keeps what failed providers had.
+                mine.keep_failed_from(&this.mine);
+                reviewing.keep_failed_from(&this.reviewing);
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.fetch_avatars(cx);

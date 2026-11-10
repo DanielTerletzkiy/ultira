@@ -13,7 +13,7 @@ use ultira_ide::{product_name, short_label};
 use crate::hub::{Hub, ProjectSort};
 use crate::scan;
 use crate::shell::{page_body, page_header};
-use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, TEXT_FAINT, TEXT_MUTED, c};
+use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
 
 const MAX_BRANCHES: usize = 30;
@@ -315,6 +315,12 @@ impl Hub {
                     let armed = self.confirm_remove.as_ref() == Some(&wt.path);
                     let (remove_path, delete_branch) = (wt.path.clone(), verdict.as_ref().is_some_and(|v| v.delete_branch));
                     let suggest = verdict.as_ref().is_some_and(|v| v.cleanable);
+                    let removal = self.removals.get(&wt.path);
+                    let removing = matches!(removal, Some(crate::cleanup::Removal::Running));
+                    let refused = match removal {
+                        Some(crate::cleanup::Removal::Failed(err)) => Some(err.clone()),
+                        _ => None,
+                    };
                     ui::table_row(("wt", i), false)
                         .min_h(px(48.))
                         .child(Icon::new(IconName::FolderGit2).small().text_color(c(TEXT_FAINT)))
@@ -323,7 +329,8 @@ impl Hub {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().text_size(px(14.)).truncate().child(wt.branch.clone().unwrap_or_else(|| "detached".into())))
-                                .child(ui::faint(short_path(&wt.path, &project.path)).truncate()),
+                                .child(ui::faint(short_path(&wt.path, &project.path)).truncate())
+                                .when_some(refused, |el, err| el.child(div().pt_0p5().text_size(px(13.)).text_color(c(RED)).child(err))),
                         )
                         .when(wt.is_main, |el| el.child(ui::pill("main", TEXT_MUTED)))
                         .when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
@@ -332,7 +339,18 @@ impl Hub {
                                 .tooltip_text("Open worktree")
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx))),
                         )
-                        .when(!wt.is_main, |el| {
+                        .when(removing, |el| {
+                            el.child(
+                                h_flex()
+                                    .gap_2()
+                                    .px_2()
+                                    .text_size(px(13.))
+                                    .text_color(c(TEXT_MUTED))
+                                    .child(gpui_kit::component::spinner::Spinner::new().color(c(TEXT_MUTED)))
+                                    .child("Removing…"),
+                            )
+                        })
+                        .when(!wt.is_main && !removing, |el| {
                             el.child(if armed {
                                 ui::accent_button(("confirm-remove-wt", i), Some(IconName::Trash), "Remove?")
                                     .h(px(28.))

@@ -252,6 +252,10 @@ pub enum Query {
 pub struct Found {
     pub pull_requests: Vec<PullRequest>,
     pub errors: Vec<String>,
+    /// Providers that didn't answer: their PRs are missing, not gone.
+    pub failed: Vec<Provider>,
+    /// Some PRs of the failed providers are from an earlier answer ([`Found::keep_failed_from`]).
+    pub carried: bool,
 }
 
 impl Found {
@@ -262,6 +266,19 @@ impl Found {
                 None => self.pull_requests.push(pr),
             }
         }
+    }
+
+    /// Fills in, from an earlier answer, the PRs of providers that failed this time, so an outage
+    /// or a rate limit keeps the last known list instead of showing nothing.
+    pub fn keep_failed_from(&mut self, previous: &Found) {
+        if self.failed.is_empty() {
+            return;
+        }
+        let failed = self.failed.clone();
+        let kept: Vec<PullRequest> = previous.pull_requests.iter().filter(|pr| failed.contains(&pr.provider)).cloned().collect();
+        self.carried = !kept.is_empty();
+        self.merge(kept);
+        self.sort();
     }
 
     /// Open first, then by most recent update.
@@ -370,21 +387,28 @@ impl Forges {
             let mut jobs = Vec::new();
             if let Some(cloud) = self.bitbucket_cloud.as_ref().filter(|_| scan_cloud_repos || *query != Query::Reviewing) {
                 let repos = repos_for(Provider::BitbucketCloud);
-                jobs.push(("Bitbucket Cloud", s.spawn(move || cloud.find(query, &repos))));
+                jobs.push((Provider::BitbucketCloud, s.spawn(move || cloud.find(query, &repos))));
             }
             if let Some(server) = &self.bitbucket_server {
                 let repos = repos_for(Provider::BitbucketServer);
-                jobs.push(("Bitbucket Server", s.spawn(move || server.find(query, &repos))));
+                jobs.push((Provider::BitbucketServer, s.spawn(move || server.find(query, &repos))));
             }
             if let Some(github) = &self.github {
                 let repos = repos_for(Provider::GitHub);
-                jobs.push(("GitHub", s.spawn(move || github.find(query, &repos))));
+                jobs.push((Provider::GitHub, s.spawn(move || github.find(query, &repos))));
             }
-            for (name, job) in jobs {
+            for (provider, job) in jobs {
+                let name = if provider == Provider::BitbucketCloud { "Bitbucket Cloud" } else { provider.label() };
                 match job.join() {
                     Ok(Ok(prs)) => found.merge(prs),
-                    Ok(Err(err)) => found.errors.push(format!("{name}: {err:#}")),
-                    Err(_) => found.errors.push(format!("{name}: lookup crashed")),
+                    Ok(Err(err)) => {
+                        found.errors.push(format!("{name}: {err:#}"));
+                        found.failed.push(provider);
+                    }
+                    Err(_) => {
+                        found.errors.push(format!("{name}: lookup crashed"));
+                        found.failed.push(provider);
+                    }
                 }
             }
         });
@@ -495,6 +519,26 @@ mod tests {
             tasks: None,
             build: None,
         }
+    }
+
+    #[test]
+    fn failed_provider_keeps_its_last_prs() {
+        let mut gh = pr("https://github.com/o/r/pull/1", PrState::Open, "2026-11-01");
+        gh.provider = Provider::GitHub;
+        let mut cloud = pr("https://bitbucket.org/o/r/pull-requests/2", PrState::Open, "2026-11-02");
+        cloud.provider = Provider::BitbucketCloud;
+        let previous = Found { pull_requests: vec![gh.clone(), cloud.clone()], ..Default::default() };
+
+        // GitHub answered (its PR is gone now), Bitbucket Cloud was rate limited.
+        let mut now = Found { failed: vec![Provider::BitbucketCloud], errors: vec!["429".into()], ..Default::default() };
+        now.keep_failed_from(&previous);
+        assert!(now.carried);
+        assert_eq!(now.pull_requests.iter().map(|p| p.url.as_str()).collect::<Vec<_>>(), vec![cloud.url.as_str()]);
+
+        // Everyone answered: nothing is carried over.
+        let mut fresh = Found::default();
+        fresh.keep_failed_from(&previous);
+        assert!(fresh.pull_requests.is_empty() && !fresh.carried);
     }
 
     #[test]

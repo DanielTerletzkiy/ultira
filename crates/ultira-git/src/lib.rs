@@ -21,6 +21,8 @@ pub struct Worktree {
     pub is_main: bool,
     /// Changed or untracked files (linked worktrees only; the main one is in [`RepoStatus`]).
     pub dirty_files: usize,
+    /// Its folder was deleted by hand; git still lists it (as "prunable") until it's removed.
+    pub missing: bool,
 }
 
 /// What git knows about a local branch, for spotting finished work.
@@ -221,7 +223,7 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         status.branch_info.insert(name.to_string(), info);
     }
     status.worktrees = worktrees(repo)?;
-    for wt in status.worktrees.iter_mut().filter(|w| !w.is_main) {
+    for wt in status.worktrees.iter_mut().filter(|w| !w.is_main && !w.missing) {
         wt.dirty_files = git(&wt.path, &["status", "--porcelain", "--untracked-files=normal"]).map(|s| s.lines().count()).unwrap_or(0);
     }
     Ok(status)
@@ -243,11 +245,15 @@ pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
     for line in git(repo, &["worktree", "list", "--porcelain"])?.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
             list.extend(current.take());
-            current = Some(Worktree { path: PathBuf::from(path), branch: None, is_main: list.is_empty(), dirty_files: 0 });
-        } else if let Some(branch) = line.strip_prefix("branch ")
-            && let Some(wt) = current.as_mut() {
+            current = Some(Worktree { path: PathBuf::from(path), branch: None, is_main: list.is_empty(), dirty_files: 0, missing: false });
+        } else if let Some(wt) = current.as_mut() {
+            if let Some(branch) = line.strip_prefix("branch ") {
                 wt.branch = Some(branch.trim_start_matches("refs/heads/").to_string());
+            } else if line == "prunable" || line.starts_with("prunable ") {
+                // Also check the disk: git calls it prunable only once its gitdir pointer is gone.
+                wt.missing = !wt.path.exists();
             }
+        }
     }
     list.extend(current);
     Ok(list)
@@ -341,7 +347,16 @@ pub fn exclude(repo: &Path, pattern: &str) -> Result<()> {
 /// With `delete_branch`, also deletes its branch if fully merged (`git branch -d`); returns
 /// whether the branch was deleted.
 pub fn remove_worktree(repo: &Path, path: &Path, delete_branch: bool) -> Result<bool> {
-    let branch = worktrees(repo)?.into_iter().find(|w| w.path == path && !w.is_main).context("not a linked worktree of this repository")?.branch;
+    let wt = worktrees(repo)?.into_iter().find(|w| w.path == path && !w.is_main).context("not a linked worktree of this repository")?;
+    let branch = wt.branch;
+    // Folder already deleted: nothing left to lose, only git's bookkeeping to drop.
+    if wt.missing && !path.exists() {
+        git(repo, &["worktree", "remove", &path.to_string_lossy()])?;
+        return Ok(match branch {
+            Some(branch) if delete_branch => git(repo, &["branch", "-d", &branch]).is_ok(),
+            _ => false,
+        });
+    }
     // Our own checks, independent of the user's status config: git's own check honours
     // `status.showUntrackedFiles=no` and would delete untracked files, and it always deletes
     // ignored ones (`.env`, local config). Only regenerable ignored files may go.
@@ -356,7 +371,8 @@ pub fn remove_worktree(repo: &Path, path: &Path, delete_branch: bool) -> Result<
         .filter(|f| !regenerable(f))
         .collect();
     if !precious.is_empty() {
-        bail!("it has ignored files that would be lost: {}", precious.iter().take(5).copied().collect::<Vec<_>>().join(", "));
+        let more = if precious.len() > 5 { format!(" and {} more", precious.len() - 5) } else { String::new() };
+        bail!("it has ignored files that would be lost: {}{more}", precious.iter().take(5).copied().collect::<Vec<_>>().join(", "));
     }
     // No --force: git's own check stays a second guard against changes made in the meantime.
     git(repo, &["worktree", "remove", &path.to_string_lossy()])?;
@@ -557,6 +573,18 @@ mod tests {
         assert!(!is_linked_worktree(&repo));
         assert!(regenerable("target/") && regenerable("app/node_modules/") && regenerable("sub/.DS_Store"));
         assert!(!regenerable("rebuild.txt") && !regenerable("target") && !regenerable(".env"));
+    }
+
+    #[test]
+    fn worktree_deleted_by_hand_is_flagged_and_removable() {
+        let (_tmp, repo) = fixture();
+        let wt = agent_worktree(&repo, "ABC-5").unwrap().path().to_path_buf();
+        std::fs::remove_dir_all(&wt).unwrap();
+        let listed = status(&repo).unwrap().worktrees.into_iter().find(|w| w.path == wt).unwrap();
+        assert!(listed.missing && listed.dirty_files == 0);
+        assert!(remove_worktree(&repo, &wt, true).unwrap(), "bookkeeping dropped and the merged branch deleted");
+        assert!(status(&repo).unwrap().worktrees.iter().all(|w| w.path != wt));
+        assert!(!status(&repo).unwrap().branches.contains(&"ABC-5".to_string()));
     }
 
     #[test]

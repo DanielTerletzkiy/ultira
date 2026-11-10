@@ -173,7 +173,7 @@ impl Hub {
                             .child(seg("home-mine", format!("Mine · {}", self.mine.pull_requests.len()), PrTab::Mine)),
                     ),
             )
-            .children(found.errors.iter().map(|e| div().px_5().pt_3().text_size(px(13.)).text_color(c(theme::RED)).child(e.clone())))
+            .when(!found.errors.is_empty(), |el| el.child(div().pt_3().child(ui::warning_banner(&found.errors, found.carried))))
             .map(|el| {
                 if self.forges.is_empty() && found.pull_requests.is_empty() {
                     el.child(

@@ -68,6 +68,7 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
             401 => bail!("credentials rejected (401)"),
             403 => bail!("no permission (403): {detail}"),
             404 => bail!("not found (404): {detail}"),
+            429 => bail!("too many requests (429), the server is rate limiting Ultira for a while"),
             _ => bail!("HTTP {code}: {detail}"),
         }
     }

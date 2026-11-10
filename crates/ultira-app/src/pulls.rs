@@ -26,6 +26,7 @@ pub(crate) fn find_ticket_prs(jira: Option<&ultira_atlassian::Jira>, forges: &Fo
     let mine = forges.find(&Query::MineFor(key.to_string()), all_repos);
     found.merge(mine.pull_requests);
     found.errors.extend(mine.errors);
+    found.failed.extend(mine.failed);
     if let Some(jira) = jira {
         for app in dev_status::APPLICATION_TYPES {
             if let Ok(response) = jira.get_json(&dev_status::path(issue_id, app)) {
@@ -232,7 +233,9 @@ impl Hub {
                 forges.enrich(&mut reviewing);
                 (mine, reviewing)
             },
-            |this, (mine, reviewing), cx| {
+            |this, (mut mine, mut reviewing), cx| {
+                mine.keep_failed_from(&this.mine);
+                reviewing.keep_failed_from(&this.reviewing);
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.overview_loading = false;
@@ -269,9 +272,13 @@ impl Hub {
         self.background(
             cx,
             move || find_ticket_prs(jira.as_deref(), &forges, &id, &key, &repos, &all_repos),
-            move |this, found, cx| {
+            move |this, mut found, cx| {
                 if this.prs_request == request {
+                    if this.prs_key == request {
+                        found.keep_failed_from(&this.prs);
+                    }
                     this.prs = found;
+                    this.prs_key = request.clone();
                     this.prs_loading = false;
                     this.fetch_avatars(cx);
                 }
@@ -399,7 +406,7 @@ impl Hub {
                 div().w(px(280.)).child(Input::new(&self.pr_search).small().prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_MUTED))).cleanable(true)),
             ))
             .child(chips)
-            .children(found.errors.iter().map(|e| div().px_5().pb_2().text_size(px(13.)).text_color(c(RED)).child(e.clone())))
+            .when(!found.errors.is_empty(), |el| el.child(ui::warning_banner(&found.errors, found.carried)))
             .child(list);
 
         v_flex().size_full().child(header).child(page_body("prs-page").child(stats).child(table)).into_any_element()

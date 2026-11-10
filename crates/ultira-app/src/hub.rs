@@ -116,6 +116,8 @@ pub struct Hub {
     pub(crate) overview_loading: bool,
     /// Identifies the latest lookup, so slower stale ones are dropped.
     pub(crate) prs_request: String,
+    /// The ticket `prs` belongs to (what failed providers fall back to).
+    pub(crate) prs_key: String,
     pub(crate) pr_dialog: Option<PrDialog>,
     pub(crate) agent_dialog: Option<crate::agent_dialog::AgentDialog>,
     /// What the last background check saw; notifications report the difference.
@@ -134,6 +136,8 @@ pub struct Hub {
     pub(crate) agent_tracking: crate::agents::AgentTracking,
     /// Worktree whose Remove button was clicked once (asks to confirm).
     pub(crate) confirm_remove: Option<std::path::PathBuf>,
+    /// Worktree removals running or refused, by path.
+    pub(crate) removals: std::collections::HashMap<std::path::PathBuf, crate::cleanup::Removal>,
     pub(crate) dirty_repos: crate::gitwatch::DirtyRepos,
     /// When the last full (expensive) background check ran.
     pub(crate) last_full: Option<std::time::Instant>,
@@ -236,6 +240,7 @@ impl Hub {
             reviewing: Found::default(),
             overview_loading: false,
             prs_request: String::new(),
+            prs_key: String::new(),
             pr_dialog: None,
             agent_dialog: None,
             watch: None,
@@ -250,6 +255,7 @@ impl Hub {
             agent_watch: None,
             agent_tracking: Default::default(),
             confirm_remove: None,
+            removals: Default::default(),
             dirty_repos: Default::default(),
             settings,
             settings_section: SettingsSection::Jira,
