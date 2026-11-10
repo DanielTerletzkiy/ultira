@@ -47,9 +47,15 @@ impl BitbucketCloud {
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {
         let (uuid, _) = self.me()?;
         match query {
+            // The account-wide /pullrequests/{user} endpoint is gone (404); ask each workspace instead.
             Query::Mine => {
-                let url = format!("{API}/pullrequests/{}?state=OPEN&pagelen=50&fields={FIELDS}", encode(&uuid));
-                Ok(parse_page(&self.get(&url)?))
+                let mut workspaces: Vec<String> = repos.iter().map(|r| r.owner.clone()).collect();
+                workspaces.sort();
+                workspaces.dedup();
+                parallel(&workspaces, |ws| {
+                    let url = format!("{API}/workspaces/{ws}/pullrequests/{}?state=OPEN&pagelen=50&fields={FIELDS}", encode(&uuid));
+                    self.all_pages(url)
+                })
             }
             Query::Reviewing => parallel(repos, |repo| {
                 let q = format!("state=\"OPEN\" AND reviewers.uuid=\"{uuid}\"");
@@ -73,6 +79,20 @@ impl BitbucketCloud {
         });
         let url = format!("{API}/repositories/{}/{}/pullrequests", repo.owner, repo.name);
         parse_pr(&http::post(&self.agent, &url, &self.auth, &body)?).context("unexpected response to create pull request")
+    }
+
+    /// Follows `next` links (capped) so long lists aren't cut at one page.
+    fn all_pages(&self, mut url: String) -> Result<Vec<PullRequest>> {
+        let mut prs = Vec::new();
+        for _ in 0..10 {
+            let page = self.get(&url)?;
+            prs.extend(parse_page(&page));
+            match page["next"].as_str() {
+                Some(next) => url = next.to_string(),
+                None => break,
+            }
+        }
+        Ok(prs)
     }
 
     fn repo_prs(&self, repo: &RepoRef, q: &str, states: &str) -> Result<Vec<PullRequest>> {

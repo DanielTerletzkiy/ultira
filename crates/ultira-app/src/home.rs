@@ -52,7 +52,17 @@ impl Hub {
             .flex_shrink_0()
             .gap_4()
             .child(ui::stat_card(IconName::Eye, "Needs your review", review.to_string(), caption(if review == 0 { "nothing waiting".into() } else { "pull requests".into() })))
-            .child(ui::stat_card(IconName::GitPullRequest, "Your open PRs", mine_open.to_string(), caption(format!("{approved} approved · {changes} changes requested"))))
+            .child(ui::stat_card(
+                IconName::GitPullRequest,
+                "Your open PRs",
+                mine_open.to_string(),
+                // Never show a silent 0 when a provider failed.
+                if self.mine.errors.is_empty() {
+                    caption(format!("{approved} approved · {changes} changes requested"))
+                } else {
+                    caption("Couldn't load all providers — see Pull requests".into()).text_color(c(theme::RED))
+                },
+            ))
             .child(ui::stat_card(IconName::CircleDot, "Tickets in progress", doing.to_string(), caption(format!("{} in {}", self.issues.len(), self.query.label().to_lowercase()))))
             .child(ui::stat_card(
                 IconName::Crosshair,
@@ -157,6 +167,7 @@ impl Hub {
                             .child(seg("home-mine", format!("Mine · {}", self.mine.pull_requests.len()), PrTab::Mine)),
                     ),
             )
+            .children(found.errors.iter().map(|e| div().px_5().pt_3().text_size(px(13.)).text_color(c(theme::RED)).child(e.clone())))
             .map(|el| {
                 if self.forges.is_empty() && found.pull_requests.is_empty() {
                     el.child(
