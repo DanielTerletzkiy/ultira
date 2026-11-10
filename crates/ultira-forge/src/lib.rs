@@ -158,28 +158,39 @@ impl PullRequest {
         let url = url.split(['?', '#']).next().unwrap_or_default();
         let url = url.split_once("://").map_or(url, |(_, rest)| rest);
         let url = url.strip_prefix("www.").unwrap_or(url);
-        // Cut after the number: `…/pull-requests/114/diff` → `…/pull-requests/114`.
+        // Cut after the number: `…/pull-requests/114/diff` → `…/pull-requests/114`. Only a marker
+        // followed by digits counts (an owner or repo may itself be called `pull`).
         for marker in ["/pull-requests/", "/pullrequests/", "/pull/"] {
-            if let Some(at) = url.find(marker) {
+            for (at, _) in url.match_indices(marker) {
                 let start = at + marker.len();
                 let digits = url[start..].find(|c: char| !c.is_ascii_digit()).map_or(url.len(), |n| start + n);
-                return url[..digits].to_string();
+                let ends_cleanly = url[digits..].is_empty() || url[digits..].starts_with('/');
+                if digits > start && ends_cleanly {
+                    return url[..digits].to_string();
+                }
             }
         }
         url.trim_end_matches('/').to_string()
     }
 
-    /// Whether `other` is this PR seen through another source whose URL doesn't match (a renamed
-    /// repository, a mirror): same provider, number and title, and no conflicting branches.
+    /// Whether `other` is this PR seen through another source whose URL doesn't match (Jira's
+    /// development panel, a renamed repository): same provider, number and title, plus either the
+    /// same repository name or the same source branch. PR numbers repeat across repositories
+    /// (and bots reuse titles), so number and title alone never suffice.
     pub fn same_as(&self, other: &PullRequest) -> bool {
         if self.identity() == other.identity() {
             return true;
         }
-        let branches_agree = match (&self.source_branch, &other.source_branch) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        };
-        self.provider == other.provider && self.number == other.number && self.title.trim() == other.title.trim() && !self.title.trim().is_empty() && branches_agree
+        let repo_name = |r: &str| r.rsplit('/').next().unwrap_or(r).to_lowercase();
+        let same_repo = !self.repo.is_empty() && repo_name(&self.repo) == repo_name(&other.repo);
+        let same_branch = matches!((&self.source_branch, &other.source_branch), (Some(a), Some(b)) if a == b);
+        let branches_conflict = matches!((&self.source_branch, &other.source_branch), (Some(a), Some(b)) if a != b);
+        self.provider == other.provider
+            && self.number == other.number
+            && !self.title.trim().is_empty()
+            && self.title.trim() == other.title.trim()
+            && !branches_conflict
+            && (same_repo || same_branch)
     }
 
     /// Fills what this copy lacks from another copy of the same PR.
@@ -445,6 +456,19 @@ mod tests {
         renamed.target_branch = Some("main".into());
         let mut other = pr("https://bitbucket.org/check24/other/pull-requests/114", PrState::Open, "2026-11-10");
         other.title = "Something else".into();
+        // GitHub search results have no branch: same number and title in another repo is another PR.
+        let mut bot_a = pr("https://github.com/org/a/pull/12", PrState::Open, "2026-11-10");
+        bot_a.title = "Bump lodash".into();
+        bot_a.source_branch = None;
+        let mut bot_b = pr("https://github.com/org/b/pull/12", PrState::Open, "2026-11-10");
+        bot_b.title = "Bump lodash".into();
+        bot_b.source_branch = None;
+        bot_b.repo = "org/b".into();
+        let mut bots = Found::default();
+        bots.merge([bot_a, bot_b]);
+        assert_eq!(bots.pull_requests.len(), 2);
+        assert_eq!(pr("https://github.com/pull/tools/pull/7/files", PrState::Open, "").identity(), "github.com/pull/tools/pull/7");
+        renamed.source_branch = Some("FFMTF-2070-provision".into());
         found.merge([search, panel, renamed, other]);
         let seen: Vec<(String, u64, String)> = found.pull_requests.iter().map(|p| (p.identity(), p.number, p.title.clone())).collect();
         assert_eq!(found.pull_requests.len(), 2, "{seen:?}");

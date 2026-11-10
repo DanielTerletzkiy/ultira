@@ -83,8 +83,11 @@ pub struct Hub {
     /// Page the focus was last placed for (see `refocus_on_page_change`).
     pub(crate) focused_page: &'static str,
     pub(crate) shortcuts_open: bool,
-    /// Keyboard cursor in the PR list.
-    pub(crate) pr_cursor: Option<usize>,
+    /// Keyboard cursor in the PR list (the PR's identity).
+    pub(crate) pr_cursor: Option<String>,
+    /// A dialog, the cheat sheet or a dropdown is open (adds `Modal` to the key context).
+    pub(crate) modal_open: bool,
+    pub(crate) dialog_was_open: bool,
     pub(crate) comment: Entity<InputState>,
     /// The ticket every action is scoped to; `None` shows everything.
     pub(crate) context: Option<IssueSummary>,
@@ -209,6 +212,8 @@ impl Hub {
             focused_page: "",
             shortcuts_open: false,
             pr_cursor: None,
+            modal_open: false,
+            dialog_was_open: false,
             comment,
             context: None,
             ticket_open: false,

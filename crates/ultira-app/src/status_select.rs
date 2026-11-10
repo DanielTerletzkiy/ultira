@@ -13,9 +13,11 @@ use crate::theme::c;
 type State = ComboboxState<SearchableVec<SharedString>>;
 
 pub(crate) struct StatusSelect {
-    /// Ticket and transition labels the state was built for.
+    /// Ticket and transition labels the items were built for.
     signature: Vec<String>,
-    state: Entity<State>,
+    /// Built with a search box (many transitions); changing that needs a new state.
+    searchable: bool,
+    pub(crate) state: Entity<State>,
     _changes: Subscription,
 }
 
@@ -40,17 +42,30 @@ impl Hub {
         }
         let items: Vec<SharedString> = labels.iter().cloned().map(SharedString::from).collect();
         let searchable = items.len() > 6;
+        // Update in place: replacing the entity would drop the focus it may hold (after a pick
+        // the trigger keeps focus), leaving every shortcut dead until the next click.
+        if let Some(select) = self.status_select.as_mut().filter(|s| s.searchable == searchable) {
+            select.state.update(cx, |state, cx| state.set_items(SearchableVec::new(items), window, cx));
+            select.signature = signature;
+            return;
+        }
+        let had_focus = self.status_select.as_ref().is_some_and(|s| s.state.read(cx).focus_handle(cx).contains_focused(window, cx));
         let state = cx.new(|cx| State::new(SearchableVec::new(items), vec![], window, cx).searchable(searchable));
-        let changes = cx.subscribe(&state, move |this: &mut Hub, state, event: &ComboboxEvent<SearchableVec<SharedString>>, cx| {
+        let changes = cx.subscribe(&state, |this: &mut Hub, state, event: &ComboboxEvent<SearchableVec<SharedString>>, cx| {
             // Single choice: Change fires on pick (Confirm again on close — ignore that one).
             let ComboboxEvent::Change(values) = event else { return };
             let Some(picked) = values.first() else { return };
-            if let Some(t) = this.transitions.iter().find(|t| label(t) == picked.as_ref()).cloned() {
-                this.run_transition(key.clone(), t.id, t.name, cx);
+            // The ticket open *now*, not when the list was built.
+            let key = this.current_issue().map(|i| i.summary.key.clone());
+            if let (Some(key), Some(t)) = (key, this.transitions.iter().find(|t| label(t) == picked.as_ref()).cloned()) {
+                this.run_transition(key, t.id, t.name, cx);
             }
             state.update(cx, |state, cx| state.clear_selection(cx));
         });
-        self.status_select = Some(StatusSelect { signature, state, _changes: changes });
+        self.status_select = Some(StatusSelect { signature, searchable, state, _changes: changes });
+        if had_focus {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// The status pill; a dropdown of transitions when the workflow allows any.

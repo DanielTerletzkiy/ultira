@@ -344,7 +344,7 @@ impl Hub {
         let filters = self.pr_filters();
         let filter = self.active_pr_filter();
         let shown = self.shown_prs(cx);
-        let cursor = self.pr_cursor;
+        let cursor = self.pr_cursor.clone();
         let chips = h_flex().px_5().pb_3().gap_2().flex_wrap().children(filters.iter().map(|&f| {
             let n = texted.iter().filter(|pr| f.matches(pr, me)).count();
             let active = f == filter;
@@ -390,7 +390,7 @@ impl Hub {
         } else if shown.is_empty() {
             ui::empty(IconName::Search, "No matches", "No pull request matches your search and filter.").into_any_element()
         } else {
-            v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true).when(cursor == Some(i), |el| el.bg(c(theme::SELECTED))))).into_any_element()
+            v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true).when(cursor.as_deref() == Some(pr.identity().as_str()), |el| el.bg(c(theme::SELECTED))))).into_any_element()
         };
         let count = if shown.len() == found.pull_requests.len() { format!("{}", shown.len()) } else { format!("{} of {}", shown.len(), found.pull_requests.len()) };
         let table = ui::card()

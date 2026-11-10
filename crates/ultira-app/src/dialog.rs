@@ -23,7 +23,7 @@ pub struct PrDialog {
     draft: bool,
     /// Commits not on the remote yet; `None` when the branch was never pushed.
     unpushed: Option<usize>,
-    busy: bool,
+    pub(crate) busy: bool,
     error: Option<SharedString>,
 }
 

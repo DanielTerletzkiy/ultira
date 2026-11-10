@@ -65,10 +65,14 @@ fn table() -> Vec<Shortcut> {
     macro_rules! s {
         ($keys:literal, $shown:literal, $action:expr, $scope:expr, $label:literal) => {{
             let scope: Scope = $scope;
+            // `Modal`: a dialog, the cheat sheet or a dropdown is open — only Esc acts then.
             let context = match scope {
-                Scope::Always => "Ultira".to_string(),
-                Scope::Anywhere => "Ultira && !Input".to_string(),
-                Scope::Pages(pages) => format!("Ultira && !Input && ({})", pages.iter().map(|p| format!("page == {p}")).collect::<Vec<_>>().join(" || ")),
+                Scope::Always if $keys == "escape" => "Ultira".to_string(),
+                Scope::Always => "Ultira && !Modal".to_string(),
+                Scope::Anywhere => "Ultira && !Input && !Modal".to_string(),
+                Scope::Pages(pages) => {
+                    format!("Ultira && !Input && !Modal && ({})", pages.iter().map(|p| format!("page == {p}")).collect::<Vec<_>>().join(" || "))
+                }
             };
             Shortcut { binding: KeyBinding::new($keys, $action, Some(&context)), keys: $shown, label: $label, scope }
         }};
@@ -82,7 +86,8 @@ fn table() -> Vec<Shortcut> {
         s!("cmd-k", "⌘K", FocusSearch, Scope::Always, "Search"),
         s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
         s!("escape", "Esc", Dismiss, Scope::Always, "Leave field · close · back to the list"),
-        s!("shift-/", "?", ToggleShortcuts, Scope::Anywhere, "Show these shortcuts"),
+        // macOS delivers the produced character (Shift+/ on US, Shift+ß on German) as `?`.
+        s!("?", "?", ToggleShortcuts, Scope::Anywhere, "Show these shortcuts"),
         s!("/", "/", FocusPageSearch, Scope::Pages(LISTS), "Filter this list"),
         s!("j", "J", Next, Scope::Pages(LISTS), "Next row"),
         s!("down", "↓", Next, Scope::Pages(LISTS), "Next row"),
@@ -123,19 +128,32 @@ impl Hub {
         let mut context = KeyContext::default();
         context.add("Ultira");
         context.set("page", self.page_id());
+        if self.modal_open {
+            context.add("Modal");
+        }
         context
     }
 
     /// After moving to another page (a click on a row or the rail), the page takes focus so its
     /// shortcuts work — unless you're typing in a search field, which carries over on purpose.
     pub(crate) fn refocus_on_page_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Overlays: note whether one is open (for the `Modal` context), and when the last one
+        // closes, give focus back to the page — its fields are gone with it.
+        let combobox_open = self.status_select.as_ref().is_some_and(|s| s.state.read(cx).focus_handle(cx).contains_focused(window, cx));
+        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some();
+        if self.dialog_was_open && !dialog_open {
+            window.focus(&self.focus, cx);
+        }
+        self.dialog_was_open = dialog_open;
+        self.modal_open = dialog_open || combobox_open;
+
         let page = self.page_id();
         if self.focused_page == page {
             return;
         }
         self.focused_page = page;
-        let searching = [&self.search, &self.pr_search, &self.project_search].iter().any(|input| input.read(cx).focus_handle(cx).contains_focused(window, cx));
-        if !searching {
+        // Only the sidebar search exists on every page; any other field is gone with its page.
+        if !self.search.read(cx).focus_handle(cx).contains_focused(window, cx) {
             window.focus(&self.focus, cx);
         }
     }
@@ -238,9 +256,14 @@ impl Hub {
         if self.shortcuts_open {
             self.shortcuts_open = false;
         } else if self.agent_dialog.is_some() {
-            self.agent_dialog = None;
+            // A running start keeps its dialog (and its error, if any).
+            if !self.agent_dialog.as_ref().is_some_and(|d| d.busy) {
+                self.agent_dialog = None;
+            }
         } else if self.pr_dialog.is_some() {
-            self.pr_dialog = None;
+            if !self.pr_dialog.as_ref().is_some_and(|d| d.busy) {
+                self.pr_dialog = None;
+            }
         } else if self.confirm_remove.is_some() {
             self.confirm_remove = None;
         } else if !self.focus.is_focused(window) {
@@ -279,8 +302,10 @@ impl Hub {
                 }
             }
             View::PullRequests => {
-                let len = self.shown_prs(cx).len();
-                self.pr_cursor = step(self.pr_cursor, len);
+                // Remember which PR, not which row: filters and refreshes reorder the list.
+                let ids: Vec<String> = self.shown_prs(cx).iter().map(|p| p.identity()).collect();
+                let at = self.pr_cursor.as_ref().and_then(|c| ids.iter().position(|id| id == c));
+                self.pr_cursor = step(at, ids.len()).map(|i| ids[i].clone());
             }
             _ => {}
         }
@@ -300,7 +325,8 @@ impl Hub {
                 }
             }
             View::PullRequests => {
-                if let Some(url) = self.pr_cursor.and_then(|i| self.shown_prs(cx).get(i).map(|p| p.url.clone())) {
+                let cursor = self.pr_cursor.clone();
+                if let Some(url) = cursor.and_then(|c| self.shown_prs(cx).into_iter().find(|p| p.identity() == c).map(|p| p.url.clone())) {
                     cx.open_url(&url);
                 }
             }

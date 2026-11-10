@@ -23,7 +23,7 @@ pub struct AgentDialog {
     target: Target,
     filter: Entity<InputState>,
     prompt: Entity<TextareaState>,
-    busy: bool,
+    pub(crate) busy: bool,
     error: Option<SharedString>,
     _filter_changes: Subscription,
 }
