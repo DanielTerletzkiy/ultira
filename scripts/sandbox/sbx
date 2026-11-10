@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""sbx: sandboxes for blind UX tests of Ultira. Each sandbox is a fake world (Jira, Bitbucket,
+GitHub, git repos, IDE history, Claude Code sessions) plus one Ultira instance you drive through a
+socket. See README.md next to this script.
+
+  sbx new <name> [--profile fresh|configured] [--force]
+  sbx start <name> [--no-app] [--time-scale X] [--no-timeline] [--timeout S]
+  sbx stop <name> | sbx stop-all | sbx rm <name>
+  sbx status
+  sbx drive <name> shot [path] | click X Y | dblclick X Y | rclick X Y | move X Y | scroll X Y DY
+                   | key COMBO | type TEXT | wait MS | size | quit         (click: --mods cmd-shift)
+  sbx shot <name> [path]                 (same as: sbx drive <name> shot [path])
+  sbx log <name> [-n N] [-f] [--mock|--app]
+  sbx ctl <name> state | events | event NAME | ratelimit on|off|auto | log
+  sbx env <name> | sbx path <name>
+"""
+
+import argparse
+import datetime
+import json
+import os
+import pwd
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.dont_write_bytecode = True  # keep scripts/sandbox free of __pycache__
+import sbxlib  # noqa: E402
+
+
+class DriveError(Exception):
+    pass
+
+
+def die(message, code=1):
+    print(f"sbx: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def sandbox(name, must_exist=True):
+    if not sbxlib.NAME_RE.match(name or "") or name in sbxlib.RESERVED:
+        die(f"invalid sandbox name {name!r}: use a-z, 0-9, '-' and '_' (up to 32 characters); 'bin' is reserved")
+    sbx = sbxlib.sbx_path(name)
+    if len(str(sbx / "drive.sock")) > 100:
+        die(f"{sbx} is too long a path for a unix socket; use a shorter name or SBX_ROOT")
+    if must_exist and not (sbx / "world.json").exists():
+        die(f"no sandbox {name!r} at {sbx} (create it with: sbx new {name})")
+    return sbx
+
+
+def pids_of(sbx):
+    return sbxlib.read_json(sbx / "pids.json", {}) or {}
+
+
+def owned(pid, needle):
+    """pid is alive and still the process we started (pids get reused)."""
+    return sbxlib.alive(pid) and needle in sbxlib.command_of(pid)
+
+
+def wait_gone(pid, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if not sbxlib.alive(pid):
+            return True
+        time.sleep(0.1)
+    return not sbxlib.alive(pid)
+
+
+def terminate(pid, needle, grace=3.0):
+    if not owned(pid, needle):
+        return False
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        return False
+    if not wait_gone(pid, grace):
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass
+        wait_gone(pid, 1)
+    return True
+
+
+# ============================================================================================ drive
+
+def drive(sbx, request, timeout=30.0):
+    path = sbx / "drive.sock"
+    if not path.exists():
+        if running(sbx)["mock"]:
+            raise DriveError(f"the app isn't running in {sbx.name}, only the fake services (started with --no-app?): "
+                             f"sbx stop {sbx.name} && sbx start {sbx.name}")
+        raise DriveError(f"{sbx.name} isn't running (sbx start {sbx.name})")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(str(path))
+            s.sendall((json.dumps(request) + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+    except socket.timeout:
+        raise DriveError(f"the app didn't answer {request.get('cmd')!r} within {timeout:.0f} s")
+    except (ConnectionRefusedError, FileNotFoundError):
+        raise DriveError(f"nothing listens on {path}: the app isn't running (sbx start {sbx.name})")
+    except OSError as err:
+        raise DriveError(f"drive socket error: {err}")
+    if not data.strip():
+        raise DriveError("the app closed the connection without answering")
+    try:
+        return json.loads(data.decode())
+    except ValueError:
+        raise DriveError(f"unreadable answer from the app: {data[:200]!r}")
+
+
+def next_shot(sbx):
+    """The next free SBX/shots/NNNN.png, reserved (created empty) so parallel shots never share a number."""
+    shots = sbx / "shots"
+    shots.mkdir(parents=True, exist_ok=True)
+    numbers = [int(p.stem) for p in shots.glob("*.png") if p.stem.isdigit()]
+    n = (max(numbers) + 1) if numbers else 1
+    while True:
+        path = shots / f"{n:04d}.png"
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            return path
+        except FileExistsError:
+            n += 1
+
+
+def number(text, what):
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        die(f"{what} must be a number, not {text!r}")
+    return int(value) if value.is_integer() else value
+
+
+def cmd_drive(args):
+    sbx = sandbox(args.name)
+    rest = list(args.rest)
+    commands = ("shot", "click", "dblclick", "rclick", "move", "scroll", "key", "type", "wait", "size", "quit")
+    if len(rest) == 1 and " " in rest[0].strip() and rest[0].split()[0] in commands:
+        rest = shlex.split(rest[0])  # the whole command quoted as one argument: "click 120 64"
+    if not rest:
+        die("drive needs a command: shot, click, dblclick, rclick, move, scroll, key, type, wait, size, quit")
+    cmd, params = rest[0], rest[1:]
+    mods = None
+    if "--mods" in params:
+        i = params.index("--mods")
+        if i + 1 >= len(params):
+            die("--mods needs a value like cmd-shift")
+        mods = params[i + 1]
+        del params[i:i + 2]
+
+    def need(n, usage):
+        if len(params) < n:
+            die(f"usage: sbx drive {args.name} {usage}")
+
+    timeout = 30.0
+    reserved = None  # SBX/shots/NNNN.png placeholder, removed again if no shot lands in it
+    if cmd == "shot":
+        target = Path(os.path.abspath(os.path.expanduser(params[0]))) if params else None
+        if target is None:
+            if not (sbx / "drive.sock").exists():  # fail before reserving a number
+                try:
+                    drive(sbx, {"cmd": "size"})  # raises the reason: not running, or started with --no-app
+                except DriveError as err:
+                    die(str(err), 2)
+            target = reserved = next_shot(sbx)
+        if target.suffix.lower() != ".png":
+            die(f"screenshots are PNG files: {target}")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as err:
+            die(f"can't create {target.parent}: {err.strerror}")
+        request, timeout = {"cmd": "shot", "path": str(target)}, 60.0
+    elif cmd in ("click", "dblclick", "rclick"):
+        need(2, f"{cmd} X Y [--mods cmd-shift]")
+        request = {"cmd": "click", "x": number(params[0], "X"), "y": number(params[1], "Y"),
+                   "button": "right" if cmd == "rclick" else "left", "count": 2 if cmd == "dblclick" else 1}
+        if mods:
+            request["mods"] = mods
+    elif cmd == "move":
+        need(2, "move X Y")
+        request = {"cmd": "move", "x": number(params[0], "X"), "y": number(params[1], "Y")}
+        if mods:
+            request["mods"] = mods
+    elif cmd == "scroll":
+        need(3, "scroll X Y DY [DX]   (DY > 0 scrolls the content down)")
+        request = {"cmd": "scroll", "x": number(params[0], "X"), "y": number(params[1], "Y"), "dx": number(params[3], "DX") if len(params) > 3 else 0,
+                   "dy": number(params[2], "DY")}
+    elif cmd == "key":
+        need(1, "key COMBO   (e.g. cmd-k, enter, escape, shift-tab)")
+        request = {"cmd": "key", "combo": params[0]}
+    elif cmd == "type":
+        need(1, "type TEXT")
+        request = {"cmd": "type", "text": " ".join(params)}
+    elif cmd == "wait":
+        need(1, "wait MS")
+        ms = int(number(params[0], "MS"))
+        request, timeout = {"cmd": "wait", "ms": ms}, ms / 1000 + 15
+    elif cmd in ("size", "quit"):
+        request = {"cmd": cmd}
+    else:
+        die(f"unknown drive command {cmd!r}: shot, click, dblclick, rclick, move, scroll, key, type, wait, size, quit")
+
+    def discard():
+        try:
+            if reserved is not None and reserved.stat().st_size == 0:
+                reserved.unlink()
+        except OSError:
+            pass
+
+    try:
+        reply = drive(sbx, request, timeout)
+    except DriveError as err:
+        discard()
+        die(str(err), 2)
+    if not reply.get("ok"):
+        discard()
+        die(f"{cmd} failed: {reply.get('error') or reply}", 2)
+    if cmd == "shot":
+        path = Path(reply.get("path") or request["path"])
+        if not path.exists() or path.stat().st_size == 0:
+            discard()
+            die(f"the app answered ok but wrote no image to {path}", 2)
+        print(path)
+    else:
+        print(json.dumps(reply))
+
+
+# ============================================================================================ lifecycle
+
+def cmd_new(args):
+    sbx = sandbox(args.name, must_exist=False)
+    if sbx.exists() and any(sbx.iterdir()):
+        if not is_sandbox(sbx):
+            die(f"{sbx} exists and isn't a sandbox: pick another name (or another SBX_ROOT)")
+        if not args.force:
+            die(f"{sbx} already exists (sbx new {args.name} --force recreates it)")
+        stop(sbx, quiet=True)
+        remove_sandbox(sbx)
+    created = not sbx.exists()
+    sbx.parent.mkdir(parents=True, exist_ok=True)
+    out = subprocess.run([sys.executable, str(HERE / "world.py"), "--sbx", str(sbx), "--profile", args.profile])
+    if out.returncode != 0:
+        if created and sbx.exists() and is_sandbox(sbx):
+            remove_sandbox(sbx)  # a half-built world would only make the next `sbx new` ask for --force
+            die("world generation failed (messages above); nothing was kept")
+        die(f"world generation failed (messages above); the half-built sandbox is in {sbx} (sbx new {args.name} --force rebuilds it)")
+    print(f"sbx: created {sbx}")
+    print(f"     profile {args.profile}: " + ("Jira and Bitbucket Cloud connected, notifications every 60 s" if args.profile == "configured"
+                                              else "nothing connected yet (Jira: acme.atlassian.net, sam.rivera@acme.dev, any token but 'wrong')"))
+    print(f"     next: sbx start {args.name}")
+
+
+def is_sandbox(sbx):
+    """Made by world.py: its marker (written first thing) or a finished world.json."""
+    return (sbx / sbxlib.MARKER).is_file() or (sbx / "world.json").is_file()
+
+
+def remove_sandbox(sbx):
+    root = sbxlib.sbx_root().resolve()
+    sbx = sbx.resolve()
+    if sbx.parent != root or sbx.name in sbxlib.RESERVED or not sbxlib.NAME_RE.match(sbx.name) or not is_sandbox(sbx):
+        die(f"refusing to delete {sbx}: not a sandbox made by sbx")
+    apps = sbx / "home" / "Applications"
+    if apps.is_symlink():
+        apps.unlink()  # the real ~/Applications behind it stays untouched
+    shutil.rmtree(sbx)
+
+
+def app_env(sbx, port):
+    base = f"http://127.0.0.1:{port}"
+    user = pwd.getpwuid(os.getuid()).pw_name
+    env = {
+        "HOME": str(sbx / "home"), "USER": user, "LOGNAME": user, "SHELL": "/bin/zsh",
+        "PATH": f"{sbx / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "TMPDIR": f"{sbx / 'tmp'}/", "TERM": "xterm-256color",
+        "CLAUDE_CONFIG_DIR": str(sbx / "home" / ".claude"), "GIT_CONFIG_NOSYSTEM": "1",
+        "ULTIRA_SANDBOX": str(sbx),
+        "ULTIRA_SANDBOX_JIRA": base,
+        "ULTIRA_SANDBOX_BITBUCKET": f"{base}/bitbucket/2.0",
+        "ULTIRA_SANDBOX_GITHUB": f"{base}/github",
+        "ULTIRA_SANDBOX_BITBUCKET_SERVER": f"{base}/bitbucket-server",
+        "ULTIRA_DRIVE": str(sbx / "drive.sock"),
+        "ULTIRA_MCP_SOCKET": str(sbx / "mcp.sock"),
+        "ULTIRA_SIZE": "1280x820",
+        "RUST_BACKTRACE": "1",
+    }
+    for passthrough in ("RUST_LOG",):
+        if os.environ.get(passthrough):
+            env[passthrough] = os.environ[passthrough]
+    return env
+
+
+def http_json(url, timeout=5):
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def app_needle(pids):
+    """What the app's command line contains: the exact binary sbx started."""
+    return pids.get("binary") or str(sbxlib.app_binary())
+
+
+def mock_needle(sbx):
+    return f"mock.py --sbx {sbx}"
+
+
+def running(sbx):
+    pids = pids_of(sbx)
+    return {
+        "mock": owned(pids.get("mock"), mock_needle(sbx)),
+        "app": owned(pids.get("app"), app_needle(pids)) if pids.get("app") else False,
+        "agents": sum(1 for pid in (pids.get("agents") or {}).values() if owned(pid, "sleep")),
+    }
+
+
+def cmd_start(args):
+    sbx = sandbox(args.name)
+    state = running(sbx)
+    if state["mock"] or state["app"]:
+        if state["app"] or args.no_app:
+            try:
+                if args.no_app or drive(sbx, {"cmd": "size"}, 3).get("ok"):
+                    print(f"sbx: {args.name} is already running (sbx stop {args.name} first to restart it)")
+                    print_status_line(sbx)
+                    return
+            except DriveError:
+                pass
+        stop(sbx, quiet=True)
+    world = sbxlib.read_json(sbx / "world.json")
+    generated = sbxlib.parse(world["generated"])
+    age_h = (sbxlib.now() - generated).total_seconds() / 3600
+    if age_h > 6:
+        print(f"sbx: note: this world was generated {age_h:.0f} h ago; ticket and commit times look older than intended "
+              f"(sbx new {args.name} --force makes a fresh one)", file=sys.stderr)
+    for stale in ("drive.sock", "mcp.sock", "mock.json"):
+        try:
+            (sbx / stale).unlink()
+        except FileNotFoundError:
+            pass
+    pids = {"started": sbxlib.rfc3339(), "time_scale": args.time_scale, "agents": {}}
+
+    # 1. the fake services
+    cmd = [sys.executable, str(HERE / "mock.py"), "--sbx", str(sbx), "--port", "0", "--time-scale", str(args.time_scale)]
+    if args.no_timeline:
+        cmd.append("--no-timeline")
+    with open(sbx / "mock.out", "ab") as out:
+        mock = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd=str(sbx), start_new_session=True)
+    pids["mock"] = mock.pid
+    sbxlib.write_json(sbx / "pids.json", pids)
+    deadline = time.time() + 15
+    port = None
+    while time.time() < deadline:
+        info = sbxlib.read_json(sbx / "mock.json")
+        if info and info.get("pid") == mock.pid:
+            try:
+                http_json(f"http://127.0.0.1:{info['port']}/__control/state", 2)
+                port = info["port"]
+                break
+            except (OSError, ValueError):
+                pass
+        if mock.poll() is not None:
+            break
+        time.sleep(0.1)
+    if not port:
+        tail = (sbx / "mock.out").read_text(errors="replace")[-2000:] if (sbx / "mock.out").exists() else ""
+        stop(sbx, quiet=True)
+        die(f"the mock didn't come up:\n{tail}")
+    pids["port"] = port
+
+    # 2. Claude Code sessions: one sleeping process per session, registered like Claude Code does.
+    sessions = sbxlib.claude_home(sbx) / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    known = {a["sessionId"] for a in world["agents"]}
+    for f in sessions.glob("*.json"):
+        data = sbxlib.read_json(f, {}) or {}
+        if data.get("sessionId") in known or not sbxlib.alive(data.get("pid")):
+            f.unlink()
+    overrides = (sbxlib.read_json(sbx / "state.json", {}) or {}).get("agents", {}) if (sbx / "state.json").exists() else {}
+    now = sbxlib.now()
+    for agent in world["agents"]:
+        override = overrides.get(agent["id"], {})
+        if override.get("ended"):
+            continue
+        sleeper = subprocess.Popen(["/bin/sleep", "604800"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
+        started = now + _seconds(agent["started"])
+        updated = now + _seconds(agent["updated"]) if not override.get("status") else now - _seconds(60)
+        sbxlib.write_transcript(sbx, agent, started, now - _seconds(agent["transcript_age"]))
+        sbxlib.write_session(sbx, agent, sleeper.pid, override.get("status") or agent["status"], started, updated)
+        pids["agents"][agent["id"]] = sleeper.pid
+    sbxlib.write_json(sbx / "pids.json", pids)
+
+    # 3. the app
+    if args.no_app:
+        print_started(sbx, pids, None)
+        return
+    binary = sbxlib.app_binary()
+    if not binary.exists():
+        stop(sbx, quiet=True)
+        die(f"app binary not found: {binary}\n     build it with the sandbox hooks, e.g.\n"
+            f"       cargo build --release -p ultira-app --features screenshot\n       mkdir -p {binary.parent} && cp target/release/ultira {binary}\n"
+            f"     (or point SBX_BIN at it; `sbx start {args.name} --no-app` runs just the fake world)")
+    with open(sbx / "app.log", "ab") as out:
+        out.write(f"\n===== sbx start {sbxlib.rfc3339()} {binary}\n".encode())
+        out.flush()
+        app = subprocess.Popen([str(binary)], env=app_env(sbx, port), cwd=str(sbx / "home"), stdout=out, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, start_new_session=True)
+    pids["app"] = app.pid
+    pids["binary"] = str(binary)
+    sbxlib.write_json(sbx / "pids.json", pids)
+    deadline = time.time() + args.timeout
+    reply, last_error = None, ""
+    while time.time() < deadline:
+        if app.poll() is not None:
+            last_error = f"the app exited with code {app.returncode}"
+            break
+        if (sbx / "drive.sock").exists():
+            try:
+                reply = drive(sbx, {"cmd": "size"}, 5)
+                if reply.get("ok"):
+                    break
+                last_error = str(reply)
+            except DriveError as err:
+                last_error = str(err)
+        time.sleep(0.5)
+    else:
+        last_error = last_error or f"no answer on {sbx / 'drive.sock'} within {args.timeout:.0f} s"
+    if not reply or not reply.get("ok"):
+        if app.poll() is None:  # ours for sure: we just started it
+            app.terminate()
+            try:
+                app.wait(5)
+            except subprocess.TimeoutExpired:
+                app.kill()
+        run_log = (sbx / "app.log").read_text(errors="replace").rsplit("===== sbx start", 1)[-1]
+        tail = ("===== sbx start" + run_log).splitlines()[-40:]
+        stop(sbx, quiet=True)
+        die(f"the app didn't come up: {last_error}\n----- {sbx / 'app.log'} (this run)\n" + "\n".join(tail))
+    print_started(sbx, pids, reply)
+
+
+def _seconds(n):
+    return datetime.timedelta(seconds=n)
+
+
+def print_started(sbx, pids, size):
+    world = sbxlib.read_json(sbx / "world.json")
+    print(f"sbx: {sbx.name} is running ({world.get('profile')} profile)")
+    print(f"     fake services  http://127.0.0.1:{pids['port']}  (control: http://127.0.0.1:{pids['port']}/__control/state)")
+    print(f"     agents         {len(pids['agents'])} Claude Code sessions")
+    if size:
+        print(f"     app            pid {pids['app']}, window {size.get('width', 0):g}x{size.get('height', 0):g} points (scale {size.get('scale', 0):g})")
+        print(f"     drive          sbx drive {sbx.name} shot | click X Y | key cmd-k | type TEXT | ...")
+    else:
+        print("     app            not started (--no-app)")
+    print(f"     side effects   sbx log {sbx.name}")
+
+
+def stop(sbx, quiet=False):
+    pids = pids_of(sbx)
+    stopped = []
+    app = pids.get("app")
+    if app and owned(app, app_needle(pids)):
+        try:
+            drive(sbx, {"cmd": "quit"}, 3)
+        except DriveError:
+            pass
+        if not wait_gone(app, 5):
+            terminate(app, app_needle(pids))
+        stopped.append(f"app {app}")
+    if terminate(pids.get("mock"), mock_needle(sbx)):
+        stopped.append(f"mock {pids.get('mock')}")
+    sleepers = list((pids.get("agents") or {}).values())
+    try:
+        sleepers += [int(line) for line in (sbx / "agent-pids").read_text().split() if line.strip().isdigit()]
+    except OSError:
+        pass
+    ended = [pid for pid in sleepers if terminate(pid, "sleep", grace=1)]
+    if ended:
+        stopped.append(f"{len(ended)} agent processes")
+    # Session files of processes that are gone would point at pids the system may reuse.
+    for f in (sbxlib.claude_home(sbx) / "sessions").glob("*.json") if (sbxlib.claude_home(sbx) / "sessions").is_dir() else []:
+        data = sbxlib.read_json(f, {}) or {}
+        if not sbxlib.alive(data.get("pid")) or data.get("pid") in sleepers:
+            f.unlink()
+    for name in ("drive.sock", "mcp.sock", "agent-pids"):
+        try:
+            (sbx / name).unlink()
+        except FileNotFoundError:
+            pass
+    if pids:
+        pids.update(stopped=sbxlib.rfc3339())
+        pids.pop("app", None)
+        pids.pop("mock", None)
+        pids["agents"] = {}
+        sbxlib.write_json(sbx / "pids.json", pids)
+    if not quiet:
+        print(f"sbx: stopped {sbx.name}" + (f" ({', '.join(stopped)})" if stopped else " (nothing was running)"))
+
+
+def cmd_stop(args):
+    stop(sandbox(args.name))
+
+
+def cmd_rm(args):
+    sbx = sandbox(args.name, must_exist=False)
+    if not sbx.exists() or not is_sandbox(sbx):
+        die(f"no sandbox {args.name!r} at {sbx}")
+    stop(sbx, quiet=True)
+    remove_sandbox(sbx)
+    print(f"sbx: removed {sbx}")
+
+
+def all_sandboxes():
+    root = sbxlib.sbx_root()
+    return sorted(p for p in root.iterdir() if p.is_dir() and p.name not in sbxlib.RESERVED and (p / "world.json").exists()) if root.is_dir() else []
+
+
+def cmd_stop_all(_):
+    boxes = all_sandboxes()
+    for sbx in boxes:
+        if (sbx / "pids.json").exists():
+            stop(sbx)
+    if not boxes:
+        print("sbx: no sandboxes")
+
+
+def print_status_line(sbx):
+    world = sbxlib.read_json(sbx / "world.json", {}) or {}
+    pids = pids_of(sbx)
+    state = running(sbx)
+    actions = 0
+    try:
+        actions = sum(1 for _ in open(sbx / "actions.log", encoding="utf-8"))
+    except OSError:
+        pass
+    parts = []
+    if state["app"]:
+        parts.append(f"app {pids['app']}")
+    if state["mock"]:
+        parts.append(f"mock :{pids.get('port')}")
+    if state["agents"]:
+        parts.append(f"{state['agents']} agents")
+    status = "running" if state["app"] or state["mock"] else "stopped"
+    since = f" since {pids.get('started', '')[:19]}" if status == "running" else ""
+    print(f"{sbx.name:<20} {world.get('profile', '?'):<11} {status:<8}{since}  {', '.join(parts) or '-'}  ({actions} actions logged)")
+
+
+def cmd_status(_):
+    boxes = all_sandboxes()
+    if not boxes:
+        print(f"sbx: no sandboxes in {sbxlib.sbx_root()}")
+        return
+    for sbx in boxes:
+        print_status_line(sbx)
+
+
+def cmd_log(args):
+    sbx = sandbox(args.name)
+    path = sbx / ("mock.log" if args.mock else "app.log" if args.app else "actions.log")
+    if not path.exists():
+        print(f"sbx: {path} doesn't exist yet")
+        return
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    if args.n:
+        lines = lines[-args.n:]
+    if not lines and path.name == "actions.log":
+        print("(nothing happened outside the app yet)")
+    for line in lines:
+        print(line)
+    if args.follow:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            f.seek(0, os.SEEK_END)
+            try:
+                while True:
+                    line = f.readline()
+                    if line:
+                        print(line, end="", flush=True)
+                    else:
+                        time.sleep(0.3)
+            except KeyboardInterrupt:
+                pass
+
+
+def cmd_ctl(args):
+    sbx = sandbox(args.name)
+    port = pids_of(sbx).get("port")
+    if not port or not running(sbx)["mock"]:
+        die(f"the mock of {args.name} isn't running (sbx start {args.name})")
+    what = args.what
+    if what in ("state", "events", "log"):
+        url = f"/__control/{what}"
+    elif what == "event" and args.arg:
+        url = "/__control/event?name=" + urllib.parse.quote(args.arg, safe="")
+    elif what == "ratelimit" and args.arg in ("on", "off", "auto"):
+        url = "/__control/ratelimit?on=" + {"on": "1", "off": "0", "auto": "auto"}[args.arg]
+    else:
+        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto")
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{url}", timeout=10) as resp:
+            body = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as err:
+        body = json.loads(err.read().decode() or "{}")
+        print(json.dumps(body, indent=2))
+        sys.exit(1)
+    if what == "log":
+        print("\n".join(body.get("lines", [])))
+    else:
+        print(json.dumps(body, indent=2, ensure_ascii=False))
+
+
+def cmd_env(args):
+    sbx = sandbox(args.name)
+    port = pids_of(sbx).get("port") if running(sbx)["mock"] else None
+    for key, value in app_env(sbx, port or "PORT").items():
+        print(f"export {key}='{value}'")
+    if not port:
+        print("# the mock isn't running: PORT is a placeholder (sbx start NAME --no-app starts it)", file=sys.stderr)
+
+
+def cmd_path(args):
+    print(sandbox(args.name))
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="sbx", description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog="\n".join(__doc__.split("\n")[3:]))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("new", help="create a sandbox from scratch")
+    p.add_argument("name")
+    p.add_argument("--profile", choices=["fresh", "configured"], default="configured")
+    p.add_argument("--force", action="store_true", help="delete and recreate an existing sandbox")
+    p.set_defaults(func=cmd_new)
+
+    p = sub.add_parser("start", help="start the fake services, the agent sessions and the app")
+    p.add_argument("name")
+    p.add_argument("--no-app", action="store_true", help="only the fake world (mock + agent sessions)")
+    p.add_argument("--time-scale", type=float, default=1.0, help="speed up the timeline: 0.1 fires a 3-minute event after 18 s")
+    p.add_argument("--no-timeline", action="store_true", help="no scheduled world events")
+    p.add_argument("--timeout", type=float, default=90.0, help="seconds to wait for the app's drive socket")
+    p.set_defaults(func=cmd_start)
+
+    p = sub.add_parser("stop", help="stop a sandbox's app, mock and agent processes")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_stop)
+    sub.add_parser("stop-all", help="stop every sandbox").set_defaults(func=cmd_stop_all)
+    p = sub.add_parser("rm", help="stop a sandbox and delete it")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_rm)
+    sub.add_parser("status", help="list sandboxes and what runs").set_defaults(func=cmd_status)
+
+    p = sub.add_parser("drive", help="remote-control the app: shot, click, dblclick, rclick, move, scroll, key, type, wait, size, quit")
+    p.add_argument("name")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    p.set_defaults(func=cmd_drive)
+    p = sub.add_parser("shot", help="screenshot (same as: drive NAME shot [path])")
+    p.add_argument("name")
+    p.add_argument("path", nargs="?")
+    p.set_defaults(func=lambda a: cmd_drive(argparse.Namespace(name=a.name, rest=["shot"] + ([a.path] if a.path else []))))
+
+    p = sub.add_parser("log", help="what would have happened outside the app (IDE windows, browser tabs, notifications, terminals)")
+    p.add_argument("name")
+    p.add_argument("-n", type=int, default=0, help="last N lines")
+    p.add_argument("-f", "--follow", action="store_true")
+    p.add_argument("--mock", action="store_true", help="the fake services' request log instead")
+    p.add_argument("--app", action="store_true", help="the app's stdout/stderr instead")
+    p.set_defaults(func=cmd_log)
+
+    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, log")
+    p.add_argument("name")
+    p.add_argument("what")
+    p.add_argument("arg", nargs="?")
+    p.set_defaults(func=cmd_ctl)
+
+    p = sub.add_parser("env", help="print the app's environment (to run it by hand)")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_env)
+    p = sub.add_parser("path", help="print the sandbox directory")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_path)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
