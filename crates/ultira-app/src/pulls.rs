@@ -116,6 +116,52 @@ pub(crate) fn demo_mode() -> bool {
     cfg!(feature = "screenshot") && std::env::var_os("ULTIRA_DEMO_ISSUE").is_some()
 }
 
+/// Every configured provider's client with its login checked. A provider that didn't answer
+/// (rate limit, outage) is kept, so every refresh asks again and the lists say it's missing
+/// instead of "no provider"; only rejected credentials drop it.
+fn check_logins(config: &ultira_atlassian::Config) -> (Forges, Vec<ForgeStatus>) {
+    let mut forges = Forges::default();
+    let mut status = Vec::new();
+    let mut report = |provider, result: anyhow::Result<String>| match result {
+        Ok(name) => {
+            status.push(ForgeStatus { provider, message: format!("Connected as {name}"), ok: true });
+            true
+        }
+        Err(err) => {
+            status.push(ForgeStatus { provider, message: format!("{err:#}"), ok: false });
+            err.downcast_ref::<ultira_forge::Rejected>().is_none()
+        }
+    };
+    if let Some(login) = &config.bitbucket_cloud_login
+        && let Some(token) = load_secret(&secret::bitbucket_cloud(login))
+    {
+        let client = Arc::new(BitbucketCloud::new(login, &token));
+        if report(Provider::BitbucketCloud, client.me().map(|(_, name)| name)) {
+            forges.bitbucket_cloud = Some(client);
+        }
+    }
+    if let Some(url) = &config.bitbucket_server_url
+        && let Some(token) = load_secret(&secret::bitbucket_server(url))
+    {
+        let client = Arc::new(BitbucketServer::new(url, &token));
+        if report(Provider::BitbucketServer, client.me().map(|_| client.host().to_string())) {
+            forges.bitbucket_server = Some(client);
+        }
+    }
+    let github = match load_secret(secret::GITHUB) {
+        Some(token) => Some((GitHub::new(&token), "")),
+        None if config.github_use_gh => GitHub::from_gh_cli().map(|g| (g, " (gh CLI)")),
+        None => None,
+    };
+    if let Some((client, via)) = github {
+        let client = Arc::new(client);
+        if report(Provider::GitHub, client.me().map(|login| format!("{login}{via}"))) {
+            forges.github = Some(client);
+        }
+    }
+    (forges, status)
+}
+
 impl Hub {
     /// (Re)builds every provider client from config + keychain (+ `gh`), checking each login.
     pub(crate) fn connect_forges(&mut self, cx: &mut Context<Self>) {
@@ -125,51 +171,7 @@ impl Hub {
         let config = self.config.clone();
         self.background(
             cx,
-            move || {
-                let mut forges = Forges::default();
-                let mut status = Vec::new();
-                // Whether to keep the client: a provider that didn't answer (rate limit, outage)
-                // stays, so every refresh asks again and the lists say it's missing instead of
-                // "no provider"; only rejected credentials drop it.
-                let mut report = |provider, result: anyhow::Result<String>| match result {
-                    Ok(name) => {
-                        status.push(ForgeStatus { provider, message: format!("Connected as {name}"), ok: true });
-                        true
-                    }
-                    Err(err) => {
-                        status.push(ForgeStatus { provider, message: format!("{err:#}"), ok: false });
-                        err.downcast_ref::<ultira_forge::Rejected>().is_none()
-                    }
-                };
-                if let Some(login) = &config.bitbucket_cloud_login
-                    && let Some(token) = load_secret(&secret::bitbucket_cloud(login))
-                {
-                    let client = Arc::new(BitbucketCloud::new(login, &token));
-                    if report(Provider::BitbucketCloud, client.me().map(|(_, name)| name)) {
-                        forges.bitbucket_cloud = Some(client);
-                    }
-                }
-                if let Some(url) = &config.bitbucket_server_url
-                    && let Some(token) = load_secret(&secret::bitbucket_server(url))
-                {
-                    let client = Arc::new(BitbucketServer::new(url, &token));
-                    if report(Provider::BitbucketServer, client.me().map(|_| client.host().to_string())) {
-                        forges.bitbucket_server = Some(client);
-                    }
-                }
-                let github = match load_secret(secret::GITHUB) {
-                    Some(token) => Some((GitHub::new(&token), "")),
-                    None if config.github_use_gh => GitHub::from_gh_cli().map(|g| (g, " (gh CLI)")),
-                    None => None,
-                };
-                if let Some((client, via)) = github {
-                    let client = Arc::new(client);
-                    if report(Provider::GitHub, client.me().map(|login| format!("{login}{via}"))) {
-                        forges.github = Some(client);
-                    }
-                }
-                (forges, status)
-            },
+            move || check_logins(&config),
             |this, (forges, status), cx| {
                 this.forges = forges;
                 this.forge_status = status;
@@ -178,6 +180,25 @@ impl Hub {
                 this.load_prs(cx);
             },
         );
+    }
+
+    /// A provider kept after a failed login check is checked again once its lists answer, so
+    /// Settings and the PR page don't keep reporting the rate limit or outage it started with.
+    pub(crate) fn recheck_logins(&mut self, cx: &mut Context<Self>) {
+        let answered = |p: &Provider| self.forges.supports(*p) && !self.mine.failed.contains(p) && !self.reviewing.failed.contains(p);
+        if !self.forge_status.iter().any(|s| !s.ok && answered(&s.provider)) {
+            return;
+        }
+        let config = self.config.clone();
+        self.background(cx, move || check_logins(&config).1, |this, status, cx| {
+            // Only settle what still fails: a reconnect from Settings meanwhile has the last word.
+            for fresh in status {
+                if let Some(s) = this.forge_status.iter_mut().find(|s| s.provider == fresh.provider && !s.ok) {
+                    *s = fresh;
+                }
+            }
+            cx.notify();
+        });
     }
 
     /// Remotes of the scanned projects; with `issue_key`, only projects that have a branch for it.
@@ -293,6 +314,7 @@ impl Hub {
                 this.reviewing = reviewing;
                 this.overview_loading = false;
                 this.overview_loaded = true;
+                this.recheck_logins(cx);
                 this.fetch_avatars(cx);
                 // The first full load is the baseline later checks are compared with.
                 if this.watch.is_none() {
@@ -381,6 +403,8 @@ impl Hub {
         let merged_mine = self.mine.pull_requests.iter().filter(|p| p.state == PrState::Merged).count();
         let approved = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::Approved)).count();
         let changes = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::ChangesRequested)).count();
+        // Counts of your PRs are no answer while that list isn't known.
+        let mine_stat = |n: usize| if self.overview_known(&self.mine) { n.to_string() } else { "—".into() };
 
         let seg = |id: &'static str, label: String, value: PrTab, tip: &'static str, key: &'static str| {
             ui::segment(id, label, tab == value).tooltip_key(tip, key).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
@@ -410,9 +434,17 @@ impl Hub {
                     None => caption("review requested".into()),
                 },
             ))
-            .child(ui::stat_card(IconName::GitPullRequest, "Opened by you", self.overview_count(&self.mine), caption(format!("{merged_mine} merged recently"))))
-            .child(ui::stat_card(IconName::CircleCheck, "Approved", approved.to_string(), caption("of your open PRs".into())))
-            .child(ui::stat_card(IconName::MessageSquareWarning, "Changes requested", changes.to_string(), caption("need another look".into())));
+            .child(ui::stat_card(
+                IconName::GitPullRequest,
+                "Opened by you",
+                self.overview_count(&self.mine),
+                match unavailable(&self.mine) {
+                    Some(note) => caption(note).text_color(c(theme::AMBER)),
+                    None => caption(format!("{merged_mine} merged recently")),
+                },
+            ))
+            .child(ui::stat_card(IconName::CircleCheck, "Approved", mine_stat(approved), caption("of your open PRs".into())))
+            .child(ui::stat_card(IconName::MessageSquareWarning, "Changes requested", mine_stat(changes), caption("need another look".into())));
 
         let title = match tab {
             PrTab::Reviewing => "Waiting for your review".to_string(),
@@ -451,7 +483,7 @@ impl Hub {
                 .child(f.label())
                 .child(div().opacity(0.7).child(n.to_string()))
         }));
-        let list = if self.forges.is_empty() && tab != PrTab::Ticket && found.pull_requests.is_empty() {
+        let list = if self.forges.is_empty() && self.forges_checked && tab != PrTab::Ticket && found.pull_requests.is_empty() {
             ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see the pull requests you opened and the ones waiting for your review.")
                 .child(ui::primary_button("connect-provider", None, "Connect a provider").mt_2().on_click(cx.listener(|this, _, _, cx| {
                     this.settings_section = crate::settings::SettingsSection::BitbucketCloud;
@@ -461,7 +493,7 @@ impl Hub {
         } else if found.pull_requests.is_empty() {
             let loading = match (tab, &ticket) {
                 (PrTab::Ticket, Some(key)) => self.ticket_prs_loading(key),
-                _ => self.overview_loading,
+                _ => self.overview_loading || !self.overview_loaded,
             };
             let (t, text) = match (loading, tab) {
                 (true, _) => ("Looking…", "Asking your providers for pull requests."),
@@ -492,7 +524,13 @@ impl Hub {
             let me = self.me_names();
             v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true, &me).when(cursor.as_deref() == Some(pr.identity().as_str()), |el| el.bg(c(theme::SELECTED))))).into_any_element()
         };
-        let count = if shown.len() == found.pull_requests.len() { format!("{}", shown.len()) } else { format!("{} of {}", shown.len(), found.pull_requests.len()) };
+        let count = if found.pull_requests.is_empty() && tab != PrTab::Ticket && !self.overview_known(&found) {
+            "—".to_string()
+        } else if shown.len() == found.pull_requests.len() {
+            format!("{}", shown.len())
+        } else {
+            format!("{} of {}", shown.len(), found.pull_requests.len())
+        };
         let table = ui::card()
             .flex_shrink_0()
             .child(ui::card_header(title, count).child(
@@ -511,7 +549,8 @@ impl Hub {
 
     /// "Bitbucket ✓ · GitHub ✓" style connection summary.
     pub(crate) fn provider_summary(&self) -> String {
-        let connected: Vec<&str> = self.forge_status.iter().filter(|s| s.ok).map(|s| s.provider.label()).collect();
+        // A provider that didn't answer is still connected (it's kept); its lists say what's missing.
+        let connected: Vec<&str> = self.forge_status.iter().filter(|s| self.forges.supports(s.provider)).map(|s| s.provider.label()).collect();
         if connected.is_empty() { "No provider connected yet".into() } else { format!("Connected: {}", connected.join(", ")) }
     }
 }

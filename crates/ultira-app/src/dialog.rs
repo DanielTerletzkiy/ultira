@@ -67,9 +67,10 @@ impl Hub {
         cx.notify();
     }
 
-    /// What Ultira knows about ticket `key`: the open page, the pinned ticket or the list.
+    /// What Ultira knows about ticket `key`: the open page, the pinned ticket, Home's or the
+    /// Tickets list.
     fn ticket_summary(&self, key: &str) -> Option<&IssueSummary> {
-        self.current_issue().map(|i| &i.summary).into_iter().chain(&self.context).chain(&self.issues).find(|i| i.key == key)
+        self.current_issue().map(|i| &i.summary).into_iter().chain(&self.context).chain(&self.assigned).chain(&self.issues).find(|i| i.key == key)
     }
 
     /// Ticket links stay in the company: a GitHub repository gets one only when its owner is the

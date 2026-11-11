@@ -72,12 +72,13 @@ impl Hub {
         } else if doing > 0 {
             parts.push(format!("{} in progress", ui::count(doing, "ticket")));
         }
-        // "All caught up" only when every source answered and nothing waits.
+        // "All caught up" only when every source answered and nothing waits. No PR provider yet
+        // (before the login check, or none at all, which the setup card covers) isn't an answer.
         let subtitle = if setup.is_some() {
             "Connect your tools to see your day here.".to_string()
         } else if !parts.is_empty() {
             capitalize(&parts.join(" · "))
-        } else if review.is_some() || self.forges.is_empty() {
+        } else if review.is_some() {
             "All caught up.".to_string()
         } else {
             "Checking what needs you…".to_string()
@@ -359,7 +360,7 @@ impl Hub {
             )
             .when(!found.errors.is_empty(), |el| el.child(div().pt_3().child(ui::warning_banner(&found.errors, found.carried))))
             .map(|el| {
-                if self.forges.is_empty() && found.pull_requests.is_empty() {
+                if self.forges.is_empty() && self.forges_checked && found.pull_requests.is_empty() {
                     el.child(
                         ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see your pull requests here.").child(
                             ui::primary_button("home-connect-pr", None, "Connect").mt_2().on_click(cx.listener(|this, _, _, cx| {

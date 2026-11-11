@@ -119,10 +119,12 @@ impl Hub {
 
     /// One scheduled refresh: light every interval, full every few minutes.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        // A light check reuses the last full scan's review requests; after a failed scan there
-        // is nothing to reuse (it would read as "none waiting"), so scan fully again.
-        let full = self.last_full.is_none_or(|at| at.elapsed() >= FULL_EVERY) || !self.reviewing.failed.is_empty();
-        self.check_for_changes(full, cx);
+        let full = self.last_full.is_none_or(|at| at.elapsed() >= FULL_EVERY);
+        // A light check reuses the last full scan's Bitbucket Cloud review requests; after that
+        // scan failed there is nothing to reuse (it would read as "none waiting"), so scan them
+        // again. Other providers are asked on every check anyway.
+        let rescan = full || self.reviewing.failed.contains(&ultira_forge::Provider::BitbucketCloud);
+        self.check_for_changes(rescan, cx);
         self.refresh_open_ticket(full, cx);
     }
 
@@ -223,6 +225,7 @@ impl Hub {
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.overview_loaded = true;
+                this.recheck_logins(cx);
                 this.fetch_avatars(cx);
                 if this.jira.is_some() {
                     this.load_issues(cx);
