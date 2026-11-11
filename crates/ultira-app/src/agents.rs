@@ -571,7 +571,10 @@ impl Hub {
     fn render_mcp_registration(&self, cx: &mut Context<Self>) -> Div {
         use crate::mcp::Registration;
         let remove = || ui::outline_button("mcp-remove-claude", Some(IconName::Trash), "Remove").on_click(cx.listener(|this, _, _, cx| this.remove_from_claude(cx)));
-        let registered = |hex: u32, text: String| h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text);
+        // Wraps: another Ultira's path can be longer than the card is wide.
+        let registered = |hex: u32, text: String| {
+            h_flex().items_start().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.).mt(px(6.))).child(div().flex_1().min_w_0().child(text))
+        };
         match &self.mcp_registration {
             Some(Registration::Current) => v_flex()
                 .gap_3()
@@ -579,7 +582,7 @@ impl Hub {
                 .child(h_flex().gap_2().child(remove())),
             Some(Registration::Elsewhere(command)) => v_flex()
                 .gap_3()
-                .child(registered(AMBER, format!("Registered for Claude Code, but with another Ultira: {command}")))
+                .child(registered(AMBER, format!("Registered for Claude Code, but with another Ultira: {}", crate::projects::short_home(std::path::Path::new(command)))))
                 .child(
                     h_flex()
                         .gap_2()

@@ -178,7 +178,10 @@ impl Hub {
                 }
                 Err(err) => this.toast(ToastKind::Failed, format!("Couldn't move {key} to {name}: {err:#}"), None),
             }
-            this.select_issue(key, cx);
+            // Undo runs from wherever you are now: re-read the ticket, never open it again.
+            if this.selected_issue.as_deref() == Some(key.as_str()) {
+                this.select_issue(key, cx);
+            }
             this.load_issues(cx);
         });
     }

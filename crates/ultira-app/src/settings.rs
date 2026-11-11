@@ -129,6 +129,11 @@ impl SettingsForm {
             checking: None,
         }
     }
+
+    /// The red line under `field`, while the last Save or Apply refused it.
+    fn error_at(&self, field: Field) -> Option<Div> {
+        self.error.as_ref().filter(|(f, _)| *f == field).map(|(_, text)| field_error(text.clone()))
+    }
 }
 
 fn value(input: &Entity<InputState>, cx: &App) -> String {
@@ -265,7 +270,9 @@ impl Hub {
             }
             this.save_config();
             if let Some(name) = name {
-                this.toast(ToastKind::Done, format!("Connected to {} as {name}", provider.label()), None);
+                // Bitbucket Server answers with its host, not a user.
+                let how = if provider == Provider::BitbucketServer { "at" } else { "as" };
+                this.toast(ToastKind::Done, format!("Connected to {} {how} {name}", provider.label()), None);
             }
             this.connect_forges(cx);
         });
@@ -428,20 +435,23 @@ impl Hub {
             })))
             .child(ui::label("Custom colour"))
             .child(
-                h_flex()
-                    .gap_3()
-                    .child(div().size(px(36.)).rounded(px(8.)).bg(c(current)).border_1().border_color(c(BORDER)))
-                    .child(div().w(px(160.)).child(Input::new(&self.settings.accent)))
-                    .child(ui::outline_button("apply-accent", None, "Apply").on_click(cx.listener(|this, _, window, cx| {
-                        let text = value(&this.settings.accent, cx);
-                        match crate::theme::parse_hex(&text) {
-                            Some(hex) => this.apply_accent(hex, window, cx),
-                            None => this.field_error(Field::Accent, "Use a colour like #dcfa00", cx),
-                        }
-                    })))
-                    .child(ui::outline_button("reset-accent", None, "Reset").on_click(cx.listener(|this, _, window, cx| {
-                        this.apply_accent(crate::theme::DEFAULT_ACCENT, window, cx)
-                    }))),
+                v_flex().gap_2().child(
+                    h_flex()
+                        .gap_3()
+                        .child(div().size(px(36.)).rounded(px(8.)).bg(c(current)).border_1().border_color(c(BORDER)))
+                        .child(div().w(px(160.)).child(Input::new(&self.settings.accent)))
+                        .child(ui::outline_button("apply-accent", None, "Apply").on_click(cx.listener(|this, _, window, cx| {
+                            let text = value(&this.settings.accent, cx);
+                            match crate::theme::parse_hex(&text) {
+                                Some(hex) => this.apply_accent(hex, window, cx),
+                                None => this.field_error(Field::Accent, "Use a colour like #dcfa00", cx),
+                            }
+                        })))
+                        .child(ui::outline_button("reset-accent", None, "Reset").on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_accent(crate::theme::DEFAULT_ACCENT, window, cx)
+                        }))),
+                )
+                .children(self.settings.error_at(Field::Accent)),
             )
             .child(ui::label("Preview"))
             .child(
@@ -455,8 +465,7 @@ impl Hub {
 
     pub(crate) fn render_settings_page(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section;
-        let error = |which: Field| self.settings.error.as_ref().filter(|(f, _)| *f == which).map(|(_, text)| field_error(text.clone()));
-        let field = |label: &'static str, input: &Entity<InputState>, which: Field| v_flex().gap_2().child(ui::label(label)).child(Input::new(input)).children(error(which));
+        let field = |label: &'static str, input: &Entity<InputState>, which: Field| v_flex().gap_2().child(ui::label(label)).child(Input::new(input)).children(self.settings.error_at(which));
         let checking = self.settings.checking;
         let save_row = |provider: Option<Provider>, connected: bool, status: AnyElement| {
             let busy = provider.is_some() && provider == checking;
@@ -612,7 +621,7 @@ impl Hub {
                 .child(ui::faint(format!("{} · {} installed", ui::count(self.projects.len(), "project"), ui::count(self.catalog.installed.len(), "IDE")))),
             SettingsSection::Updates => self.render_updates(cx),
             SettingsSection::Agents => self.render_agent_settings(cx),
-            SettingsSection::Appearance => self.render_appearance(cx).children(error(Field::Accent)),
+            SettingsSection::Appearance => self.render_appearance(cx),
         };
 
         v_flex()
