@@ -1,6 +1,7 @@
 //! The main window's state and background-task plumbing. Rendering lives in `shell` (frame) and
 //! one module per view.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -77,6 +78,8 @@ pub struct Hub {
     pub(crate) hidden_spaces: Vec<ultira_atlassian::HiddenSpace>,
     pub(crate) selected_issue: Option<String>,
     pub(crate) issue: Option<Issue>,
+    /// Jira's numeric ids of tickets loaded so far (the development panel needs them).
+    pub(crate) issue_ids: HashMap<String, String>,
     pub(crate) issue_loading: bool,
     pub(crate) transitions: Vec<Transition>,
     pub(crate) status_menu: crate::status_select::StatusMenu,
@@ -108,16 +111,16 @@ pub struct Hub {
     pub(crate) pr_tab: PrTab,
     pub(crate) pr_filter: crate::pulls::PrFilter,
     pub(crate) pr_search: Entity<InputState>,
-    pub(crate) prs: Found,
-    pub(crate) prs_loading: bool,
+    /// Each ticket's own PR lookup (repo search + Jira's development panel), by key, so a page
+    /// never shows another ticket's list while its own loads.
+    pub(crate) ticket_prs: HashMap<String, Found>,
+    /// Tickets whose PR lookup is running, with the latest request's number (older answers
+    /// are dropped).
+    pub(crate) prs_looking: HashMap<String, u32>,
     /// Open PRs you authored / waiting for your review, refreshed in the background.
     pub(crate) mine: Found,
     pub(crate) reviewing: Found,
     pub(crate) overview_loading: bool,
-    /// Identifies the latest lookup, so slower stale ones are dropped.
-    pub(crate) prs_request: String,
-    /// The ticket `prs` belongs to (what failed providers fall back to).
-    pub(crate) prs_key: String,
     pub(crate) pr_dialog: Option<PrDialog>,
     pub(crate) agent_dialog: Option<crate::agent_dialog::AgentDialog>,
     /// What the last background check saw; notifications report the difference.
@@ -212,6 +215,7 @@ impl Hub {
             hidden_spaces: Vec::new(),
             selected_issue: None,
             issue: None,
+            issue_ids: HashMap::new(),
             issue_loading: false,
             transitions: Vec::new(),
             status_menu: crate::status_select::StatusMenu::new(cx),
@@ -234,13 +238,11 @@ impl Hub {
             pr_tab: PrTab::Reviewing,
             pr_filter: crate::pulls::PrFilter::All,
             pr_search,
-            prs: Found::default(),
-            prs_loading: false,
+            ticket_prs: HashMap::new(),
+            prs_looking: HashMap::new(),
             mine: Found::default(),
             reviewing: Found::default(),
             overview_loading: false,
-            prs_request: String::new(),
-            prs_key: String::new(),
             pr_dialog: None,
             agent_dialog: None,
             watch: None,
@@ -391,7 +393,7 @@ impl Hub {
         if view == View::Tickets && self.issues.is_empty() && self.jira.is_some() {
             self.load_issues(cx);
         }
-        if view == View::PullRequests && self.pr_tab == PrTab::Ticket && self.current_issue().is_none() {
+        if view == View::PullRequests && self.pr_tab == PrTab::Ticket && self.pr_ticket().is_none() {
             self.pr_tab = PrTab::Reviewing;
         }
         cx.notify();
@@ -407,7 +409,14 @@ impl Hub {
         } else {
             self.set_message("Context cleared — showing all work");
         }
+        let key = issue.as_ref().map(|i| i.key.clone());
         self.context = issue;
+        if let Some(key) = key.filter(|k| !self.ticket_prs.contains_key(k)) {
+            self.load_ticket_prs(key, cx);
+        }
+        if self.pr_tab == PrTab::Ticket && self.pr_ticket().is_none() {
+            self.pr_tab = PrTab::Reviewing;
+        }
         self.apply_filter(cx);
     }
 }

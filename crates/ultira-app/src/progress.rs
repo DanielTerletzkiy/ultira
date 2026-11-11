@@ -1,0 +1,193 @@
+//! How far a ticket's work has come (branch → push → pull request → merge) and what is next.
+//! Home's Working-on card and the sidebar card both read it, so they never disagree.
+
+use ultira_forge::{BuildState, PrState, PullRequest};
+
+use crate::hub::Hub;
+
+pub(crate) struct Progress {
+    /// Local branches for the ticket, as (project, branch).
+    pub branches: Vec<(usize, String)>,
+    pub prs: Vec<PullRequest>,
+    pub steps: [(&'static str, bool); 4],
+    pub next: Option<Next>,
+    /// Where the open PR stands: "draft · 0/2 approved · build failing".
+    pub pr_note: Option<String>,
+}
+
+pub(crate) enum Next {
+    CreateBranch,
+    /// `commits` is 0 when the branch was never pushed.
+    Push { project: usize, branch: String, commits: u32 },
+    CreatePr { project: usize, branch: String },
+    /// Something to do on the open PR itself.
+    OnPr { todo: &'static str, url: String },
+}
+
+impl Next {
+    /// Lower case, for "Next up: …".
+    pub fn label(&self) -> String {
+        match self {
+            Next::CreateBranch => "create branch".into(),
+            Next::Push { commits: 0 | 1, .. } => "push".into(),
+            Next::Push { commits, .. } => format!("push {commits} commits"),
+            Next::CreatePr { .. } => "create pull request".into(),
+            Next::OnPr { todo, .. } => todo.to_string(),
+        }
+    }
+}
+
+impl Progress {
+    pub fn done(&self) -> usize {
+        self.steps.iter().take_while(|(_, done)| *done).count()
+    }
+}
+
+impl Hub {
+    /// The progress of ticket `key`, from its local branches (and their upstreams) and its PRs.
+    pub(crate) fn work_progress(&self, key: &str) -> Progress {
+        let branches: Vec<(usize, String)> = self
+            .projects
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| p.status.iter().flat_map(|s| s.branches.iter()).filter(|b| ultira_git::branch_mentions(b, key)).map(move |b| (i, b.clone())))
+            .collect();
+        let prs = self.prs_for_ticket(key).pull_requests;
+        let live = |(project, branch): &(usize, String)| {
+            let info = self.projects[*project].status.as_ref().and_then(|s| s.branch_info.get(branch));
+            info.is_some_and(|i| i.has_upstream && !i.upstream_gone)
+        };
+        let has_pr = prs.iter().any(|p| p.state != PrState::Declined);
+        let merged = prs.iter().any(|p| p.state == PrState::Merged);
+        let open = prs.iter().find(|p| p.state.is_open());
+        let pushed = has_pr || branches.iter().any(live);
+        let steps = [
+            ("Branch", has_pr || !branches.is_empty()),
+            ("Push", pushed),
+            (if open.is_some_and(|p| p.state == PrState::Draft) { "Draft PR" } else { "PR" }, has_pr),
+            ("Merge", merged),
+        ];
+
+        let (next, pr_note) = match open {
+            Some(pr) => {
+                let ahead = branches
+                    .iter()
+                    .find(|(project, branch)| pr.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(pr, *project))
+                    .map_or(0, |(project, branch)| self.to_push(*project, branch));
+                let mut note = pr_note(pr);
+                if ahead > 0 {
+                    note.push(format!("{ahead} to push"));
+                }
+                (Some(Next::OnPr { todo: pr_todo(pr), url: pr.url.clone() }), Some(note.join(" · ")))
+            }
+            None if merged => (None, None),
+            None => {
+                let next = match branches.first() {
+                    None => Next::CreateBranch,
+                    Some((project, branch)) => {
+                        let commits = self.to_push(*project, branch);
+                        if !live(&(*project, branch.clone())) || commits > 0 {
+                            Next::Push { project: *project, branch: branch.clone(), commits }
+                        } else {
+                            Next::CreatePr { project: *project, branch: branch.clone() }
+                        }
+                    }
+                };
+                (Some(next), None)
+            }
+        };
+        Progress { branches, prs, steps, next, pr_note }
+    }
+}
+
+/// What an open PR needs before it can be merged, most urgent first.
+fn pr_todo(pr: &PullRequest) -> &'static str {
+    let build = pr.build.map(|b| b.state);
+    if build == Some(BuildState::Failed) {
+        "fix build"
+    } else if !pr.changes_requested_by().is_empty() {
+        "address review"
+    } else if pr.state == PrState::Draft {
+        "mark ready for review"
+    } else if pr.approvers().is_empty() {
+        "get reviews"
+    } else if pr.tasks.is_some_and(|t| t.open > 0) {
+        "resolve tasks"
+    } else if build == Some(BuildState::Running) {
+        "wait for build"
+    } else {
+        "merge"
+    }
+}
+
+/// The open PR's state in short words.
+fn pr_note(pr: &PullRequest) -> Vec<String> {
+    let mut note = Vec::new();
+    if pr.state == PrState::Draft {
+        note.push("draft".to_string());
+    }
+    if !pr.reviewers.is_empty() {
+        note.push(format!("{}/{} approved", pr.approvers().len(), pr.reviewers.len()));
+    }
+    if !pr.changes_requested_by().is_empty() {
+        note.push("changes requested".into());
+    }
+    if let Some(t) = pr.tasks.filter(|t| t.open > 0) {
+        note.push(format!("{} task{} open", t.open, if t.open == 1 { "" } else { "s" }));
+    }
+    note.extend(pr.build.and_then(|b| match b.state {
+        BuildState::Failed => Some("build failing".to_string()),
+        BuildState::Running => Some("build running".into()),
+        BuildState::Passed | BuildState::Stopped => None,
+    }));
+    note
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ultira_forge::{Build, Provider, Review, Reviewer, Tasks};
+
+    fn pr(state: PrState) -> PullRequest {
+        PullRequest {
+            provider: Provider::BitbucketCloud,
+            repo: "acme/payments-api".into(),
+            number: 217,
+            title: "PAY-311 Retry webhooks".into(),
+            state,
+            author: "Sam Rivera".into(),
+            author_avatar: None,
+            source_branch: Some("feature/PAY-311-retry-webhooks".into()),
+            target_branch: Some("main".into()),
+            url: "https://bitbucket.org/acme/payments-api/pull-requests/217".into(),
+            updated: String::new(),
+            details: true,
+            reviewers: vec![Reviewer { name: "Priya Natarajan".into(), review: Review::Pending, avatar: None }],
+            comments: None,
+            tasks: None,
+            build: None,
+        }
+    }
+
+    #[test]
+    fn a_failing_build_comes_before_the_draft() {
+        let mut draft = pr(PrState::Draft);
+        assert_eq!(pr_todo(&draft), "mark ready for review");
+        draft.build = Some(Build { state: BuildState::Failed, passed: 1, total: 2 });
+        assert_eq!(pr_todo(&draft), "fix build");
+        assert_eq!(pr_note(&draft).join(" · "), "draft · 0/1 approved · build failing");
+    }
+
+    #[test]
+    fn an_approved_pr_with_everything_done_is_ready_to_merge() {
+        let mut open = pr(PrState::Open);
+        assert_eq!(pr_todo(&open), "get reviews");
+        open.reviewers[0].review = Review::Approved;
+        open.tasks = Some(Tasks { open: 1, total: 2 });
+        assert_eq!(pr_todo(&open), "resolve tasks");
+        open.tasks = Some(Tasks { open: 0, total: 2 });
+        assert_eq!(pr_todo(&open), "merge");
+        open.reviewers[0].review = Review::ChangesRequested;
+        assert_eq!(pr_todo(&open), "address review");
+    }
+}

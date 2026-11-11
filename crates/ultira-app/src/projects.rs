@@ -64,6 +64,28 @@ impl Hub {
 
 
 
+    /// Pushes `branch` to origin, then re-reads the project and its PRs.
+    pub(crate) fn push_branch(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.get(index) else { return };
+        let repo = project.path.clone();
+        let catalog = self.catalog.clone();
+        self.set_message(format!("Pushing {branch}…"));
+        let work_branch = branch.clone();
+        self.background(
+            cx,
+            move || (ultira_git::push(&repo, &work_branch), scan::project(&catalog, &repo)),
+            move |this, (result, refreshed), cx| {
+                this.projects[index] = refreshed;
+                match result {
+                    Ok(()) => this.set_message(format!("Pushed {branch}")),
+                    Err(err) => this.set_message(format!("Push failed: {err:#}")),
+                }
+                this.load_pr_overview(cx);
+                this.load_prs(cx);
+            },
+        );
+    }
+
     pub(crate) fn open_project(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = Some(index);
         self.project_open = true;
@@ -151,7 +173,8 @@ impl Hub {
     fn render_project_row(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let project = &self.projects[index];
         let branch = project.branch().unwrap_or("detached").to_string();
-        let ticket = self.context.as_ref().filter(|c| project.has_branch_for(&c.key)).map(|c| c.key.clone()).or_else(|| ultira_git::issue_key(&branch));
+        let ticket = ultira_git::issue_key(&branch);
+        let working_on = self.context.as_ref().filter(|c| project.has_branch_for(&c.key)).map(|c| c.key.clone());
         let ide = project.used_by.first().or(project.preferred.as_ref().map(|p| &p.0)).cloned();
         let dirty = project.dirty_files();
         ui::table_row(("project", index), self.selected == Some(index))
@@ -166,7 +189,20 @@ impl Hub {
                     .child(
                         v_flex()
                             .min_w_0()
-                            .child(div().text_size(px(15.)).font_medium().truncate().child(project.name.clone()))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(div().text_size(px(15.)).font_medium().truncate().child(project.name.clone()))
+                                    .when_some(working_on, |el, key| {
+                                        el.child(
+                                            div()
+                                                .id(("working-on", index))
+                                                .flex_shrink_0()
+                                                .child(ui::dot(theme::accent(), 7.))
+                                                .tooltip_text(format!("Has a branch for {key}, the ticket you work on")),
+                                        )
+                                    }),
+                            )
                             .child(ui::faint(short_home(&project.path)).truncate()),
                     ),
             )
@@ -254,16 +290,17 @@ impl Hub {
                     .pb_2()
                     .gap_4()
                     .child(ui::th("Branch").flex_1())
-                    .child(ui::th("State").w(px(200.)))
-                    .child(div().w(px(70.))),
+                    .child(ui::th("State").w(px(300.)))
+                    .child(div().w(px(100.))),
             )
             .children(status.branches.iter().take(MAX_BRANCHES).enumerate().map(|(i, branch)| {
                 let current = status.branch.as_deref() == Some(branch);
                 let worktree = status.worktree_for(branch).filter(|w| !w.is_main).is_some();
                 let is_default = status.default_branch.as_deref() == Some(branch);
-                let has_pr = self.prs.pull_requests.iter().any(|p| p.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(p, index));
+                let pr = self.pr_for_branch(index, branch);
+                let ahead = self.to_push(index, branch);
                 let open_tip = self.branch_place(index, branch).1;
-                let (b, pr_branch) = (branch.clone(), branch.clone());
+                let b = branch.clone();
                 ui::table_row(("branch", i), false)
                     .min_h(px(48.))
                     .child(
@@ -277,27 +314,20 @@ impl Hub {
                     )
                     .child(
                         h_flex()
-                            .w(px(200.))
+                            .w(px(300.))
                             .gap_1()
                             .when(current, |el| el.child(ui::pill("current", GREEN)))
                             .when(is_default, |el| el.child(ui::pill("default", TEXT_MUTED)))
                             .when(worktree, |el| el.child(ui::pill("worktree", BLUE)))
-                            .when(current && status.is_dirty(), |el| el.child(ui::pill(format!("{} changed", status.dirty_files), AMBER))),
+                            .when(current && status.is_dirty(), |el| el.child(ui::pill(format!("{} changed", status.dirty_files), AMBER)))
+                            .children(pr.map(|pr| crate::details::pr_pill(("branch-pr", i), pr)))
+                            .when(ahead > 0, |el| el.child(ui::pill(format!("{ahead} to push"), AMBER))),
                     )
                     .child(
                         h_flex()
-                            .w(px(70.))
+                            .w(px(100.))
                             .justify_end()
-                            .when(!is_default && !has_pr, |el| {
-                                el.child(
-                                    ui::ghost_icon(("branch-pr", i), IconName::GitPullRequestCreate)
-                                        .tooltip_text("Create pull request")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_pr_dialog(index, pr_branch.clone(), window, cx)
-                                        })),
-                                )
-                            })
+                            .when(!is_default, |el| el.child(self.branch_actions("branch", i, index, branch, cx)))
                             .child(
                                 ui::ghost_icon(("open-branch", i), IconName::FolderOpen)
                                     .tooltip_text(open_tip)

@@ -86,7 +86,7 @@ impl Hub {
                     let _ = reply.send(Err(no_jira(&self.jira)));
                     return;
                 };
-                let prs: Vec<PullRequest> = self.prs_mentioning(&key).into_iter().cloned().collect();
+                let prs = self.prs_for_ticket(&key).pull_requests;
                 self.background(
                     cx,
                     move || {
@@ -246,10 +246,10 @@ impl Hub {
         match &self.context {
             Some(ctx) => {
                 out.push_str(&format!("Working on {} [{}]: {}\n", ctx.key, ctx.status.name, ctx.summary));
-                let prs = self.prs_mentioning(&ctx.key);
+                let prs = self.prs_for_ticket(&ctx.key).pull_requests;
                 if !prs.is_empty() {
                     out.push_str("Pull requests:\n");
-                    for pr in prs {
+                    for pr in &prs {
                         out.push_str(&brief::pr_line(pr));
                         out.push('\n');
                     }
@@ -306,7 +306,7 @@ impl Hub {
             move |this, result, cx| {
                 let _ = reply.send(result.map(|pr| {
                     let line = brief::pr_line(&pr);
-                    this.prs.merge([pr]);
+                    this.mine.merge([pr]);
                     this.load_pr_overview(cx);
                     format!("Opened:\n{line}")
                 }));

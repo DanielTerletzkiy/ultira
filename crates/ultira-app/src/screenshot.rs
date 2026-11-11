@@ -118,7 +118,7 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
         ultira_atlassian::HiddenSpace { key: "ACAD".into(), name: "Academy".into(), last_activity: Some("2026-06-11".into()) },
         ultira_atlassian::HiddenSpace { key: "OLD".into(), name: "Office IT".into(), last_activity: None },
     ];
-    hub.prs = demo_prs(&issue.summary.key);
+    hub.ticket_prs.insert(issue.summary.key.clone(), demo_prs(&issue.summary.key));
     hub.mine = demo_prs(&issue.summary.key);
     hub.mine.pull_requests.retain(|p| p.state.is_open());
     hub.reviewing = demo_reviews();
@@ -150,7 +150,7 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
     if let Some(a) = issue.summary.assignee.as_mut() {
         a.avatar = avatar.clone();
     }
-    for pr in hub.prs.pull_requests.iter_mut().chain(hub.mine.pull_requests.iter_mut()) {
+    for pr in hub.ticket_prs.values_mut().chain([&mut hub.mine]).flat_map(|f| f.pull_requests.iter_mut()) {
         pr.author_avatar = avatar.clone();
     }
     hub.issue = Some(issue);

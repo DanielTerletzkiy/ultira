@@ -103,7 +103,7 @@ fn redraw(window: &mut Window, cx: &mut App) {
 
 async fn settle(cx: &mut AsyncWindowContext) -> Result<Value, String> {
     cx.background_executor().timer(SETTLE).await;
-    cx.update(|window, cx| redraw(window, cx)).map_err(|e| e.to_string())?;
+    cx.update(redraw).map_err(|e| e.to_string())?;
     Ok(ok())
 }
 
@@ -143,7 +143,7 @@ async fn run(request: &Value, cx: &mut AsyncWindowContext) -> Result<Value, Stri
         "wait" => {
             let ms = request["ms"].as_u64().unwrap_or(500).min(60_000);
             cx.background_executor().timer(Duration::from_millis(ms)).await;
-            cx.update(|window, cx| redraw(window, cx)).map_err(|e| e.to_string())?;
+            cx.update(redraw).map_err(|e| e.to_string())?;
             Ok(ok())
         }
         "shot" => {

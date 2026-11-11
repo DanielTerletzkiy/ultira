@@ -73,9 +73,8 @@ impl Hub {
     /// e.g. one just created for an agent.)
     fn branch_finished(&self, project: usize, branch: &str) -> bool {
         let info = self.projects[project].status.as_ref().and_then(|s| s.branch_info.get(branch)).cloned().unwrap_or_default();
-        let pr_merged = [&self.prs, &self.mine]
-            .iter()
-            .flat_map(|f| f.pull_requests.iter())
+        let pr_merged = self
+            .known_prs()
             .any(|pr| pr.state == PrState::Merged && pr.source_branch.as_deref() == Some(branch) && self.pr_in_project(pr, project));
         pr_merged || (info.merged && info.has_upstream)
     }

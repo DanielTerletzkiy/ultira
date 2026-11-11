@@ -7,7 +7,8 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_forge::{NewPullRequest, RepoRef};
+use ultira_atlassian::IssueSummary;
+use ultira_forge::{NewPullRequest, Provider, RepoRef};
 
 use crate::hub::Hub;
 use crate::theme::{self, BORDER, CARD, RED, SIDEBAR, TEXT, TEXT_MUTED, c};
@@ -37,15 +38,19 @@ impl Hub {
             return;
         };
         let default_target = p.status.as_ref().and_then(|s| s.default_branch.clone()).unwrap_or_else(|| "main".into());
-        let issue = self.current_issue().map(|i| i.summary.clone()).or_else(|| self.context.clone());
-        let title = match issue.as_ref().filter(|i| ultira_git::branch_mentions(&branch, &i.key)) {
-            Some(i) => format!("{} {}", i.key, i.summary),
+        // Only the branch says which ticket this is: the open or pinned one may be any other.
+        let key = ultira_git::issue_key(&branch);
+        let ticket = key.as_deref().and_then(|k| self.ticket_summary(k));
+        let title = match ticket {
+            Some(t) => format!("{} {}", t.key, t.summary),
             None => branch.clone(),
         };
-        let description = issue
-            .as_ref()
-            .and_then(|i| Some(format!("{}\n\n{}", i.summary, self.jira.as_ref()?.issue_url(&i.key))))
-            .unwrap_or_default();
+        let link = key.filter(|_| self.links_to_jira(&repo)).and_then(|k| Some(self.jira.as_ref()?.issue_url(&k)));
+        let description = match (ticket, link) {
+            (Some(t), Some(link)) => format!("{}\n\n{link}", t.summary),
+            (Some(t), None) => t.summary.clone(),
+            (None, link) => link.unwrap_or_default(),
+        };
         let unpushed = ultira_git::unpushed(&p.path, &branch);
         self.pr_dialog = Some(PrDialog {
             project,
@@ -60,6 +65,18 @@ impl Hub {
             error: None,
         });
         cx.notify();
+    }
+
+    /// What Ultira knows about ticket `key`: the open page, the pinned ticket or the list.
+    fn ticket_summary(&self, key: &str) -> Option<&IssueSummary> {
+        self.current_issue().map(|i| &i.summary).into_iter().chain(&self.context).chain(&self.issues).find(|i| i.key == key)
+    }
+
+    /// Ticket links stay in the company: a GitHub repository gets one only when its owner is the
+    /// Jira site's name (`acme` on acme.atlassian.net), never a personal one.
+    fn links_to_jira(&self, repo: &RepoRef) -> bool {
+        let site = self.config.jira.as_ref().map(|j| j.site.trim_start_matches("https://").split('.').next().unwrap_or_default().to_lowercase());
+        repo.provider != Provider::GitHub || site.is_some_and(|site| repo.owner.eq_ignore_ascii_case(&site))
     }
 
     fn submit_pr(&mut self, cx: &mut Context<Self>) {
@@ -94,8 +111,10 @@ impl Hub {
                 Ok(pr) => {
                     this.set_message(format!("Opened #{} in {}", pr.number, pr.repo));
                     this.pr_dialog = None;
-                    this.prs.merge([pr]);
-                    this.prs.sort();
+                    // Yours and open: every view that reads `mine` knows it right away.
+                    this.mine.merge([pr]);
+                    this.mine.sort();
+                    this.load_pr_overview(cx);
                     this.load_prs(cx);
                 }
                 Err(err) => {

@@ -36,11 +36,9 @@ impl Hub {
             urls.extend(issue.summary.assignee.iter().chain(issue.reporter.iter()).filter_map(|u| u.avatar.clone()));
             urls.extend(issue.comments.iter().filter_map(|c| c.author.as_ref()?.avatar.clone()));
         }
-        for found in [&self.prs, &self.mine, &self.reviewing] {
-            for pr in &found.pull_requests {
-                urls.extend(pr.author_avatar.clone());
-                urls.extend(pr.reviewers.iter().filter_map(|r| r.avatar.clone()));
-            }
+        for pr in self.known_prs() {
+            urls.extend(pr.author_avatar.clone());
+            urls.extend(pr.reviewers.iter().filter_map(|r| r.avatar.clone()));
         }
         urls
     }

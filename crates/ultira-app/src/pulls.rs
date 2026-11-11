@@ -1,6 +1,7 @@
 //! Pull requests: provider connections, lookups (ticket / mine / reviewing, kept fresh in the
 //! background) and the Pull Requests page.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
@@ -96,7 +97,7 @@ fn pr_matches_text(pr: &PullRequest, query: &str) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrTab {
-    /// PRs for the selected ticket (Jira's development panel + repo search).
+    /// PRs for [`Hub::pr_ticket`] (Jira's development panel + repo search).
     Ticket,
     Mine,
     Reviewing,
@@ -197,23 +198,50 @@ impl Hub {
     }
 
     /// The list a PR tab shows.
-    pub(crate) fn prs_for(&self, tab: PrTab) -> &Found {
+    pub(crate) fn prs_for(&self, tab: PrTab) -> Cow<'_, Found> {
         match tab {
-            PrTab::Ticket => &self.prs,
-            PrTab::Mine => &self.mine,
-            PrTab::Reviewing => &self.reviewing,
+            PrTab::Ticket => Cow::Owned(self.pr_ticket().map(|key| self.prs_for_ticket(&key)).unwrap_or_default()),
+            PrTab::Mine => Cow::Borrowed(&self.mine),
+            PrTab::Reviewing => Cow::Borrowed(&self.reviewing),
         }
     }
 
-    /// Every known PR that mentions `key`, across the ticket, mine and reviewing lists.
-    pub(crate) fn prs_mentioning(&self, key: &str) -> Vec<&PullRequest> {
-        let mut out: Vec<&PullRequest> = Vec::new();
-        for pr in [&self.prs, &self.mine, &self.reviewing].into_iter().flat_map(|f| f.pull_requests.iter()) {
-            if pr.mentions(key) && !out.iter().any(|seen| seen.same_as(pr)) {
-                out.push(pr);
-            }
+    /// The ticket the PR page's third tab is about: the one you work on, else the ticket whose
+    /// page is open. Never just the last ticket you looked at.
+    pub(crate) fn pr_ticket(&self) -> Option<String> {
+        self.context.as_ref().map(|c| c.key.clone()).or_else(|| self.current_issue().filter(|_| self.ticket_open).map(|i| i.summary.key.clone()))
+    }
+
+    /// Every PR Ultira knows of: the tickets' lookups, yours and those waiting for your review.
+    pub(crate) fn known_prs(&self) -> impl Iterator<Item = &PullRequest> {
+        self.ticket_prs.values().chain([&self.mine, &self.reviewing]).flat_map(|f| f.pull_requests.iter())
+    }
+
+    /// Every known PR for a ticket: its own lookup plus your open and review-requested PRs that
+    /// mention it. Home, the ticket page, branch rows and the PR page all read this, so they agree.
+    pub(crate) fn prs_for_ticket(&self, key: &str) -> Found {
+        let mut found = Found::default();
+        // The overview lists are refreshed most often: their copies win.
+        found.merge([&self.mine, &self.reviewing].into_iter().flat_map(|f| f.pull_requests.iter()).filter(|pr| pr.mentions(key)).cloned());
+        if let Some(own) = self.ticket_prs.get(key) {
+            found.merge(own.pull_requests.iter().cloned());
+            found.errors.clone_from(&own.errors);
+            found.carried = own.carried;
         }
-        out
+        found.sort();
+        found
+    }
+
+    /// The ticket's PR lookup hasn't answered yet (or is running again).
+    pub(crate) fn ticket_prs_loading(&self, key: &str) -> bool {
+        self.prs_looking.contains_key(key) || !self.ticket_prs.contains_key(key)
+    }
+
+    /// The PR from `branch` in this project: an open one, else a merged or declined one.
+    pub(crate) fn pr_for_branch(&self, project: usize, branch: &str) -> Option<&PullRequest> {
+        self.known_prs()
+            .filter(|pr| pr.source_branch.as_deref() == Some(branch) && self.pr_in_project(pr, project))
+            .min_by_key(|pr| pr.state)
     }
 
     /// Opened-by-me and waiting-for-review lists; kept fresh in the background for every screen.
@@ -248,48 +276,58 @@ impl Hub {
         );
     }
 
-    /// PRs for the selected ticket: Jira's development panel plus a search of local repos with a
-    /// branch for it.
+    /// Looks up the PRs of the open ticket and of the one you work on.
     pub(crate) fn load_prs(&mut self, cx: &mut Context<Self>) {
+        let open = self.current_issue().map(|i| i.summary.key.clone());
+        let pinned = self.context.as_ref().map(|c| c.key.clone()).filter(|k| open.as_ref() != Some(k));
+        for key in open.into_iter().chain(pinned) {
+            self.load_ticket_prs(key, cx);
+        }
+    }
+
+    /// PRs for one ticket: Jira's development panel plus a search of local repos with a branch
+    /// for it. Kept under its key, so it never shows up on another ticket.
+    pub(crate) fn load_ticket_prs(&mut self, key: String, cx: &mut Context<Self>) {
         if demo_mode() {
             return;
         }
-        let Some((id, key)) = self.current_issue().map(|i| (i.id.clone(), i.summary.key.clone())) else {
-            self.prs = Found::default();
-            return;
-        };
         let jira = self.jira.clone();
         if self.forges.is_empty() && jira.is_none() {
-            self.prs = Found::default();
+            self.prs_looking.remove(&key);
+            self.ticket_prs.insert(key, Found::default());
             return;
         }
+        let request = self.prs_looking.get(&key).map_or(0, |n| n + 1);
+        self.prs_looking.insert(key.clone(), request);
+        let id = self.issue_ids.get(&key).cloned().unwrap_or_default();
         let forges = self.forges.clone();
         let repos = self.repos(Some(&key));
         let all_repos = self.repos(None);
-        let request = key.clone();
-        self.prs_request = request.clone();
-        self.prs_loading = true;
         self.background(
             cx,
-            move || find_ticket_prs(jira.as_deref(), &forges, &id, &key, &repos, &all_repos),
-            move |this, mut found, cx| {
-                if this.prs_request == request {
-                    if this.prs_key == request {
-                        found.keep_failed_from(&this.prs);
-                    }
-                    this.prs = found;
-                    this.prs_key = request.clone();
-                    this.prs_loading = false;
-                    this.fetch_avatars(cx);
+            move || {
+                let found = find_ticket_prs(jira.as_deref().filter(|_| !id.is_empty()), &forges, &id, &key, &repos, &all_repos);
+                (key, found)
+            },
+            move |this, (key, mut found), cx| {
+                if this.prs_looking.get(&key) != Some(&request) {
+                    return;
                 }
+                if let Some(earlier) = this.ticket_prs.get(&key) {
+                    found.keep_failed_from(earlier);
+                }
+                this.prs_looking.remove(&key);
+                this.ticket_prs.insert(key, found);
+                this.fetch_avatars(cx);
             },
         );
     }
 
     /// The current PR tab narrowed by the list's search box and the sidebar search.
-    fn texted_prs(&self, cx: &App) -> Vec<&PullRequest> {
+    fn texted_prs(&self, cx: &App) -> Vec<PullRequest> {
         let queries = [self.pr_search.read(cx).value().trim().to_lowercase(), self.search.read(cx).value().trim().to_lowercase()];
-        self.prs_for(self.pr_tab).pull_requests.iter().filter(|pr| queries.iter().all(|q| pr_matches_text(pr, q))).collect()
+        let found = self.prs_for(self.pr_tab);
+        found.pull_requests.iter().filter(|pr| queries.iter().all(|q| pr_matches_text(pr, q))).cloned().collect()
     }
 
     /// Chips offered on this tab ("Not approved by me" only where you review).
@@ -302,14 +340,14 @@ impl Hub {
     }
 
     /// Exactly the rows the PR list shows, in order (also what the keyboard cursor walks).
-    pub(crate) fn shown_prs(&self, cx: &App) -> Vec<&PullRequest> {
+    pub(crate) fn shown_prs(&self, cx: &App) -> Vec<PullRequest> {
         let me = self.me.as_ref().map(|u| u.name.as_str());
         let filter = self.active_pr_filter();
         self.texted_prs(cx).into_iter().filter(|pr| filter.matches(pr, me)).collect()
     }
 
     pub(crate) fn render_prs_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let ticket = self.current_issue().map(|i| i.summary.key.clone());
+        let ticket = self.pr_ticket();
         let tab = self.pr_tab;
         let found = self.prs_for(tab);
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
@@ -324,7 +362,7 @@ impl Hub {
             .child(seg("prs-reviewing", format!("Review · {}", self.reviewing.pull_requests.len()), PrTab::Reviewing))
             .child(seg("prs-mine", format!("Mine · {}", self.mine.pull_requests.len()), PrTab::Mine));
         if let Some(key) = &ticket {
-            segmented = segmented.child(seg("prs-ticket", key.clone(), PrTab::Ticket));
+            segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket));
         }
         let header = page_header("Pull requests", self.provider_summary())
             .child(segmented)
@@ -386,7 +424,10 @@ impl Hub {
                 })))
                 .into_any_element()
         } else if found.pull_requests.is_empty() {
-            let loading = if tab == PrTab::Ticket { self.prs_loading } else { self.overview_loading };
+            let loading = match (tab, &ticket) {
+                (PrTab::Ticket, Some(key)) => self.ticket_prs_loading(key),
+                _ => self.overview_loading,
+            };
             let (t, text) = match (loading, tab) {
                 (true, _) => ("Looking…", "Asking your providers for pull requests."),
                 (false, PrTab::Mine) => ("All clear", "You have no open pull requests."),

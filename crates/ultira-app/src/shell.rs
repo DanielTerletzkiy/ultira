@@ -6,7 +6,6 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_forge::PrState;
 
 use ultira_atlassian::IssueQuery;
 
@@ -17,17 +16,6 @@ use crate::theme::{self, APP, BORDER, CARD, GREEN, MAIN, SIDEBAR, SURFACE, TEXT,
 use crate::ui::{self, TooltipText};
 
 impl Hub {
-    /// Progress of the pinned ticket: branch → pushed → pull request → merged.
-    fn context_steps(&self) -> [(&'static str, bool); 4] {
-        let Some(ctx) = &self.context else { return [("", false); 4] };
-        let prs = self.prs_mentioning(&ctx.key);
-        let has_pr = !prs.is_empty();
-        let merged = prs.iter().any(|p| p.state == PrState::Merged);
-        let branch = self.projects.iter().any(|p| p.has_branch_for(&ctx.key));
-        let pushed = !self.remote_branches.is_empty() || has_pr;
-        [("Branch", branch || pushed), ("Push", pushed), ("Pull request", has_pr), ("Merge", merged)]
-    }
-
     fn sidebar_link(&self, id: SharedString, swatch: u32, text: String, key: String, cx: &mut Context<Self>) -> AnyElement {
         h_flex()
             .id(id)
@@ -151,8 +139,9 @@ impl Hub {
                     (PrTab::Reviewing, IconName::Eye, "Waiting for review".to_string(), self.reviewing.pull_requests.len()),
                     (PrTab::Mine, IconName::User, "Opened by me".to_string(), self.mine.pull_requests.len()),
                 ];
-                if let Some(issue) = self.current_issue() {
-                    tabs.push((PrTab::Ticket, IconName::Ticket, format!("Ticket {}", issue.summary.key), self.prs.pull_requests.len()));
+                if let Some(key) = self.pr_ticket() {
+                    let count = self.prs_for_ticket(&key).pull_requests.len();
+                    tabs.push((PrTab::Ticket, IconName::Ticket, format!("Ticket: {key}"), count));
                 }
                 for (tab, icon, label, count) in tabs {
                     out.push(
@@ -301,9 +290,7 @@ impl Hub {
     /// Like the "Round is live" card: the ticket you work on and how far it got.
     fn render_context_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ctx = self.context.as_ref()?;
-        let steps = self.context_steps();
-        let done = steps.iter().take_while(|(_, d)| *d).count();
-        let next = steps.iter().find(|(_, d)| !d).map(|(s, _)| *s);
+        let progress = self.work_progress(&ctx.key);
         let key = ctx.key.clone();
         Some(
             v_flex()
@@ -337,9 +324,9 @@ impl Hub {
                         ),
                 )
                 .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).line_clamp(2).child(format!("{} {}", ctx.key, ctx.summary)))
-                .child(ui::progress(done, steps.len(), theme::accent()))
-                .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(match next {
-                    Some(step) => format!("Next up: {}", step.to_lowercase()),
+                .child(ui::progress(progress.done(), progress.steps.len(), theme::accent()))
+                .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(match &progress.next {
+                    Some(next) => format!("Next up: {}", next.label()),
                     None => "Merged — nice work".to_string(),
                 }))
                 .into_any_element(),

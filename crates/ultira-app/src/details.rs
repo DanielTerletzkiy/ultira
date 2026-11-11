@@ -69,14 +69,13 @@ impl Hub {
                 BranchTab::Server => self.render_server_branches(cx),
             });
 
-        let prs: Vec<&PullRequest> = self.prs.pull_requests.iter().filter(|p| p.mentions(&s.key) || self.pr_tab == crate::pulls::PrTab::Ticket).collect();
+        let prs = self.prs_for_ticket(&s.key).pull_requests;
+        let looking = self.ticket_prs_loading(&s.key);
         let pulls = ui::card()
             .flex_shrink_0()
-            .child(ui::card_header("Pull requests", format!("{}", prs.len())))
-            .when(prs.is_empty(), |el| {
-                el.child(div().px_5().pb_4().child(ui::faint(if self.prs_loading { "Looking for pull requests…" } else { "None linked yet" })))
-            })
-            .children(prs.into_iter().enumerate().map(|(i, pr)| compact_pr(i, pr)));
+            .child(ui::card_header("Pull requests", if looking && prs.is_empty() { String::new() } else { prs.len().to_string() }))
+            .when(prs.is_empty(), |el| el.child(div().px_5().pb_4().child(ui::faint(if looking { "Looking for pull requests…" } else { "None linked yet" }))))
+            .children(prs.iter().enumerate().map(|(i, pr)| compact_pr(i, pr)));
 
         let agents = self.render_agents_panel("ticket-agent", self.agents_for_ticket(&s.key), true, cx);
         v_flex().w(px(380.)).flex_shrink_0().gap_5().child(details).child(branches).child(pulls).child(agents).into_any_element()
@@ -107,9 +106,9 @@ impl Hub {
             .children(rows.into_iter().enumerate().map(|(n, (project, branch))| {
                 let p = &self.projects[project];
                 let name = p.name.clone();
-                let pr = self.prs.pull_requests.iter().find(|pr| pr.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(pr, project));
                 let (place, tip) = self.branch_place(project, &branch);
-                let (open_branch, pr_branch) = (branch.clone(), branch.clone());
+                let ahead = self.to_push(project, &branch);
+                let open_branch = branch.clone();
                 side_row(("local-branch", n))
                     .child(ui::icon_tile(IconName::GitBranch, theme::accent(), 30.))
                     .child(
@@ -117,31 +116,10 @@ impl Hub {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_size(px(14.)).font_medium().truncate().child(name))
-                            .child(ui::faint(format!("{branch} · {place}")).truncate()),
+                            .child(ui::faint(if ahead > 0 { format!("{branch} · {place} · {ahead} to push") } else { format!("{branch} · {place}") }).truncate()),
                     )
-                    .map(|el| match pr {
-                        Some(pr) => {
-                            let url = pr.url.clone();
-                            let tip = format!("Pull request #{} · {} · {}\nClick to open it in {}", pr.number, pr_state_label(pr.state), pr.title, pr.provider.label());
-                            el.child(
-                                div()
-                                    .id(("local-pr", n))
-                                    .cursor_pointer()
-                                    .child(ui::pill(format!("#{}", pr.number), pr_hex(pr.state)))
-                                    .tooltip_text(tip)
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        crate::sandbox::open_url(cx, &url);
-                                    }),
-                            )
-                        }
-                        None => el.child(
-                            ui::ghost_icon(("create-pr", n), IconName::GitPullRequestCreate).tooltip_text("Create pull request").on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_pr_dialog(project, pr_branch.clone(), window, cx);
-                            })),
-                        ),
-                    })
+                    .children(self.pr_for_branch(project, &branch).map(|pr| pr_pill(SharedString::from(format!("local-pr-{n}")), pr)))
+                    .child(self.branch_actions("local", n, project, &branch, cx))
                     .child(
                         ui::ghost_icon(("open-local", n), IconName::FolderOpen)
                             .tooltip_text(tip)
@@ -149,6 +127,40 @@ impl Hub {
                     )
             }))
             .into_any_element()
+    }
+
+    /// Commits on a local branch that its (still existing) upstream lacks.
+    pub(crate) fn to_push(&self, project: usize, branch: &str) -> u32 {
+        let info = self.projects[project].status.as_ref().and_then(|s| s.branch_info.get(branch));
+        info.filter(|i| i.has_upstream && !i.upstream_gone).map_or(0, |i| i.ahead)
+    }
+
+    /// Push while commits wait for it, and Create PR unless an open, draft or merged one exists.
+    pub(crate) fn branch_actions(&self, id: &str, n: usize, project: usize, branch: &str, cx: &mut Context<Self>) -> Div {
+        let ahead = self.to_push(project, branch);
+        let creatable = self.pr_for_branch(project, branch).is_none_or(|pr| pr.state == PrState::Declined);
+        let (push_branch, pr_branch) = (branch.to_string(), branch.to_string());
+        h_flex()
+            .when(ahead > 0, |el| {
+                el.child(
+                    ui::ghost_icon(SharedString::from(format!("{id}-push-{n}")), IconName::CloudUpload)
+                        .tooltip_text(format!("Push {ahead} commit{} to origin", if ahead == 1 { "" } else { "s" }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.push_branch(project, push_branch.clone(), cx);
+                        })),
+                )
+            })
+            .when(creatable, |el| {
+                el.child(
+                    ui::ghost_icon(SharedString::from(format!("{id}-create-pr-{n}")), IconName::GitPullRequestCreate)
+                        .tooltip_text("Create pull request")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_pr_dialog(project, pr_branch.clone(), window, cx);
+                        })),
+                )
+            })
     }
 
     /// Where `branch` lives in the project, and what the open button will do about it.
@@ -222,7 +234,7 @@ impl Hub {
             .when(self.remote_branches.is_empty(), |el| el.child(div().px_5().pb_3().child(ui::faint("No branches linked in Jira yet."))))
             .children(self.remote_branches.iter().enumerate().map(|(n, b)| {
                 let url = b.url.clone();
-                let pr = self.prs.pull_requests.iter().find(|p| p.source_branch.as_deref() == Some(b.name.as_str()) && same_repo(&p.repo, &b.repo));
+                let pr = self.known_prs().filter(|p| p.source_branch.as_deref() == Some(b.name.as_str()) && same_repo(&p.repo, &b.repo)).min_by_key(|p| p.state);
                 let local = (0..self.projects.len()).find(|&i| self.project_repo(i).is_some_and(|r| same_repo(&b.repo, &r.full_name())));
                 let create_url = b.create_pr_url.clone();
                 let branch = b.name.clone();
@@ -236,18 +248,21 @@ impl Hub {
                             .child(div().text_size(px(14.)).font_medium().truncate().child(b.name.clone()))
                             .child(ui::faint(b.last_commit.as_ref().map(|c| c.message.clone()).unwrap_or_else(|| b.repo.clone())).truncate()),
                     )
-                    .map(|el| match pr {
-                        Some(pr) => el.child(ui::pill(format!("#{}", pr.number), pr_hex(pr.state))),
-                        None => el.child(ui::ghost_icon(("server-create-pr", n), IconName::GitPullRequestCreate).tooltip_text("Create pull request").on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                match (local, &create_url) {
-                                    (Some(project), _) => this.open_pr_dialog(project, branch.clone(), window, cx),
-                                    (None, Some(url)) => crate::sandbox::open_url(cx, url),
-                                    (None, None) => this.set_message("Clone the repository to create a PR from Ultira"),
-                                }
-                            },
-                        ))),
+                    .children(pr.map(|pr| pr_pill(SharedString::from(format!("server-pr-{n}")), pr)))
+                    .map(|el| match local {
+                        Some(project) => el.child(self.branch_actions("server", n, project, &branch, cx)),
+                        None if pr.is_none_or(|pr| pr.state == PrState::Declined) => {
+                            el.child(ui::ghost_icon(("server-create-pr", n), IconName::GitPullRequestCreate).tooltip_text("Create pull request").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    match &create_url {
+                                        Some(url) => crate::sandbox::open_url(cx, url),
+                                        None => this.set_message("Clone the repository to create a PR from Ultira"),
+                                    }
+                                },
+                            )))
+                        }
+                        None => el,
                     })
             }));
         let commits = v_flex()
@@ -282,7 +297,23 @@ fn side_row(id: impl Into<ElementId>) -> Stateful<Div> {
     h_flex().id(id).flex_shrink_0().min_h(px(50.)).px_5().gap_3().cursor_pointer().hover(|el| el.bg(c(theme::HOVER)))
 }
 
-fn pr_state_label(state: PrState) -> &'static str {
+/// `#217 draft`, opening the PR on click.
+pub(crate) fn pr_pill(id: impl Into<ElementId>, pr: &PullRequest) -> Stateful<Div> {
+    let url = pr.url.clone();
+    let tip = format!("Pull request #{} · {} · {}\nClick to open it in {}", pr.number, pr_state_label(pr.state), pr.title, pr.provider.label());
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .child(ui::pill(format!("#{} {}", pr.number, pr_state_label(pr.state)), pr_hex(pr.state)))
+        .tooltip_text(tip)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            crate::sandbox::open_url(cx, &url);
+        })
+}
+
+pub(crate) fn pr_state_label(state: PrState) -> &'static str {
     match state {
         PrState::Open => "open",
         PrState::Draft => "draft",

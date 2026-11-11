@@ -6,9 +6,10 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::StatusCategory;
-use ultira_forge::{PrState, Review};
+use ultira_forge::Review;
 
 use crate::hub::{Hub, View};
+use crate::progress::Next;
 use crate::pulls::{PrTab, pr_row};
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, GREEN, TEXT, TEXT_FAINT, TEXT_MUTED, c};
@@ -126,7 +127,7 @@ impl Hub {
             .map(|issue| {
                 let key = issue.key.clone();
                 let pinned = self.context.as_ref().is_some_and(|c| c.key == issue.key);
-                let prs = self.prs_mentioning(&issue.key);
+                let prs = self.prs_for_ticket(&issue.key).pull_requests;
                 ui::table_row(SharedString::from(format!("home-issue-{}", issue.key)), false)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
                     .child(ui::icon_tile(type_icon(&issue.issue_type), type_hex(&issue.issue_type), 32.))
@@ -215,25 +216,19 @@ impl Hub {
     /// The pinned ticket's journey: branch → push → pull request → merge, with its branches and PRs.
     fn render_working_on(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ctx = self.context.as_ref()?;
-        let prs = self.prs_mentioning(&ctx.key);
-        let branches: Vec<(usize, String)> = self
-            .projects
-            .iter()
-            .enumerate()
-            .flat_map(|(i, p)| p.status.iter().flat_map(|s| s.branches.iter()).filter(|b| ultira_git::branch_mentions(b, &ctx.key)).map(move |b| (i, b.clone())))
-            .collect();
-        let has_pr = !prs.is_empty();
-        let merged = prs.iter().any(|p| p.state == PrState::Merged);
-        let pushed = !self.remote_branches.is_empty() || has_pr;
-        let steps = [("Branch", !branches.is_empty() || pushed), ("Push", pushed), ("PR", has_pr), ("Merge", merged)];
-        let done = steps.iter().take_while(|(_, d)| *d).count();
+        let mut progress = self.work_progress(&ctx.key);
+        let done = progress.done();
         let key = ctx.key.clone();
-        let next_action = match (branches.first(), has_pr) {
-            (None, _) => Some(("Create branch", IconName::GitBranchPlus)),
-            (Some(_), false) => Some(("Create pull request", IconName::GitPullRequestCreate)),
-            _ => None,
-        };
-        let first_branch = branches.first().cloned();
+        let next = progress.next.as_ref().map(|next| {
+            let (icon, tip) = match next {
+                Next::CreateBranch => (IconName::GitBranchPlus, "Pick a project to create the branch in".to_string()),
+                Next::Push { branch, .. } => (IconName::CloudUpload, format!("Push {branch} to origin")),
+                Next::CreatePr { branch, .. } => (IconName::GitPullRequestCreate, format!("Open a pull request for {branch}")),
+                Next::OnPr { .. } => (IconName::ExternalLink, "Opens the pull request".to_string()),
+            };
+            (capitalize(&next.label()), icon, tip)
+        });
+        let action = progress.next.take();
 
         Some(
             ui::card()
@@ -249,8 +244,8 @@ impl Hub {
                                 .child(div().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(ctx.key.clone()))
                                 .child(div().text_size(px(20.)).font_semibold().line_clamp(2).child(ctx.summary.clone())),
                         )
-                        .child(ui::progress(done, steps.len(), theme::accent()))
-                        .child(h_flex().children(steps.iter().map(|(label, ok)| {
+                        .child(ui::progress(done, progress.steps.len(), theme::accent()))
+                        .child(h_flex().children(progress.steps.iter().map(|(label, ok)| {
                             h_flex()
                                 .flex_1()
                                 .gap_1()
@@ -259,7 +254,7 @@ impl Hub {
                                 .child(Icon::new(if *ok { IconName::CircleCheck } else { IconName::Circle }).xsmall())
                                 .child(label.to_string())
                         })))
-                        .children(branches.iter().take(3).map(|(project, branch)| {
+                        .children(progress.branches.iter().take(3).map(|(project, branch)| {
                             h_flex()
                                 .gap_2()
                                 .text_size(px(14.))
@@ -267,7 +262,7 @@ impl Hub {
                                 .child(Icon::new(IconName::GitBranch).xsmall())
                                 .child(div().truncate().child(format!("{} · {}", self.projects[*project].name, branch)))
                         }))
-                        .children(prs.iter().take(3).map(|pr| {
+                        .children(progress.prs.iter().take(3).map(|pr| {
                             h_flex()
                                 .gap_2()
                                 .text_size(px(14.))
@@ -275,17 +270,22 @@ impl Hub {
                                 .child(Icon::new(crate::details::pr_icon(pr.state)).xsmall().text_color(c(crate::details::pr_hex(pr.state))))
                                 .child(div().flex_1().truncate().child(format!("#{} {}", pr.number, pr.title)))
                         }))
+                        .when_some(progress.pr_note, |el, note| el.child(ui::faint(capitalize(&note))))
                         .child(
                             h_flex()
                                 .pt_1()
                                 .gap_2()
                                 .child(ui::outline_button("home-open-ticket", None, "Open ticket").on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx))))
-                                .when_some(next_action, |el, (label, icon)| {
-                                    el.child(ui::accent_button("home-next", Some(icon), label).on_click(cx.listener(move |this, _, window, cx| match &first_branch {
-                                        Some((project, branch)) => this.open_pr_dialog(*project, branch.clone(), window, cx),
-                                        None => {
-                                            this.project_open = false;
-                                            this.set_view(View::Projects, cx);
+                                .when_some(next, |el, (label, icon, tip)| {
+                                    el.child(ui::accent_button("home-next", Some(icon), label).tooltip_text(tip).on_click(cx.listener(move |this, _, window, cx| {
+                                        match &action {
+                                            Some(Next::CreateBranch) | None => {
+                                                this.project_open = false;
+                                                this.set_view(View::Projects, cx);
+                                            }
+                                            Some(Next::Push { project, branch, .. }) => this.push_branch(*project, branch.clone(), cx),
+                                            Some(Next::CreatePr { project, branch }) => this.open_pr_dialog(*project, branch.clone(), window, cx),
+                                            Some(Next::OnPr { url, .. }) => crate::sandbox::open_url(cx, url),
                                         }
                                     })))
                                 }),

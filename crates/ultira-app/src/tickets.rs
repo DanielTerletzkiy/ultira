@@ -37,7 +37,7 @@ impl Hub {
             cx,
             move || {
                 let me = jira.myself();
-                let context = context_key.and_then(|k| jira.issue(&k).ok()).map(|i| i.summary);
+                let context = context_key.and_then(|k| jira.issue(&k).ok());
                 (me, context)
             },
             |this, (me, context), cx| match me {
@@ -45,8 +45,11 @@ impl Hub {
                     this.set_message(format!("Connected to Jira as {}", me.name));
                     this.me = Some(me);
                     this.fetch_avatars(cx);
-                    if context.is_some() {
-                        this.context = context;
+                    if let Some(issue) = context {
+                        let key = issue.summary.key.clone();
+                        this.issue_ids.insert(key.clone(), issue.id);
+                        this.context = Some(issue.summary);
+                        this.load_ticket_prs(key, cx);
                         this.apply_filter(cx);
                     }
                     this.load_issues(cx);
@@ -98,6 +101,11 @@ impl Hub {
 
     pub(crate) fn select_issue(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(jira) = self.jira.clone() else { return };
+        if self.selected_issue.as_deref() != Some(key.as_str()) {
+            // The Server tab lists what Jira links to the open ticket: never the previous one's.
+            self.remote_branches.clear();
+            self.commits.clear();
+        }
         self.selected_issue = Some(key.clone());
         self.issue_loading = true;
         self.background(
@@ -111,12 +119,12 @@ impl Hub {
                         if this.context.as_ref().is_some_and(|c| c.key == issue.summary.key) {
                             this.context = Some(issue.summary.clone());
                         }
+                        let key = issue.summary.key.clone();
+                        this.issue_ids.insert(key.clone(), issue.id.clone());
                         this.issue = Some(issue);
                         this.transitions = transitions;
                         this.fetch_avatars(cx);
-                        if this.pr_tab == crate::pulls::PrTab::Ticket {
-                            this.load_prs(cx);
-                        }
+                        this.load_ticket_prs(key, cx);
                         this.load_dev(cx);
                     }
                     Ok(_) => {}

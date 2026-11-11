@@ -35,6 +35,9 @@ pub struct BranchInfo {
     /// It tracks (or tracked) a remote branch, i.e. it was pushed at some point. A merged branch
     /// that was never pushed is usually just new (no commits of its own yet), not finished.
     pub has_upstream: bool,
+    /// Commits the upstream lacks / has that the branch lacks (0 without upstream).
+    pub ahead: u32,
+    pub behind: u32,
     /// Last commit, Unix seconds.
     pub last_commit: i64,
 }
@@ -253,9 +256,13 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
     for line in git(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(upstream:track)%09%(committerdate:unix)%09%(upstream)", "refs/heads"])?.lines() {
         let mut parts = line.split('\t');
         let Some(name) = parts.next().filter(|n| !n.is_empty()) else { continue };
+        let track = parts.next().unwrap_or_default();
+        let count = |word: &str| track.split_once(word).and_then(|(_, rest)| rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0);
         let info = BranchInfo {
             merged: merged.contains(name) && status.default_branch.as_deref() != Some(name),
-            upstream_gone: parts.next().is_some_and(|t| t.contains("gone")),
+            upstream_gone: track.contains("gone"),
+            ahead: count("ahead"),
+            behind: count("behind"),
             last_commit: parts.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0),
             has_upstream: parts.next().is_some_and(|u| !u.trim().is_empty()),
         };
@@ -649,6 +656,10 @@ mod tests {
         push(&repo, "ABC-1").unwrap();
         assert_eq!(upstream(&repo, "ABC-1").as_deref(), Some("origin/ABC-1"));
         assert_eq!(unpushed(&repo, "ABC-1"), Some(0));
+        commit(&repo, "one");
+        commit(&repo, "two");
+        let info = &status(&repo).unwrap().branch_info["ABC-1"];
+        assert_eq!((info.ahead, info.behind, info.has_upstream), (2, 0, true));
     }
 
     #[test]

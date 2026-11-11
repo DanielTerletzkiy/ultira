@@ -213,7 +213,7 @@ impl Hub {
             .on_action(cx.listener(|this, _: &TabReview, _, cx| this.set_pr_tab(PrTab::Reviewing, cx)))
             .on_action(cx.listener(|this, _: &TabMine, _, cx| this.set_pr_tab(PrTab::Mine, cx)))
             .on_action(cx.listener(|this, _: &TabTicket, _, cx| {
-                if this.current_issue().is_some() {
+                if this.pr_ticket().is_some() {
                     this.set_pr_tab(PrTab::Ticket, cx);
                 }
             }))
