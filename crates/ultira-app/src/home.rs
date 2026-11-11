@@ -125,6 +125,8 @@ impl Hub {
             ui::card_header("My tickets", subtitle).child(
                 ui::outline_button("all-tickets", None, "View all").h(px(28.)).text_size(px(13.)).on_click(cx.listener(|this, _, _, cx| {
                     this.ticket_open = false;
+                    // All of what My tickets shows: a search typed here comes along.
+                    this.search_view = View::Tickets;
                     this.set_view(View::Tickets, cx);
                 })),
             ),

@@ -9,6 +9,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use ultira_atlassian::IssueSummary;
 
 use crate::hub::{Hub, View};
 use crate::pulls::PrTab;
@@ -187,7 +188,12 @@ impl Hub {
             .on_action(cx.listener(|this, _: &GoTickets, _, cx| this.go_to(View::Tickets, cx)))
             .on_action(cx.listener(|this, _: &GoPulls, _, cx| this.go_to(View::PullRequests, cx)))
             .on_action(cx.listener(|this, _: &GoProjects, _, cx| this.go_to(View::Projects, cx)))
-            .on_action(cx.listener(|this, _: &GoSettings, _, cx| this.go_to(View::Settings, cx)))
+            // The app menu's Settings… (⌘,) gets here even while a dialog is open.
+            .on_action(cx.listener(|this, _: &GoSettings, _, cx| {
+                if !this.modal_open {
+                    this.go_to(View::Settings, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| focus_all(&this.search, window, cx)))
             .on_action(cx.listener(|this, _: &FocusPageSearch, window, cx| focus_all(this.list_search(), window, cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh_page(cx)))
@@ -203,10 +209,7 @@ impl Hub {
                 let target = if this.view == View::Home {
                     this.home_cursor(cx).cloned()
                 } else {
-                    this.current_issue().filter(|_| this.ticket_open).map(|i| i.summary.clone()).or_else(|| {
-                        let key = this.selected_issue.clone()?;
-                        this.issues.iter().find(|i| i.key == key).cloned()
-                    })
+                    this.current_issue().filter(|_| this.ticket_open).map(|i| i.summary.clone()).or_else(|| this.ticket_cursor(cx).cloned())
                 };
                 if let Some(issue) = target {
                     let pinned = this.context.as_ref().is_some_and(|c| c.key == issue.key);
@@ -304,6 +307,27 @@ impl Hub {
         cx.notify();
     }
 
+    /// The ticket under the Tickets list's cursor, if the search leaves it in the list.
+    fn ticket_cursor(&self, cx: &App) -> Option<&IssueSummary> {
+        let key = self.selected_issue.as_ref()?;
+        self.filtered_issues(cx).into_iter().find(|i| &i.key == key)
+    }
+
+    /// Enter in a search: the results take focus, with the cursor on the first one unless it is
+    /// among them already, so a second Enter opens a row you can see.
+    pub(crate) fn focus_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let shown = match self.view {
+            View::Home => self.home_cursor(cx).is_some(),
+            View::Tickets => self.ticket_cursor(cx).is_some(),
+            View::PullRequests => self.pr_cursor.as_ref().is_some_and(|c| self.shown_prs(cx).iter().any(|p| &p.identity() == c)),
+            View::Projects | View::Settings => true,
+        };
+        if !shown {
+            self.move_cursor(1, cx);
+        }
+    }
+
     /// j/k on the list pages.
     fn move_cursor(&mut self, by: isize, cx: &mut Context<Self>) {
         let step = |at: Option<usize>, len: usize| -> Option<usize> {
@@ -352,7 +376,7 @@ impl Hub {
                 }
             }
             View::Tickets => {
-                if let Some(key) = self.selected_issue.clone() {
+                if let Some(key) = self.ticket_cursor(cx).map(|i| i.key.clone()) {
                     self.open_ticket(key, cx);
                 }
             }

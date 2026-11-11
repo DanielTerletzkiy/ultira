@@ -169,18 +169,18 @@ impl Hub {
         let subscriptions = vec![
             cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.search_typed(window, cx),
-                InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+                InputEvent::PressEnter { .. } => this.focus_results(window, cx),
                 _ => {}
             }),
             // Enter in a list's search goes to the results, so j/k and Enter work on them.
             cx.subscribe_in(&pr_search, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+                InputEvent::PressEnter { .. } => this.focus_results(window, cx),
                 _ => {}
             }),
             cx.subscribe_in(&project_search, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.apply_filter(cx),
-                InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+                InputEvent::PressEnter { .. } => this.focus_results(window, cx),
                 _ => {}
             }),
             cx.subscribe_in(&comment, window, |this, _, event: &InputEvent, window, cx| {
