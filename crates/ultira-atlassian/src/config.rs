@@ -51,7 +51,7 @@ pub struct StartPrefs {
     /// Move a ticket that is still to do to In Progress.
     #[serde(default = "yes")]
     pub in_progress: bool,
-    /// Take over a ticket that is someone else's or nobody's.
+    /// Take a ticket nobody has (one a teammate has is asked about every time).
     #[serde(default = "yes")]
     pub assign: bool,
     /// Open the branch in the project's IDE (Create branch).

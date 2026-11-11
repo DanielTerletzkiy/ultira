@@ -9,7 +9,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_atlassian::{IssueSummary, Status, StatusCategory, Transition, User};
+use ultira_atlassian::{IssueSummary, StartPrefs, Status, StatusCategory, Transition, User};
 
 use crate::hub::Hub;
 use crate::theme::{GREEN, TEXT_FAINT, TEXT_MUTED, c};
@@ -47,7 +47,24 @@ pub(crate) struct PickRow {
 pub(crate) struct TicketStart {
     pub(crate) ticket: IssueSummary,
     pub(crate) transitions: Option<Vec<Transition>>,
+    /// "Assign to me" on a teammate's ticket: ticked in this dialog, never remembered.
+    take_over: bool,
 }
+
+impl TicketStart {
+    fn new(ticket: IssueSummary, transitions: Option<Vec<Transition>>) -> Self {
+        TicketStart { ticket, transitions, take_over: false }
+    }
+
+    /// Whether "Assign to me" is ticked: as last time for a ticket nobody has, while taking
+    /// one away from a teammate is asked every time.
+    fn assigns(&self, prefs: StartPrefs) -> bool {
+        if self.ticket.assignee.is_some() { self.take_over } else { prefs.assign }
+    }
+}
+
+/// Where a dialog keeps its [`TicketStart`].
+pub(crate) type StartOf = fn(&mut Hub) -> Option<&mut TicketStart>;
 
 /// What starting work changes on a ticket in Jira, or what Undo puts back.
 #[derive(Clone, Default)]
@@ -109,7 +126,12 @@ impl Hub {
         pick: impl Fn(&mut Hub, usize, &mut Window, &mut Context<Hub>) + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
-        let candidates = self.ticket_projects(&picker.key, &picker.filter.read(cx).value());
+        let mut candidates = self.ticket_projects(&picker.key, &picker.filter.read(cx).value());
+        // A project chosen before the dialog opened (the project page's card) is shown picked.
+        if let Some(at) = picker.project.and_then(|p| candidates.iter().position(|&i| i == p)).filter(|&at| at >= shown) {
+            let project = candidates.remove(at);
+            candidates.insert(shown - 1, project);
+        }
         let pick = Rc::new(pick);
         let rows: Vec<AnyElement> = candidates
             .iter()
@@ -150,9 +172,9 @@ impl Hub {
     }
 
     /// The ticket as Jira has it now, with its transitions: the open ticket's are loaded already.
-    pub(crate) fn ticket_start(&mut self, ticket: IssueSummary, loaded: impl FnOnce(&mut Hub) -> Option<&mut TicketStart> + 'static, cx: &mut Context<Self>) -> TicketStart {
+    pub(crate) fn ticket_start(&mut self, ticket: IssueSummary, loaded: StartOf, cx: &mut Context<Self>) -> TicketStart {
         if let Some(issue) = self.current_issue().filter(|i| i.summary.key == ticket.key) {
-            return TicketStart { ticket: issue.summary.clone(), transitions: Some(self.transitions.clone()) };
+            return TicketStart::new(issue.summary.clone(), Some(self.transitions.clone()));
         }
         if let Some(jira) = self.jira.clone() {
             let key = ticket.key.clone();
@@ -166,14 +188,14 @@ impl Hub {
                 start.transitions = Some(transitions.unwrap_or_default());
             });
         }
-        TicketStart { ticket, transitions: None }
+        TicketStart::new(ticket, None)
     }
 
     /// What the ticked boxes change on the ticket.
     pub(crate) fn start_change(&self, start: &TicketStart) -> TicketChange {
         let prefs = self.config.start;
         let transition = start.transitions.as_deref().and_then(|t| to_in_progress(&start.ticket.status, t)).filter(|_| prefs.in_progress).cloned();
-        let assignee = self.new_assignee(&start.ticket).filter(|_| prefs.assign).map(Some);
+        let assignee = self.new_assignee(&start.ticket).filter(|_| start.assigns(prefs)).map(Some);
         TicketChange { transition, assignee }
     }
 
@@ -184,7 +206,7 @@ impl Hub {
     }
 
     /// The Jira check boxes for starting `start`'s ticket, where they would change something.
-    pub(crate) fn render_start_options(&self, id: &'static str, start: &TicketStart, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+    pub(crate) fn render_start_options(&self, id: &'static str, start: &TicketStart, start_of: StartOf, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let prefs = self.config.start;
         let ticket = &start.ticket;
         let mut rows = Vec::new();
@@ -200,12 +222,21 @@ impl Hub {
             );
         }
         if self.new_assignee(ticket).is_some() {
-            let now = ticket.assignee.as_ref().map_or("now unassigned".to_string(), |a| format!("now {}", a.name));
-            rows.push(option_row((id, 1usize), prefs.assign, "Assign to me".into(), now).on_click(cx.listener(|this, _, _, cx| {
-                this.config.start.assign = !this.config.start.assign;
-                this.save_config();
-                cx.notify();
-            })));
+            let now = ticket.assignee.as_ref().map_or("now unassigned".to_string(), |a| format!("now {} · this time only", a.name));
+            let row = option_row((id, 1usize), start.assigns(prefs), "Assign to me".into(), now);
+            rows.push(match ticket.assignee {
+                Some(_) => row.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(start) = start_of(this) {
+                        start.take_over = !start.take_over;
+                    }
+                    cx.notify();
+                })),
+                None => row.on_click(cx.listener(|this, _, _, cx| {
+                    this.config.start.assign = !this.config.start.assign;
+                    this.save_config();
+                    cx.notify();
+                })),
+            });
         }
         rows
     }

@@ -778,11 +778,12 @@ pub fn issue_key(branch: &str) -> Option<String> {
 
 /// Whether git accepts `name` for a new branch (`git check-ref-format --branch`, without
 /// running git): no spaces, control characters, `..`, `@{`, `~^:?*[\`, empty or dot-led
-/// components, or a leading `-`.
+/// components, a leading `-`, or `HEAD`.
 pub fn valid_branch_name(name: &str) -> bool {
     let bad_char = |c: char| c.is_ascii_control() || c == ' ' || "~^:?*[\\".contains(c);
     !name.is_empty()
         && name != "@"
+        && name != "HEAD"
         && !name.starts_with('-')
         && !name.ends_with('.')
         && !name.contains("..")
@@ -863,7 +864,7 @@ mod tests {
     fn branch_names_agree_with_git() {
         let names = [
             "PAY-330-refund-api", "feature/PAY-330", "a.b", "fix/x_y-1", "", "-x", "a b", "a..b", "a/.b", "a/b.lock", "a//b", "a/", "a.", "a@{b", "a~1", "a:b", "a?", "a*",
-            "a[b", "a\\b", "a\tb",
+            "a[b", "a\\b", "a\tb", "HEAD",
         ];
         for name in names {
             let git = Command::new("git").args(["check-ref-format", "--branch", name]).output().unwrap().status.success();

@@ -28,6 +28,11 @@ pub struct AgentDialog {
     error: Option<SharedString>,
 }
 
+/// What the open Start agent dialog starts.
+fn agent_start(hub: &mut Hub) -> Option<&mut TicketStart> {
+    hub.agent_dialog.as_mut().map(|d| &mut d.start)
+}
+
 impl Hub {
     pub(crate) fn open_agent_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(issue) = self.current_issue() else { return };
@@ -37,7 +42,7 @@ impl Hub {
         let branch = project.map(|i| self.agent_branch(i, &ticket.key).0).unwrap_or_default();
         let prompt = brief::prompt(issue, &branch);
         let picker = ProjectPicker::new(&ticket.key, project, window, cx);
-        let start = self.ticket_start(ticket, |this| this.agent_dialog.as_mut().map(|d| &mut d.start), cx);
+        let start = self.ticket_start(ticket, agent_start, cx);
         self.agent_dialog = Some(AgentDialog {
             start,
             picker,
@@ -205,7 +210,7 @@ impl Hub {
             let (agent, busy) = self.agent_on_ticket(i, &key)?;
             Some(self.render_occupied(agent, &busy, &self.agent_branch(i, &key).0, cx))
         });
-        let options = self.render_start_options("agent-option", &dialog.start, cx);
+        let options = self.render_start_options("agent-option", &dialog.start, agent_start, cx);
         let target = dialog.target;
         let terminal_name = crate::agents::TERMINALS.iter().find(|(id, _)| *id == self.config.agents.terminal).map(|(_, l)| *l).unwrap_or("iTerm2");
         let seg = |id: &'static str, label: String, value: Target| {
@@ -274,9 +279,10 @@ impl Hub {
                                         ))
                                         .child(ui::faint(how)),
                                 )
+                                // Above the message, so what changes in Jira is in view before starting.
+                                .children(crate::start_work::also(options))
                                 .child(v_flex().gap_2().child(ui::label("First message")).child(Textarea::new(&dialog.prompt)))
                                 .child(ui::faint(format!("The ticket, its checklist, pull requests and latest comments are written to {} in the worktree (ignored by git).", brief::FILE)))
-                                .children(crate::start_work::also(options))
                                 .when_some(dialog.error.clone(), |el, err| el.child(div().text_size(px(13.)).text_color(c(RED)).child(err))),
                         )
                         .child(

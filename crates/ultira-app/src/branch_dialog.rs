@@ -21,6 +21,11 @@ pub struct BranchDialog {
     _name_changes: Subscription,
 }
 
+/// What the open Create branch dialog starts.
+fn branch_start(hub: &mut Hub) -> Option<&mut TicketStart> {
+    hub.branch_dialog.as_mut().map(|d| &mut d.start)
+}
+
 impl Hub {
     /// Opens Create branch for `ticket`, in `project` when given, else the likeliest one.
     pub(crate) fn open_branch_dialog(&mut self, ticket: IssueSummary, project: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -36,7 +41,7 @@ impl Hub {
             _ => {}
         });
         let picker = ProjectPicker::new(&ticket.key, project, window, cx);
-        let start = self.ticket_start(ticket, |this| this.branch_dialog.as_mut().map(|d| &mut d.start), cx);
+        let start = self.ticket_start(ticket, branch_start, cx);
         self.branch_dialog = Some(BranchDialog { start, picker, name, _name_changes: changes });
         cx.notify();
     }
@@ -134,7 +139,7 @@ impl Hub {
                 },
             )));
         }
-        options.extend(self.render_start_options("branch-option", &dialog.start, cx));
+        options.extend(self.render_start_options("branch-option", &dialog.start, branch_start, cx));
 
         let label = match (exists, selected.is_some_and(|i| self.opens_ide(i))) {
             (false, _) => "Create branch",
