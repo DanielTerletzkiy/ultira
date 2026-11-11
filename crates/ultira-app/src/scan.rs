@@ -1,11 +1,12 @@
 //! Builds the project list off the UI thread: discovery, git status and IDE lookups.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::sync::Arc;
 
+use ultira_atlassian::{Config, ProjectPrefs};
 use ultira_git::RepoStatus;
-use ultira_ide::{Catalog, Language, Suggestion};
+use ultira_ide::{Catalog, Language, Suggestion, Usage};
 
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -13,15 +14,18 @@ pub struct Project {
     pub path: PathBuf,
     pub status: Option<RepoStatus>,
     pub languages: Vec<Language>,
-    /// IDE ids that opened this project, most recent first.
+    /// IDE ids that opened this project (in Ultira or on their own), most recent first.
     pub used_by: Vec<String>,
-    /// IDE to open with, and the suggestion reason when it was never opened before.
+    /// IDE to open with, and why when it isn't simply the one used last.
     pub preferred: Option<(String, Option<String>)>,
-    /// Every other installed IDE, best fit first; `reason` is empty for unranked ones.
-    pub alternatives: Vec<Suggestion>,
-    /// Newest of: any IDE opening it, the git index changing (checkout, commit, add).
+    /// IDEs that suit the project or opened it: the preferred one, then best fit first.
+    pub ides: Vec<Suggestion>,
+    /// Every other installed IDE.
+    pub other_ides: Vec<String>,
+    /// When an IDE last opened it, through Ultira or on its own. The git index changing only
+    /// counts for projects no IDE ever opened: any git command (yours or a tool's) touches it.
     pub last_used: Option<SystemTime>,
-    /// How many IDE history entries point at it (subfolders and worktrees included).
+    /// How many IDE history entries point at it (subfolders, worktrees and Ultira's own included).
     pub ide_uses: usize,
     /// The project's own icon (JetBrains `.idea/icon*.svg|png`), dark variant preferred.
     pub icon: Option<PathBuf>,
@@ -74,9 +78,45 @@ pub fn default_roots() -> Vec<PathBuf> {
     roots
 }
 
-pub fn scan(roots: &[PathBuf]) -> (Arc<Catalog>, Vec<Project>) {
-    let catalog = Arc::new(Catalog::load());
-    let paths = ultira_git::discover(roots, 3);
+/// `~/x` → `$HOME/x`; other paths as they are.
+pub fn expand(path: &str) -> PathBuf {
+    match (path.strip_prefix('~'), dirs::home_dir()) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// The folders to scan: the default ones not removed, plus the ones added in Settings.
+pub fn roots(prefs: &ProjectPrefs) -> Vec<PathBuf> {
+    let skipped: Vec<PathBuf> = prefs.skipped_roots.iter().map(|r| expand(r)).collect();
+    let mut roots: Vec<PathBuf> = default_roots().into_iter().filter(|r| !skipped.contains(r)).chain(prefs.roots.iter().map(|r| expand(r))).collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// Repositories and folders left out of the list.
+pub fn hidden(prefs: &ProjectPrefs) -> Vec<PathBuf> {
+    prefs.hidden.iter().map(|h| expand(h)).collect()
+}
+
+/// The IDEs' own history plus what Ultira remembers: projects opened through it, and defaults.
+fn catalog(prefs: &ProjectPrefs) -> Catalog {
+    let mut catalog = Catalog::load();
+    for (path, opened) in &prefs.opened {
+        catalog.add_usage(Usage { project: PathBuf::from(path), ide_id: opened.ide.clone(), last_opened: Some(UNIX_EPOCH + Duration::from_secs(opened.at)) });
+    }
+    for (path, ide) in &prefs.default_ide {
+        catalog.set_default(Path::new(path), Some(ide.clone()));
+    }
+    catalog
+}
+
+pub fn scan(config: &Config) -> (Arc<Catalog>, Vec<Project>) {
+    let catalog = Arc::new(catalog(&config.projects));
+    let hidden = hidden(&config.projects);
+    let mut paths = ultira_git::discover(&roots(&config.projects), 3);
+    paths.retain(|p| !hidden.iter().any(|h| p.starts_with(h)));
 
     // `git status` per repo is I/O bound; fan out across a handful of threads.
     let chunks: Vec<&[PathBuf]> = paths.chunks(paths.len().div_ceil(8).max(1)).collect();
@@ -101,31 +141,59 @@ fn display_name(path: &Path) -> String {
 }
 
 pub fn project(catalog: &Catalog, path: &Path) -> Project {
-    let preferred = catalog.preferred(path).map(|(ide, s)| (ide.id.clone(), s.map(|s| s.reason)));
-    let mut alternatives = catalog.suggest(path);
-    for ide in &catalog.installed {
-        if !alternatives.iter().any(|s| s.ide_id == ide.id) {
-            alternatives.push(Suggestion { ide_id: ide.id.clone(), score: 0, reason: String::new() });
-        }
-    }
-    alternatives.retain(|s| Some(&s.ide_id) != preferred.as_ref().map(|p| &p.0));
-
-    let usage: Vec<_> = catalog.usage.iter().filter(|u| u.project.starts_with(path)).collect();
-    let ide_last = usage.iter().filter_map(|u| u.last_opened).max();
-    let git_last = std::fs::metadata(path.join(".git/index")).and_then(|m| m.modified()).ok();
-
     let icon = ["icon_dark.svg", "icon.svg", "icon_dark.png", "icon.png"].iter().map(|f| path.join(".idea").join(f)).find(|p| p.is_file());
-
-    Project {
+    let mut project = Project {
         icon,
-        last_used: ide_last.max(git_last),
-        ide_uses: usage.len(),
+        last_used: None,
+        ide_uses: 0,
         name: display_name(path),
         path: path.to_path_buf(),
         status: ultira_git::status(path).ok(),
         languages: ultira_ide::detect_languages(path),
-        used_by: catalog.used_by(path).iter().map(|u| u.ide_id.clone()).collect(),
-        preferred,
-        alternatives,
+        used_by: Vec::new(),
+        preferred: None,
+        ides: Vec::new(),
+        other_ides: Vec::new(),
+    };
+    project.rank_ides(catalog);
+    project
+}
+
+impl Project {
+    /// Re-reads which IDEs opened the project, which one it opens in, and the rest in order.
+    pub fn rank_ides(&mut self, catalog: &Catalog) {
+        let path = self.path.as_path();
+        let default = catalog.default_for(path).map(|ide| ide.id.clone());
+        self.preferred = catalog.preferred(path).map(|(ide, s)| {
+            let why = if default.as_ref() == Some(&ide.id) { Some("your default for this project".to_string()) } else { s.map(|s| s.reason) };
+            (ide.id.clone(), why)
+        });
+        self.used_by = catalog.used_by(path).iter().map(|u| u.ide_id.clone()).collect();
+
+        let mut ides: Vec<Suggestion> = catalog.suggest(path);
+        for id in self.used_by.iter().filter(|id| catalog.ide(id).is_some()) {
+            if !ides.iter().any(|s| &s.ide_id == id) {
+                ides.push(Suggestion { ide_id: id.clone(), score: 0, reason: "opened this project before".into() });
+            }
+        }
+        if let Some((id, why)) = &self.preferred {
+            match ides.iter().position(|s| &s.ide_id == id) {
+                Some(at) => ides[..=at].rotate_right(1),
+                None => ides.insert(0, Suggestion { ide_id: id.clone(), score: 0, reason: why.clone().unwrap_or_default() }),
+            }
+        }
+        // Nothing to go on (no known language, never opened): every IDE is as good as another.
+        let others: Vec<String> = catalog.installed.iter().map(|ide| ide.id.clone()).filter(|id| !ides.iter().any(|s| &s.ide_id == id)).collect();
+        if ides.is_empty() {
+            self.ides = others.into_iter().map(|ide_id| Suggestion { ide_id, score: 0, reason: String::new() }).collect();
+            self.other_ides = Vec::new();
+        } else {
+            self.ides = ides;
+            self.other_ides = others;
+        }
+
+        let usage: Vec<_> = catalog.usage.iter().filter(|u| u.project.starts_with(path)).collect();
+        self.ide_uses = usage.len();
+        self.last_used = usage.iter().filter_map(|u| u.last_opened).max().or_else(|| std::fs::metadata(path.join(".git/index")).and_then(|m| m.modified()).ok());
     }
 }

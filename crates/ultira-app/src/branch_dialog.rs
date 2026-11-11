@@ -11,7 +11,7 @@ use ultira_atlassian::IssueSummary;
 
 use crate::hub::Hub;
 use crate::start_work::{PickRow, ProjectPicker, TicketStart, option_row};
-use crate::theme::{self, BORDER, CARD, RED, SIDEBAR, c};
+use crate::theme::{self, BORDER, CARD, RED, SIDEBAR, TEXT_MUTED, c};
 use crate::ui;
 
 pub struct BranchDialog {
@@ -184,7 +184,7 @@ impl Hub {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .child(div().text_size(px(20.)).font_bold().child("Create branch"))
-                                                .child(ui::muted(format!("{} {}", ticket.key, ticket.summary)).truncate()),
+                                                .child(ui::truncated(format!("{} {}", ticket.key, ticket.summary)).text_size(px(14.)).text_color(c(TEXT_MUTED))),
                                         )
                                         .child(ui::icon_button("close-branch-dialog", IconName::X).on_click(cx.listener(|this, _, _, cx| this.close_branch_dialog(cx)))),
                                 )

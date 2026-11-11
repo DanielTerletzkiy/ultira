@@ -300,8 +300,8 @@ impl Hub {
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .child(div().text_size(px(14.)).font_medium().truncate().child(format!("{} · {}", worktree_name(wt), p.name)))
-                        .child(ui::faint(crate::projects::short_home(&wt.path)).truncate())
+                        .child(ui::truncated(format!("{} · {}", worktree_name(wt), p.name)).text_size(px(14.)).font_medium())
+                        .child(ui::truncated(crate::projects::short_home(&wt.path)).text_size(px(13.)).text_color(c(TEXT_FAINT)))
                         .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(self.leftovers(project, wt)))
                         .children(self.removal_notes(wt)),
                 )

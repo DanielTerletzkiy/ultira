@@ -10,12 +10,16 @@ use gpui_kit::*;
 use ultira_atlassian::{Config, JiraConfig, delete_secret, load_secret, secret, store_secret};
 use ultira_forge::Provider;
 
+use std::path::{Path, PathBuf};
+
 use crate::hub::Hub;
+use crate::projects::short_home;
+use crate::scan;
 use crate::shell::{page_body, page_header};
 use crate::pulls::status_line;
 use crate::theme::{AMBER, BORDER, GREEN, RED, TEXT, TEXT_FAINT, c};
-use crate::toast::ToastKind;
-use crate::ui;
+use crate::toast::{ToastAction, ToastKind};
+use crate::ui::{self, TooltipText};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -54,6 +58,19 @@ impl SettingsSection {
         }
     }
 
+    /// What the section is for, under the page title.
+    fn subtitle(self) -> &'static str {
+        match self {
+            SettingsSection::Jira => "Your Jira site and login; the API token is kept in the system keychain",
+            SettingsSection::BitbucketCloud | SettingsSection::BitbucketServer => "Pull requests, reviews and builds; the token is kept in the system keychain",
+            SettingsSection::GitHub => "Pull requests on GitHub, with a token from the keychain or the GitHub CLI's login",
+            SettingsSection::Projects => "Where Ultira looks for repositories, and what it leaves out",
+            SettingsSection::Updates => "How often Ultira checks for changes, and which ones notify you",
+            SettingsSection::Agents => "How agents start, when they count as stalled, and what they can do through Ultira",
+            SettingsSection::Appearance => "The accent colour",
+        }
+    }
+
     pub(crate) fn icon(self) -> IconName {
         match self {
             SettingsSection::Jira => IconName::Ticket,
@@ -81,6 +98,8 @@ pub(crate) enum Field {
     ServerUrl,
     ForgeToken(Provider),
     Accent,
+    Root,
+    Hidden,
 }
 
 pub struct SettingsForm {
@@ -93,6 +112,8 @@ pub struct SettingsForm {
     server_token: Entity<InputState>,
     github_token: Entity<InputState>,
     accent: Entity<InputState>,
+    pub(crate) root: Entity<InputState>,
+    pub(crate) hide: Entity<InputState>,
     /// What the last Save or Apply refused, and at which field.
     pub(crate) error: Option<(Field, SharedString)>,
     /// A provider whose typed login is being checked before it is saved.
@@ -125,6 +146,8 @@ impl SettingsForm {
             server_token: input(window, cx, "HTTP access token", None, true),
             github_token: input(window, cx, "Personal access token (optional with gh CLI)", None, true),
             accent: input(window, cx, "#dcfa00", config.accent.clone(), false),
+            root: input(window, cx, "Another folder, like ~/work", None, false),
+            hide: input(window, cx, "A folder to leave out, like ~/Projects/archive", None, false),
             error: None,
             checking: None,
         }
@@ -318,14 +341,177 @@ impl Hub {
     }
 
 
-    /// Presence colour per section: green connected, red failing, grey not set up.
-    pub(crate) fn section_hex(&self, section: SettingsSection) -> u32 {
+    /// A typed folder to scan, or why it can't be.
+    pub(crate) fn add_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.error = None;
+        let typed = value(&self.settings.root, cx);
+        if typed.is_empty() {
+            return self.field_error(Field::Root, "Type a folder, like ~/work", cx);
+        }
+        let path = scan::expand(typed.trim_end_matches('/'));
+        if !path.is_dir() {
+            return self.field_error(Field::Root, format!("{} isn't a folder on this Mac", short_home(&path)), cx);
+        }
+        if self.roots.contains(&path) {
+            return self.field_error(Field::Root, format!("Ultira scans {} already", short_home(&path)), cx);
+        }
+        self.settings.root.update(cx, |i, cx| i.set_value("", window, cx));
+        self.scan_root(path, cx);
+    }
+
+    /// Picks a folder to scan in the system's folder dialog.
+    fn choose_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Scan".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| this.scan_root(path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Scans `path` from now on: a default folder removed earlier comes back, any other is added.
+    fn scan_root(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let prefs = &mut self.config.projects;
+        prefs.skipped_roots.retain(|r| scan::expand(r) != path);
+        if !scan::default_roots().contains(&path) && !prefs.roots.iter().any(|r| scan::expand(r) == path) {
+            prefs.roots.push(short_home(&path));
+        }
+        self.toast(ToastKind::Info, format!("Looking for repositories in {}", short_home(&path)), None);
+        self.scope_changed(cx);
+    }
+
+    fn remove_root(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let prefs = &mut self.config.projects;
+        let added = prefs.roots.len();
+        prefs.roots.retain(|r| scan::expand(r) != path);
+        if prefs.roots.len() == added {
+            prefs.skipped_roots.push(short_home(&path));
+        }
+        let undo = path.clone();
+        self.toast(
+            ToastKind::Done,
+            format!("Stopped scanning {}", short_home(&path)),
+            Some(ToastAction::new("Undo", move |this, cx| this.scan_root(undo.clone(), cx))),
+        );
+        self.scope_changed(cx);
+    }
+
+    /// A typed folder to leave out of the list, or why it can't be.
+    pub(crate) fn hide_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.error = None;
+        let typed = value(&self.settings.hide, cx);
+        if typed.is_empty() {
+            return self.field_error(Field::Hidden, "Type a folder, like ~/Projects/archive", cx);
+        }
+        let path = scan::expand(typed.trim_end_matches('/'));
+        if !path.is_dir() {
+            return self.field_error(Field::Hidden, format!("{} isn't a folder on this Mac", short_home(&path)), cx);
+        }
+        self.settings.hide.update(cx, |i, cx| i.set_value("", window, cx));
+        self.set_hidden(path, true, cx);
+    }
+
+    /// Leaves a repository (or a folder of them) out of every list, or brings it back; with Undo.
+    pub(crate) fn set_hidden(&mut self, path: PathBuf, hide: bool, cx: &mut Context<Self>) {
+        let hidden = &mut self.config.projects.hidden;
+        hidden.retain(|h| scan::expand(h) != path);
+        if hide {
+            hidden.push(short_home(&path));
+            if self.selected_project().is_some_and(|p| p.path.starts_with(&path)) {
+                self.project_open = false;
+            }
+        }
+        let text = if hide { format!("Hid {} from Ultira's lists", short_home(&path)) } else { format!("{} is back in Ultira's lists", short_home(&path)) };
+        let undo = path.clone();
+        self.toast(ToastKind::Done, text, Some(ToastAction::new("Undo", move |this, cx| this.set_hidden(undo.clone(), !hide, cx))));
+        self.scope_changed(cx);
+    }
+
+    /// Folders to scan or hide changed: save them and scan again.
+    fn scope_changed(&mut self, cx: &mut Context<Self>) {
+        self.roots = scan::roots(&self.config.projects);
+        self.save_config();
+        self.rescan(cx);
+    }
+
+    fn render_projects_settings(&self, cx: &mut Context<Self>) -> Div {
+        let count = |path: &Path| ui::count(self.projects.iter().filter(|p| p.path.starts_with(path)).count(), "project");
+        let row = |icon: IconName, path: &Path, note: String| {
+            h_flex()
+                .h(px(40.))
+                .pl_3()
+                .pr_1()
+                .gap_2()
+                .rounded(px(6.))
+                .bg(c(crate::theme::SURFACE))
+                .child(Icon::new(icon).small().text_color(c(TEXT_FAINT)))
+                .child(ui::truncated(short_home(path)).flex_1().text_size(px(14.)))
+                .child(ui::faint(note))
+        };
+        let hidden = scan::hidden(&self.config.projects);
+        v_flex()
+            .gap_3()
+            .child(ui::muted("Ultira looks for git repositories in these folders, three levels deep, and watches them for changes."))
+            .child(ui::label("Scanned folders"))
+            .when(self.roots.is_empty(), |el| el.child(ui::faint("No folder yet: add the one your repositories live in.")))
+            .children(self.roots.iter().enumerate().map(|(i, root)| {
+                let path = root.clone();
+                row(IconName::Folder, root, if self.scanning { "scanning…".into() } else { count(root) }).child(
+                    ui::ghost_icon(("remove-root", i), IconName::X)
+                        .tooltip_text(format!("Stop scanning {}", short_home(root)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_root(path.clone(), cx))),
+                )
+            }))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().flex_1().child(Input::new(&self.settings.root)))
+                            .child(ui::outline_button("add-root", Some(IconName::FolderPlus), "Add folder").on_click(cx.listener(|this, _, window, cx| this.add_root(window, cx))))
+                            .child(ui::outline_button("choose-root", None, "Choose…").on_click(cx.listener(|this, _, window, cx| this.choose_root(window, cx)))),
+                    )
+                    .children(self.settings.error_at(Field::Root)),
+            )
+            .child(div().pt_3().child(ui::label("Hidden")))
+            .child(ui::faint("Repositories, or folders of them, that Ultira leaves out of every list. A project's ⋯ menu hides it too."))
+            .when(hidden.is_empty(), |el| el.child(ui::faint("Nothing hidden.")))
+            .children(hidden.into_iter().enumerate().map(|(i, path)| {
+                let what = if path.join(".git").exists() { "project".to_string() } else { "folder".to_string() };
+                let show = path.clone();
+                row(IconName::EyeOff, &path, what).child(
+                    ui::ghost_icon(("show-hidden", i), IconName::Eye)
+                        .tooltip_text(format!("Show {} again", short_home(&path)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_hidden(show.clone(), false, cx))),
+                )
+            }))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().flex_1().child(Input::new(&self.settings.hide)))
+                            .child(ui::outline_button("hide-folder", Some(IconName::EyeOff), "Hide folder").on_click(cx.listener(|this, _, window, cx| this.hide_typed(window, cx)))),
+                    )
+                    .children(self.settings.error_at(Field::Hidden)),
+            )
+            .child(div().pt_2().child(ui::faint(format!("{} · {} installed", ui::count(self.projects.len(), "project"), ui::count(self.catalog.installed.len(), "IDE")))))
+    }
+
+    /// Connection colour of an integration: green connected, red failing, amber connecting, grey
+    /// not set up. Other sections have no state to show.
+    pub(crate) fn section_hex(&self, section: SettingsSection) -> Option<u32> {
         let forge = |p: Provider| match self.forge_status.iter().find(|s| s.provider == p) {
             Some(s) if s.ok => GREEN,
             Some(_) => RED,
             None => TEXT_FAINT,
         };
-        match section {
+        Some(match section {
             SettingsSection::Jira => match (&self.jira, &self.me, &self.jira_error) {
                 (Some(_), Some(_), _) => GREEN,
                 (Some(_), None, Some(_)) => RED,
@@ -335,12 +521,8 @@ impl Hub {
             SettingsSection::BitbucketCloud => forge(Provider::BitbucketCloud),
             SettingsSection::BitbucketServer => forge(Provider::BitbucketServer),
             SettingsSection::GitHub => forge(Provider::GitHub),
-            SettingsSection::Projects | SettingsSection::Appearance => GREEN,
-            SettingsSection::Updates if self.config.notifications => GREEN,
-            SettingsSection::Updates => TEXT_FAINT,
-            SettingsSection::Agents if !self.agent_sources.is_empty() => GREEN,
-            SettingsSection::Agents => TEXT_FAINT,
-        }
+            SettingsSection::Projects | SettingsSection::Updates | SettingsSection::Agents | SettingsSection::Appearance => return None,
+        })
     }
 
     /// Applies and saves an accent colour.
@@ -356,6 +538,7 @@ impl Hub {
 
     fn render_updates(&self, cx: &mut Context<Self>) -> Div {
         let current = self.config.refresh_secs;
+        let on = self.config.notifications;
         v_flex()
             .gap_5()
             .child(ui::muted("How often Ultira checks Jira and your pull requests in the background. Project folders are watched live, so git changes appear within seconds regardless."))
@@ -389,9 +572,9 @@ impl Hub {
                             .flex_shrink_0()
                             .rounded_full()
                             .p(px(3.))
-                            .bg(if self.config.notifications { c(GREEN) } else { c(0x4e5058) })
+                            .bg(if on { c(GREEN) } else { c(0x4e5058) })
                             .flex()
-                            .when(self.config.notifications, |el| el.justify_end())
+                            .when(on, |el| el.justify_end())
                             .child(div().size(px(18.)).rounded_full().bg(c(TEXT))),
                     )
                     .child(
@@ -399,8 +582,27 @@ impl Hub {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_size(px(15.)).font_medium().child("System notifications"))
-                            .child(ui::faint("New tickets assigned to you, review requests, approvals, requested changes, builds, merges and comments. Clicking one opens it. Needs Ultira.app (scripts/bundle-macos.sh).")),
+                            .child(ui::faint("What changed since the last check, as it happens. Clicking one opens it. Everything also lands in Home's Activity.")),
                     ),
+            )
+            .when(on && !crate::notify::deliverable(), |el| {
+                el.child(h_flex().gap_2().text_size(px(13.)).text_color(c(AMBER)).child(Icon::new(IconName::TriangleAlert).xsmall()).child("Requires the installed Ultira.app: macOS doesn't show notifications from this copy."))
+            })
+            .child(
+                v_flex()
+                    .gap_2()
+                    .when(!on, |el| el.opacity(0.45))
+                    .children(crate::notify::KINDS.iter().enumerate().map(|(i, (label, what, switch))| {
+                        let switch = *switch;
+                        let mut kinds = self.config.notify;
+                        crate::start_work::option_row(("notify-kind", i), *switch(&mut kinds), label.to_string(), what.to_string()).on_click(cx.listener(move |this, _, _, cx| {
+                            let flag = switch(&mut this.config.notify);
+                            *flag = !*flag;
+                            this.save_config();
+                            cx.notify();
+                        }))
+                    }))
+                    .child(ui::faint("Agents notify as set in AI agents.")),
             )
     }
 
@@ -604,21 +806,7 @@ impl Hub {
                     load_secret(secret::GITHUB).is_some() || self.config.github_use_gh,
                     status_line(self.forge_status.iter().find(|s| s.provider == Provider::GitHub)).into_any_element(),
                 )),
-            SettingsSection::Projects => v_flex()
-                .gap_3()
-                .child(ui::muted("Ultira scans these folders for git repositories (three levels deep)."))
-                .child(ui::label("Scanned folders"))
-                .children(self.roots.iter().map(|r| {
-                    h_flex()
-                        .h(px(36.))
-                        .px_3()
-                        .gap_2()
-                        .rounded(px(6.))
-                        .bg(c(crate::theme::SURFACE))
-                        .child(Icon::new(IconName::Folder).small().text_color(c(TEXT_FAINT)))
-                        .child(div().text_size(px(14.)).child(r.display().to_string()))
-                }))
-                .child(ui::faint(format!("{} · {} installed", ui::count(self.projects.len(), "project"), ui::count(self.catalog.installed.len(), "IDE")))),
+            SettingsSection::Projects => self.render_projects_settings(cx),
             SettingsSection::Updates => self.render_updates(cx),
             SettingsSection::Agents => self.render_agent_settings(cx),
             SettingsSection::Appearance => self.render_appearance(cx),
@@ -626,7 +814,7 @@ impl Hub {
 
         v_flex()
             .size_full()
-            .child(page_header("Settings", "Connections are stored in your config file, tokens in the system keychain"))
+            .child(page_header("Settings", section.subtitle()))
             .child(
                 page_body("settings-page").child(
                     h_flex()

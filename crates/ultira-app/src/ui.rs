@@ -47,7 +47,13 @@ pub fn card_header(title: impl Into<SharedString>, subtitle: impl Into<SharedStr
         .pb_3()
         .gap_2()
         .child(div().text_size(px(16.)).font_semibold().child(title.into()))
-        .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(subtitle.into()))
+        .child(truncated(subtitle).flex_1().text_size(px(14.)).text_color(c(TEXT_MUTED)))
+}
+
+/// One line that ends in "…" when it doesn't fit, with the whole text in its tooltip.
+pub fn truncated(text: impl Into<SharedString>) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    div().id(ElementId::Name(text.clone())).min_w_0().truncate().tooltip_text(text.clone()).child(text)
 }
 
 /// KPI card: small icon + label, big number, caption underneath, optional trailing visual.

@@ -80,7 +80,7 @@ impl Hub {
                     .min_w_0()
                     .gap_2()
                     .child(Icon::new(if current { IconName::CircleDot } else { IconName::GitBranch }).small().text_color(if current { c(GREEN) } else { c(TEXT_FAINT) }))
-                    .child(div().truncate().text_size(px(14.)).when(current, |d| d.font_semibold()).child(branch.to_string()))
+                    .child(ui::truncated(branch.to_string()).text_size(px(14.)).when(current, |d| d.font_semibold()))
                     .when_some(ultira_git::issue_key(branch), |el, key| el.child(ui::pill(key, theme::accent()).text_size(px(12.)))),
             )
             .child(h_flex().w(px(300.)).flex_wrap().gap_1().children(self.branch_state(index, status, i, branch)))

@@ -39,13 +39,14 @@ impl Hub {
             Some(Err(err)) => self.toast(ToastKind::Failed, err, None),
             None => {}
         }
-        cx.notify();
+        // "Last used" just changed.
+        self.apply_filter(cx);
     }
 
     /// Opens `path` in the IDE: its name, or why it didn't open. `None` for an unknown IDE.
     pub(crate) fn launch_ide(&mut self, ide_id: &str, path: &Path) -> Option<Result<String, String>> {
         let ide = self.catalog.ide(ide_id).cloned()?;
-        self.count_open(path);
+        self.count_open(path, &ide.id);
         Some(match crate::sandbox::open_in_ide(&ide, path) {
             Ok(()) => Ok(ide.name),
             Err(err) => Err(format!("Couldn't open {} in {}: {err:#}", short_home(path), ide.name)),
@@ -183,7 +184,7 @@ impl Hub {
                                             v_flex()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .child(div().text_size(px(18.)).font_bold().child(format!("Take {files} to {}?", ask.branch)).truncate())
+                                                .child(ui::truncated(format!("Take {files} to {}?", ask.branch)).text_size(px(18.)).font_bold())
                                                 .child(ui::muted(format!("{} · on {current}", p.name)).truncate()),
                                         ),
                                 )
@@ -268,6 +269,8 @@ impl Hub {
                     Ok(label) => item(label.clone().into(), IconName::ArrowDownToLine, |this, path, cx| this.sync_project(path, true, cx)),
                     Err(why) => PopupMenuItem::new(*why).icon(IconName::ArrowDownToLine).disabled(true),
                 })
+                .separator()
+                .item(item("Hide from Ultira".into(), IconName::EyeOff, |this, path, cx| this.set_hidden(path, true, cx)))
         }
     }
 
@@ -324,8 +327,19 @@ impl Hub {
         let on_ticket = self.context.as_ref().map(|ctx| self.projects.iter().filter(|p| p.has_branch_for(&ctx.key)).count());
         let worktrees: usize = self.projects.iter().filter_map(|p| p.status.as_ref()).map(|s| s.worktrees.len().saturating_sub(1)).sum();
         let unpushed = self.projects.iter().filter(|p| !p.unpushed_branches().is_empty()).count();
-        let only_unpushed = self.project_filter == ProjectFilter::Unpushed;
+        let filter = self.project_filter;
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
+        // A card that shows only its projects, and everything again on a second click (or Esc).
+        let filter_card = |icon: IconName, label: &'static str, value: usize, what: &'static str, show: ProjectFilter, tip: &'static str| {
+            let on = filter == show;
+            ui::stat_card(icon, label, value.to_string(), caption(if on { "only these shown".into() } else { what.into() }))
+                .id(label)
+                .cursor_pointer()
+                .when(on, |el| el.border_color(theme::tint(theme::accent(), 0.6)))
+                .hover(|el| el.bg(c(theme::HOVER)))
+                .tooltip_text(if on { "Show all projects" } else { tip })
+                .on_click(cx.listener(move |this, _, _, cx| this.set_project_filter(if on { ProjectFilter::All } else { show }, cx)))
+        };
         // The pinned ticket's projects float to the top under any sort (`apply_filter`): say so.
         let shown = match self.context.as_ref().filter(|ctx| self.visible.iter().any(|&i| self.projects[i].has_branch_for(&ctx.key))) {
             Some(ctx) => format!("{} shown · {}'s first", self.visible.len(), ctx.key),
@@ -364,17 +378,16 @@ impl Hub {
             .items_stretch()
             .gap_4()
             .child(ui::stat_card(IconName::FolderGit2, "Repositories", self.projects.len().to_string(), caption(if self.scanning { "scanning…".into() } else { "found locally".into() })))
-            .child(ui::stat_card(IconName::FilePen, "With changes", changed.to_string(), caption("uncommitted work".into())))
-            .child(ui::stat_card(IconName::GitFork, "Worktrees", worktrees.to_string(), caption("extra checkouts".into())))
-            .child(
-                ui::stat_card(IconName::CloudUpload, "Unpushed", unpushed.to_string(), caption(if only_unpushed { "only these shown".into() } else { "repos not fully pushed".into() }))
-                    .id("stat-unpushed")
-                    .cursor_pointer()
-                    .when(only_unpushed, |el| el.border_color(theme::tint(theme::accent(), 0.6)))
-                    .hover(|el| el.bg(c(theme::HOVER)))
-                    .tooltip_text(if only_unpushed { "Show all projects" } else { "Show only projects with commits no remote has: ahead of their upstream, or never pushed" })
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_project_filter(if only_unpushed { ProjectFilter::All } else { ProjectFilter::Unpushed }, cx))),
-            )
+            .child(filter_card(IconName::FilePen, "With changes", changed, "uncommitted work", ProjectFilter::Changed, "Show only projects with uncommitted changes"))
+            .child(filter_card(IconName::GitFork, "Worktrees", worktrees, "extra checkouts", ProjectFilter::Worktrees, "Show only projects with worktrees besides the main checkout"))
+            .child(filter_card(
+                IconName::CloudUpload,
+                "Unpushed",
+                unpushed,
+                "repos not fully pushed",
+                ProjectFilter::Unpushed,
+                "Show only projects with commits no remote has: ahead of their upstream, or never pushed",
+            ))
             .child(ui::stat_card(
                 IconName::Crosshair,
                 "On your ticket",
@@ -385,7 +398,7 @@ impl Hub {
         let table = ui::card()
             .flex_1()
             .min_h(px(320.))
-            .child(ui::card_header(if only_unpushed { "With unpushed commits" } else { "All projects" }, shown))
+            .child(ui::card_header(filter_title(filter), shown))
             .child(
                 h_flex()
                     .px_5()
@@ -399,11 +412,20 @@ impl Hub {
             )
             .when(self.visible.is_empty() && !self.projects.is_empty(), |el| {
                 let query = self.project_search.read(cx).value().trim().to_string();
-                if query.is_empty() {
-                    let all = ui::outline_button("projects-show-all", Some(IconName::X), "Show all").on_click(cx.listener(|this, _, _, cx| this.set_project_filter(ProjectFilter::All, cx)));
-                    el.child(ui::no_matches("Every commit is on origin: no project has unpushed work.", all))
-                } else {
-                    el.child(ui::no_matches(format!("No project matches “{query}” by name, path or branch."), self.clear_search_button("projects-clear-search", cx)))
+                let all = ui::outline_button("projects-show-all", Some(IconName::X), "Show all").on_click(cx.listener(|this, _, _, cx| this.set_project_filter(ProjectFilter::All, cx)));
+                match (query.is_empty(), filter) {
+                    (true, ProjectFilter::Changed) => el.child(ui::no_matches("Every project is clean: nothing uncommitted.", all)),
+                    (true, ProjectFilter::Worktrees) => el.child(ui::no_matches("No project has a worktree besides its main checkout.", all)),
+                    (true, _) => el.child(ui::no_matches("Every commit is on origin: no project has unpushed work.", all)),
+                    (false, ProjectFilter::All) => el.child(ui::no_matches(format!("No project matches “{query}” by name, path or branch."), self.clear_search_button("projects-clear-search", cx))),
+                    (false, _) => {
+                        let clear = ui::outline_button("projects-clear-all", Some(IconName::X), "Clear search and filter").on_click(cx.listener(|this, _, window, cx| {
+                            this.project_filter = ProjectFilter::All;
+                            let input = this.project_search.clone();
+                            this.clear_search(&input, window, cx);
+                        }));
+                        el.child(ui::no_matches(format!("No project {} matches “{query}”.", filter_title(filter).to_lowercase()), clear))
+                    }
                 }
             })
             .child(
@@ -431,8 +453,13 @@ impl Hub {
         let branch = project.branch().unwrap_or("detached").to_string();
         let ticket = ultira_git::issue_key(&branch);
         let working_on = self.context.as_ref().filter(|c| project.has_branch_for(&c.key)).map(|c| c.key.clone());
-        let ide = project.used_by.first().or(project.preferred.as_ref().map(|p| &p.0)).cloned();
+        let ide = project.preferred.as_ref().map(|p| p.0.clone());
         let dirty = project.dirty_files();
+        // Found by one of its branches rather than its name or path: say which.
+        let query = self.project_search.read(cx).value().trim().to_lowercase();
+        let by_branch = (!query.is_empty() && !project.name.to_lowercase().contains(&query) && !project.path.to_string_lossy().to_lowercase().contains(&query))
+            .then(|| project.status.as_ref()?.branches.iter().find(|b| b.to_lowercase().contains(&query)).cloned())
+            .flatten();
         let unpushed = project.unpushed_branches();
         let (ahead, behind) = project.status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
         ui::table_row(("project", index), self.selected == Some(index))
@@ -450,7 +477,7 @@ impl Hub {
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .child(div().text_size(px(15.)).font_medium().truncate().child(project.name.clone()))
+                                    .child(ui::truncated(project.name.clone()).text_size(px(15.)).font_medium())
                                     .when_some(working_on, |el, key| {
                                         el.child(
                                             div()
@@ -461,7 +488,10 @@ impl Hub {
                                         )
                                     }),
                             )
-                            .child(ui::faint(short_home(&project.path)).truncate()),
+                            .child(match by_branch {
+                                Some(b) => ui::truncated(format!("has branch {b}")).text_size(px(13.)).text_color(c(theme::accent())),
+                                None => ui::truncated(short_home(&project.path)).text_size(px(13.)).text_color(c(TEXT_FAINT)),
+                            }),
                     ),
             )
             .child(
@@ -472,7 +502,7 @@ impl Hub {
                     .text_size(px(14.))
                     .text_color(c(TEXT_MUTED))
                     .child(Icon::new(IconName::GitBranch).xsmall())
-                    .child(div().truncate().child(branch))
+                    .child(ui::truncated(branch))
                     .when(ahead > 0 || behind > 0, |el| {
                         el.child(
                             h_flex()
@@ -536,7 +566,7 @@ impl Hub {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide_id, path.clone(), cx))),
             );
         }
-        let header = header.child(Button::new("project-menu").ghost().icon(IconName::Ellipsis).tooltip("Finder, Terminal, fetch, pull").dropdown_menu_with_anchor(Anchor::TopRight, self.project_menu(index, cx)));
+        let header = header.child(Button::new("project-menu").ghost().icon(IconName::Ellipsis).tooltip("Finder, Terminal, fetch, pull, hide").dropdown_menu_with_anchor(Anchor::TopRight, self.project_menu(index, cx)));
         let header = h_flex()
             .flex_shrink_0()
             .pl_5()
@@ -547,21 +577,45 @@ impl Hub {
             .child(div().pl_4().child(project_tile(project, 44.)))
             .child(header);
 
+        let preferred = project.preferred.as_ref().map(|(id, _)| id.clone());
+        let opens_in = project.preferred.as_ref().map(|(id, _)| format!("Opens in {}: {}", product_name(id), opens_in_why(project)));
         let ides = ui::card()
             .flex_shrink_0()
-            .child(ui::card_header(
-                "Open with",
-                project.preferred.as_ref().map(|(_, reason)| reason.clone().unwrap_or_else(|| "last used IDE first".into())).unwrap_or_default(),
-            ))
-            .child(h_flex().px_5().pb_5().flex_wrap().gap_2().children(project.alternatives.iter().map(|s| {
-                let path = project.path.clone();
-                let id = s.ide_id.clone();
-                let button = ui::outline_button(SharedString::from(format!("open-{}", s.ide_id)), None, product_name(&s.ide_id).to_string())
-                    .child(ide_badge(Some(&s.ide_id), true).size(px(18.)).text_size(px(9.)).rounded(px(4.)))
-                    .flex_row_reverse()
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_in(&id, path.clone(), cx)));
-                if s.reason.is_empty() { button } else { button.tooltip_text(s.reason.clone()) }
-            })));
+            .child(ui::card_header("Open with", opens_in.unwrap_or_default()).child(self.default_ide_menu(index, cx)))
+            .child(
+                h_flex()
+                    .px_5()
+                    .pb_5()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(project.ides.iter().map(|s| {
+                        let path = project.path.clone();
+                        let id = s.ide_id.clone();
+                        let default = preferred.as_ref() == Some(&s.ide_id);
+                        let tip = match (default, s.reason.is_empty()) {
+                            (true, _) => format!("Opens here by default (O) · {}", opens_in_why(project)),
+                            (false, false) => s.reason.clone(),
+                            (false, true) => format!("Open in {}", product_name(&s.ide_id)),
+                        };
+                        ui::outline_button(SharedString::from(format!("open-{}", s.ide_id)), None, product_name(&s.ide_id).to_string())
+                            .child(ide_badge(Some(&s.ide_id), !default && !project.used_by.contains(&s.ide_id)).size(px(18.)).text_size(px(9.)).rounded(px(4.)))
+                            .flex_row_reverse()
+                            .when(default, |el| el.border_color(theme::tint(theme::accent(), 0.6)))
+                            .tooltip_text(tip)
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_in(&id, path.clone(), cx)))
+                    }))
+                    .when(!project.other_ides.is_empty(), |el| {
+                        let (hub, path, others) = (cx.entity().downgrade(), project.path.clone(), project.other_ides.clone());
+                        el.child(Button::new("open-more").outline().label("More…").dropdown_caret(true).dropdown_menu(move |menu, _, _| {
+                            others.iter().fold(menu, |menu, id| {
+                                let (hub, path, id) = (hub.clone(), path.clone(), id.clone());
+                                menu.item(PopupMenuItem::new(product_name(&id).to_string()).on_click(move |_, _, cx| {
+                                    hub.update(cx, |this, cx| this.open_in(&id, path.clone(), cx)).ok();
+                                }))
+                            })
+                        }))
+                    }),
+            );
 
         let branches = self.render_branches(index, &status, cx);
 
@@ -584,8 +638,8 @@ impl Hub {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_size(px(14.)).truncate().child(crate::cleanup::worktree_name(wt)))
-                                .child(ui::faint(place).truncate())
+                                .child(ui::truncated(crate::cleanup::worktree_name(wt)).text_size(px(14.)))
+                                .child(ui::truncated(place).text_size(px(13.)).text_color(c(TEXT_FAINT)))
                                 .children(self.removal_notes(wt)),
                         )
                         .map(|el| match self.removal_controls("wt", i, index, wt, cx) {
@@ -634,6 +688,47 @@ impl Hub {
             .into_any_element()
     }
 
+    /// "Default: Last used ▾": pins the IDE the project opens in, or lets the last one used win.
+    fn default_ide_menu(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let project = &self.projects[index];
+        let current = self.config.projects.default_ide.get(&*project.path.to_string_lossy()).cloned();
+        let label = format!("Default: {}", current.as_deref().map_or("last used", product_name));
+        let choices: Vec<String> = project.ides.iter().map(|s| s.ide_id.clone()).chain(project.other_ides.iter().cloned()).collect();
+        let (hub, path) = (cx.entity().downgrade(), project.path.clone());
+        Button::new("default-ide").ghost().small().label(label).dropdown_caret(true).dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let pick = |ide: Option<String>| {
+                let (hub, path) = (hub.clone(), path.clone());
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    hub.update(cx, |this, cx| this.set_default_ide(&path, ide.clone(), cx)).ok();
+                }
+            };
+            let menu = menu.item(PopupMenuItem::new("The IDE used last").checked(current.is_none()).on_click(pick(None))).separator();
+            choices.iter().fold(menu, |menu, id| {
+                menu.item(PopupMenuItem::new(product_name(id).to_string()).checked(current.as_ref() == Some(id)).on_click(pick(Some(id.clone()))))
+            })
+        })
+    }
+
+    /// Makes the project always open in `ide`, or (`None`) in the IDE it was opened in last.
+    fn set_default_ide(&mut self, path: &Path, ide: Option<String>, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.iter_mut().find(|p| p.path == path) else { return };
+        let key = path.to_string_lossy().to_string();
+        match &ide {
+            Some(id) => self.config.projects.default_ide.insert(key, id.clone()),
+            None => self.config.projects.default_ide.remove(&key),
+        };
+        let catalog = std::sync::Arc::make_mut(&mut self.catalog);
+        catalog.set_default(path, ide.clone());
+        project.rank_ides(catalog);
+        let text = match ide {
+            Some(id) => format!("{} opens in {} from now on", project.name, product_name(&id)),
+            None => format!("{} opens in the IDE you used last", project.name),
+        };
+        self.save_config();
+        self.toast(ToastKind::Done, text, None);
+        cx.notify();
+    }
+
     /// With a ticket in context: a card offering to open or create its branch here.
     fn render_context_embed(&self, index: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ctx = self.context.as_ref()?;
@@ -665,8 +760,8 @@ impl Hub {
                                 .flex_1()
                                 .min_w_0()
                                 .gap_1()
-                                .child(h_flex().gap_2().child(ui::dot_pill("Working on", GREEN)).child(div().font_semibold().truncate().child(format!("{} {}", ctx.key, ctx.summary))))
-                                .child(ui::faint(format!("{hint} · {place}")).truncate()),
+                                .child(h_flex().gap_2().child(ui::dot_pill("Working on", GREEN)).child(ui::truncated(format!("{} {}", ctx.key, ctx.summary)).font_semibold()))
+                                .child(ui::truncated(format!("{hint} · {place}")).text_size(px(13.)).text_color(c(TEXT_FAINT))),
                         )
                         .child(
                             ui::accent_button("context-branch", Some(if create { IconName::GitBranchPlus } else { IconName::GitBranch }), label)
@@ -736,6 +831,21 @@ fn standing(status: &RepoStatus) -> String {
         _ if status.ahead == 0 && status.behind == 0 => format!("{branch} is up to date"),
         _ => format!("{branch}: {}", sync_parts(status.ahead, status.behind)),
     }
+}
+
+/// The project table's title under a stat card's filter.
+fn filter_title(filter: ProjectFilter) -> &'static str {
+    match filter {
+        ProjectFilter::All => "All projects",
+        ProjectFilter::Changed => "With uncommitted changes",
+        ProjectFilter::Worktrees => "With worktrees",
+        ProjectFilter::Unpushed => "With unpushed commits",
+    }
+}
+
+/// Why the project opens in its preferred IDE.
+fn opens_in_why(project: &scan::Project) -> String {
+    project.preferred.as_ref().and_then(|(_, why)| why.clone()).unwrap_or_else(|| "the IDE you used last here".into())
 }
 
 /// `./sub/dir` inside the repo, `~/…` otherwise.

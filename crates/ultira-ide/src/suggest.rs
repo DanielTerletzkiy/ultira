@@ -240,4 +240,18 @@ mod tests {
         let (ide, why) = catalog.preferred(p.path()).unwrap();
         assert_eq!((ide.id.as_str(), why), ("GO", None));
     }
+
+    #[test]
+    fn a_default_beats_the_latest_opening() {
+        let p = project_with(&["Cargo.toml"]);
+        let mut catalog = Catalog::new(vec![ide("RR"), ide("zed")], vec![]);
+        let at = |secs| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        catalog.add_usage(Usage { project: p.path().to_path_buf(), ide_id: "zed".into(), last_opened: at(10) });
+        assert_eq!(catalog.preferred(p.path()).unwrap().0.id, "zed");
+        catalog.set_default(p.path(), Some("RR".into()));
+        catalog.add_usage(Usage { project: p.path().to_path_buf(), ide_id: "zed".into(), last_opened: at(20) });
+        assert_eq!(catalog.preferred(p.path()).unwrap().0.id, "RR");
+        catalog.set_default(p.path(), None);
+        assert_eq!(catalog.preferred(p.path()).unwrap().0.id, "zed");
+    }
 }

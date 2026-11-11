@@ -262,7 +262,7 @@ impl Hub {
                                 popover.update(cx, |state, cx| state.dismiss(window, cx)).ok();
                             })
                             .child(div().flex_shrink_0().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(issue.key.clone()))
-                            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child(issue.summary.clone()))
+                            .child(ui::truncated(issue.summary.clone()).flex_1().text_size(px(14.)))
                             .child(div().flex_shrink_0().text_size(px(12.)).text_color(c(theme::status_hex(issue.status.category))).child(issue.status.name.clone()))
                     }))
             })
@@ -459,8 +459,8 @@ impl Hub {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(14.)).when(!entry.read, |el| el.font_medium()).text_color(c(if entry.read { TEXT_MUTED } else { TEXT })).truncate().child(entry.title))
-                            .child(ui::faint(entry.body.replace('\n', " · ")).truncate()),
+                            .child(ui::truncated(entry.title).text_size(px(14.)).when(!entry.read, |el| el.font_medium()).text_color(c(if entry.read { TEXT_MUTED } else { TEXT })))
+                            .child(ui::truncated(entry.body.replace('\n', " · ")).text_size(px(13.)).text_color(c(TEXT_FAINT))),
                     )
                     .child(div().flex_shrink_0().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(at))
             }))
@@ -513,7 +513,7 @@ impl Hub {
                                 .text_size(px(14.))
                                 .text_color(c(TEXT_MUTED))
                                 .child(Icon::new(IconName::GitBranch).xsmall())
-                                .child(div().truncate().child(format!("{} · {}", self.projects[*project].name, branch)))
+                                .child(ui::truncated(format!("{} · {}", self.projects[*project].name, branch)))
                         }))
                         .children(progress.prs.iter().take(3).map(|pr| {
                             h_flex()
@@ -521,7 +521,7 @@ impl Hub {
                                 .text_size(px(14.))
                                 .text_color(c(TEXT_MUTED))
                                 .child(Icon::new(crate::details::pr_icon(pr.state)).xsmall().text_color(c(crate::details::pr_hex(pr.state))))
-                                .child(div().flex_1().truncate().child(format!("#{} {}", pr.number, pr.title)))
+                                .child(ui::truncated(format!("#{} {}", pr.number, pr.title)).flex_1())
                         }))
                         .when_some(progress.pr_note, |el, note| el.child(ui::faint(capitalize(&note))))
                         .child(

@@ -36,12 +36,27 @@ pub enum ProjectSort {
     Name,
 }
 
-/// Which projects the list shows.
+/// Which projects the list shows (the Projects stat cards toggle them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectFilter {
     All,
+    /// Those with uncommitted changes.
+    Changed,
+    /// Those with checkouts besides the main one.
+    Worktrees,
     /// Those with commits no remote has.
     Unpushed,
+}
+
+impl ProjectFilter {
+    pub(crate) fn keeps(self, project: &Project) -> bool {
+        match self {
+            ProjectFilter::All => true,
+            ProjectFilter::Changed => project.dirty_files() > 0,
+            ProjectFilter::Worktrees => project.status.as_ref().is_some_and(|s| s.worktrees.len() > 1),
+            ProjectFilter::Unpushed => !project.unpushed_branches().is_empty(),
+        }
+    }
 }
 
 /// Ticket list order.
@@ -204,6 +219,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
+        let roots = scan::roots(&config.projects);
         let ticket_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by key or title"));
         let comment = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this ticket"));
         let project_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, path or branch"));
@@ -226,6 +242,16 @@ impl Hub {
                 InputEvent::PressEnter { .. } => this.focus_results(window, cx),
                 _ => {}
             }),
+            cx.subscribe_in(&settings.root, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.add_root(window, cx);
+                }
+            }),
+            cx.subscribe_in(&settings.hide, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.hide_typed(window, cx);
+                }
+            }),
             cx.subscribe_in(&comment, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = event
                     && let Some(key) = this.selected_issue.clone()
@@ -243,7 +269,7 @@ impl Hub {
             message: None,
             toasts: Default::default(),
             catalog: Arc::default(),
-            roots: scan::default_roots(),
+            roots,
             projects: Vec::new(),
             visible: Vec::new(),
             selected: None,
@@ -401,8 +427,10 @@ impl Hub {
             return;
         }
         self.scanning = true;
-        let roots = self.roots.clone();
-        self.background(cx, move || scan::scan(&roots), |this, (catalog, projects), cx| {
+        let config = self.config.clone();
+        let scope = |p: &ultira_atlassian::ProjectPrefs| (p.roots.clone(), p.skipped_roots.clone(), p.hidden.clone());
+        let scanned = scope(&config.projects);
+        self.background(cx, move || scan::scan(&config), move |this, (catalog, projects), cx| {
             let selected_path = this.selected_project().map(|p| p.path.clone());
             crate::projects::set_ide_icons(&catalog);
             this.catalog = catalog;
@@ -421,6 +449,10 @@ impl Hub {
             #[cfg(feature = "screenshot")]
             if let Some(name) = crate::screenshot::Screenshot::select() {
                 this.selected = this.projects.iter().position(|p| p.name == name).or(this.selected);
+            }
+            // Folders added or hidden while this scan ran.
+            if scope(&this.config.projects) != scanned {
+                this.rescan(cx);
             }
         });
     }
@@ -442,7 +474,7 @@ impl Hub {
             .projects
             .iter()
             .enumerate()
-            .filter(|(_, p)| self.project_filter == ProjectFilter::All || !p.unpushed_branches().is_empty())
+            .filter(|(_, p)| self.project_filter.keeps(p))
             .filter(|(_, p)| {
                 q.is_empty()
                     || p.name.to_lowercase().contains(&q)
@@ -479,11 +511,19 @@ impl Hub {
         self.apply_filter(cx);
     }
 
-    /// Remembers that a project was opened through Ultira ("most used" sorting).
-    pub(crate) fn count_open(&mut self, path: &std::path::Path) {
-        let Some(project) = self.projects.iter().find(|p| path.starts_with(&p.path)) else { return };
+    /// Remembers that a project was opened through Ultira, and in which IDE: for "most used",
+    /// "last used" and the IDE it opens in next time. IDEs write their own history late or not
+    /// at all, so Ultira doesn't wait for it.
+    pub(crate) fn count_open(&mut self, path: &std::path::Path, ide_id: &str) {
+        let Some(project) = self.projects.iter_mut().find(|p| path.starts_with(&p.path)) else { return };
         let key = project.path.to_string_lossy().to_string();
-        *self.config.open_counts.entry(key).or_default() += 1;
+        *self.config.open_counts.entry(key.clone()).or_default() += 1;
+        let now = std::time::SystemTime::now();
+        let at = now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.config.projects.opened.insert(key, ultira_atlassian::Opened { ide: ide_id.to_string(), at });
+        let catalog = Arc::make_mut(&mut self.catalog);
+        catalog.add_usage(ultira_ide::Usage { project: project.path.clone(), ide_id: ide_id.to_string(), last_opened: Some(now) });
+        project.rank_ides(catalog);
         self.config.save().ok();
     }
 

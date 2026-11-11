@@ -153,8 +153,8 @@ impl Hub {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(15.)).font_medium().truncate().child(p.name.clone()))
-                            .child(div().text_size(px(13.)).text_color(c(TEXT_FAINT)).truncate().child(note)),
+                            .child(ui::truncated(p.name.clone()).text_size(px(15.)).font_medium())
+                            .child(ui::truncated(note).text_size(px(13.)).text_color(c(TEXT_FAINT))),
                     )
                     .children(flag)
                     .when(selected, |el| el.child(Icon::new(IconName::Check).small().text_color(c(GREEN))))
@@ -301,7 +301,7 @@ pub(crate) fn option_row(id: impl Into<ElementId>, checked: bool, label: String,
         .text_size(px(14.))
         .child(ui::checkbox(checked))
         .child(label)
-        .child(div().min_w_0().truncate().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(note))
+        .child(ui::truncated(note).text_size(px(13.)).text_color(c(TEXT_FAINT)))
 }
 
 #[cfg(test)]

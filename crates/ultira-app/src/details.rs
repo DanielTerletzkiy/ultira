@@ -122,8 +122,8 @@ impl Hub {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(14.)).font_medium().truncate().child(name))
-                            .child(ui::faint(if ahead > 0 { format!("{branch} · {place} · {ahead} to push") } else { format!("{branch} · {place}") }).truncate()),
+                            .child(ui::truncated(name).text_size(px(14.)).font_medium())
+                            .child(ui::truncated(if ahead > 0 { format!("{branch} · {place} · {ahead} to push") } else { format!("{branch} · {place}") }).text_size(px(13.)).text_color(c(TEXT_FAINT))),
                     )
                     .children(self.pr_for_branch(project, &branch).map(|pr| pr_pill(SharedString::from(format!("local-pr-{n}")), pr)))
                     .child(self.branch_actions("local", n, project, &branch, cx))
@@ -272,8 +272,8 @@ impl Hub {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(14.)).font_medium().truncate().child(b.name.clone()))
-                            .child(ui::faint(b.last_commit.as_ref().map(|c| c.message.clone()).unwrap_or_else(|| b.repo.clone())).truncate()),
+                            .child(ui::truncated(b.name.clone()).text_size(px(14.)).font_medium())
+                            .child(ui::truncated(b.last_commit.as_ref().map(|c| c.message.clone()).unwrap_or_else(|| b.repo.clone())).text_size(px(13.)).text_color(c(TEXT_FAINT))),
                     )
                     .children(pr.map(|pr| pr_pill(SharedString::from(format!("server-pr-{n}")), pr)))
                     .map(|el| match local {
@@ -312,7 +312,7 @@ impl Hub {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(14.)).truncate().child(commit.message.clone()))
+                            .child(ui::truncated(commit.message.clone()).text_size(px(14.)))
                             .child(ui::faint(format!("{} · {} · {}", commit.id, commit.author, ago(&commit.timestamp))).truncate()),
                     )
             }));
@@ -390,11 +390,15 @@ fn compact_pr(index: usize, pr: &PullRequest, me: &[String]) -> Stateful<Div> {
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().text_size(px(14.)).text_color(c(TEXT)).truncate().child(pr.title.clone()))
-                .child(ui::faint(match (&pr.source_branch, &pr.target_branch) {
-                    (Some(s), Some(t)) => format!("#{} · {s} → {t}", pr.number),
-                    _ => format!("#{} · {}", pr.number, pr.repo),
-                }).truncate())
+                .child(ui::truncated(pr.title.clone()).text_size(px(14.)).text_color(c(TEXT)))
+                .child(
+                    ui::truncated(match (&pr.source_branch, &pr.target_branch) {
+                        (Some(s), Some(t)) => format!("#{} · {s} → {t}", pr.number),
+                        _ => format!("#{} · {}", pr.number, pr.repo),
+                    })
+                    .text_size(px(13.))
+                    .text_color(c(TEXT_FAINT)),
+                )
                 .child(crate::pulls::pr_facts(pr, me, false).flex_wrap()),
         )
         .child(ui::pill(standing, hex))

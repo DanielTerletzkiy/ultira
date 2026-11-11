@@ -397,7 +397,7 @@ impl Hub {
                     .child(
                         v_flex()
                             .min_w_0()
-                            .child(div().text_size(px(15.)).font_medium().truncate().child(issue.summary.clone()))
+                            .child(ui::truncated(issue.summary.clone()).text_size(px(15.)).font_medium())
                             .child(
                                 h_flex()
                                     .gap_2()

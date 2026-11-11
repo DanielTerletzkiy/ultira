@@ -32,6 +32,9 @@ pub struct Config {
     /// Native notifications for new assignments and PR changes.
     #[serde(default = "yes")]
     pub notifications: bool,
+    /// Which of those changes notify (all of them by default).
+    #[serde(default)]
+    pub notify: NotifyKinds,
     /// Seconds between background checks (30 s … 15 min).
     #[serde(default = "default_refresh")]
     pub refresh_secs: u64,
@@ -44,6 +47,54 @@ pub struct Config {
     /// What else starting work on a ticket (Create branch, Start agent) does, as last ticked.
     #[serde(default)]
     pub start: StartPrefs,
+    /// Where to look for repositories, what to leave out, and how projects were opened.
+    #[serde(default)]
+    pub projects: ProjectPrefs,
+}
+
+/// Which background changes show a system notification; the Activity card lists them all anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotifyKinds {
+    pub assigned: bool,
+    pub review_requests: bool,
+    /// Approvals and requested changes on your PRs.
+    pub reviews: bool,
+    /// Builds failing or fixed.
+    pub builds: bool,
+    /// Merged or declined.
+    pub merges: bool,
+    /// New comments on your PRs.
+    pub comments: bool,
+    pub mentions: bool,
+}
+
+impl Default for NotifyKinds {
+    fn default() -> Self {
+        NotifyKinds { assigned: true, review_requests: true, reviews: true, builds: true, merges: true, comments: true, mentions: true }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectPrefs {
+    /// Folders scanned besides the default ones (`~/…` allowed).
+    pub roots: Vec<String>,
+    /// Default folders not to scan.
+    pub skipped_roots: Vec<String>,
+    /// Repositories, or folders of them, left out of the project list.
+    pub hidden: Vec<String>,
+    /// The IDE each project (by path) last opened in through Ultira, and when.
+    pub opened: BTreeMap<String, Opened>,
+    /// The IDE a project (by path) always opens in ("Set as default").
+    pub default_ide: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opened {
+    pub ide: String,
+    /// Unix seconds.
+    pub at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +190,8 @@ impl Default for Config {
             agents: AgentPrefs::default(),
             dormant_days: default_dormant_days(),
             start: StartPrefs::default(),
+            projects: ProjectPrefs::default(),
+            notify: NotifyKinds::default(),
         }
     }
 }

@@ -587,7 +587,7 @@ impl Hub {
                     .flex_1()
                     .min_w_0()
                     // Not on the whole row: it would cover the ⋯ menu.
-                    .tooltip_text(format!("{} · {} · {click}", agent.tool.name(), agent.doing()))
+                    .tooltip_text(format!("{}\n{}\n{} · {} · {click}", agent.title(), self.agent_place(agent), agent.tool.name(), agent.doing()))
                     .child(div().text_size(px(15.)).font_medium().truncate().child(agent.title()))
                     // What it left comes first: the place may be cut, that mustn't be.
                     .child(
@@ -598,7 +598,7 @@ impl Hub {
                             .when_some(left, |el, (text, hex)| el.child(div().flex_shrink_0().text_color(c(hex)).child(text)).child(div().text_color(c(TEXT_FAINT)).child("·")))
                             .child(div().min_w_0().text_color(c(TEXT_FAINT)).truncate().child(self.agent_place(agent))),
                     )
-                    .when_some(said, |el, (text, hex)| el.child(div().text_size(px(13.)).text_color(c(hex)).truncate().child(text))),
+                    .when_some(said, |el, (text, hex)| el.child(ui::truncated(text).text_size(px(13.)).text_color(c(hex)))),
             )
             .child(
                 v_flex()
@@ -654,7 +654,7 @@ impl Hub {
             return None;
         }
         let line = |what: SharedString, text: String| {
-            h_flex().gap_2().text_size(px(13.)).child(div().w(px(70.)).flex_shrink_0().text_color(c(TEXT_FAINT)).child(what)).child(div().min_w_0().text_color(c(TEXT_MUTED)).truncate().child(text))
+            h_flex().gap_2().text_size(px(13.)).child(div().w(px(70.)).flex_shrink_0().text_color(c(TEXT_FAINT)).child(what)).child(ui::truncated(text).text_color(c(TEXT_MUTED)))
         };
         let body = match changes {
             None => v_flex().child(ui::faint("Reading the checkout…")),
@@ -867,8 +867,8 @@ impl Hub {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(15.)).font_medium().truncate().child(agent.title()))
-                            .child(div().text_size(px(13.)).text_color(c(TEXT_FAINT)).truncate().child(self.agent_place(agent))),
+                            .child(ui::truncated(agent.title()).text_size(px(15.)).font_medium())
+                            .child(ui::truncated(self.agent_place(agent)).text_size(px(13.)).text_color(c(TEXT_FAINT))),
                     )
                     .child(div().flex_shrink_0().text_size(px(13.)).text_color(c(AMBER)).child(what))
                     .child(

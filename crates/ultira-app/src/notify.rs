@@ -5,11 +5,11 @@
 //! macOS only delivers notifications to apps launched from a bundle (`scripts/bundle-macos.sh`);
 //! under `cargo run` GPUI turns them into no-ops.
 
+use std::path::Path;
 use std::time::Duration;
 
-
 use gpui_kit::*;
-use ultira_atlassian::IssueQuery;
+use ultira_atlassian::{IssueQuery, NotifyKinds};
 use ultira_forge::Query;
 
 use crate::hub::{Hub, View};
@@ -24,6 +24,43 @@ const MAX_PER_CHECK: usize = 5;
 /// How far back a mention still needs an answer.
 const MENTION_DAYS: u32 = 7;
 pub(crate) const INTERVALS: &[(u64, &str)] = &[(30, "30 s"), (60, "1 min"), (180, "3 min"), (300, "5 min"), (600, "10 min"), (900, "15 min")];
+
+/// One kind's on/off in the config.
+pub(crate) type Switch = fn(&mut NotifyKinds) -> &mut bool;
+
+/// The kinds of change Settings turns on and off one by one: label, what it covers, its switch.
+pub(crate) const KINDS: &[(&str, &str, Switch)] = &[
+    ("New tickets", "assigned to you", |k| &mut k.assigned),
+    ("Review requests", "someone asks for your review", |k| &mut k.review_requests),
+    ("Reviews", "approvals and requested changes", |k| &mut k.reviews),
+    ("Builds", "failing, or passing again", |k| &mut k.builds),
+    ("Merges", "merged or declined", |k| &mut k.merges),
+    ("Comments", "new comments on your pull requests", |k| &mut k.comments),
+    ("Mentions", "@mentions in ticket comments", |k| &mut k.mentions),
+];
+
+/// Whether the event's kind is switched on.
+fn wanted(kinds: &NotifyKinds, event: &Event) -> bool {
+    match event {
+        Event::Assigned { .. } => kinds.assigned,
+        Event::ReviewRequested(_) => kinds.review_requests,
+        Event::Approved { .. } | Event::ChangesRequested { .. } => kinds.reviews,
+        Event::BuildFailed(_) | Event::BuildFixed(_) => kinds.builds,
+        Event::Merged(_) | Event::Declined(_) => kinds.merges,
+        Event::Comments { .. } => kinds.comments,
+        Event::Mentioned { .. } => kinds.mentions,
+    }
+}
+
+/// Whether macOS shows what Ultira posts: only an app started from its bundle may notify, so a
+/// bare binary (`cargo run`) can't. A sandbox logs them instead, which always works.
+pub(crate) fn deliverable() -> bool {
+    crate::sandbox::active() || !cfg!(target_os = "macos") || std::env::current_exe().is_ok_and(|exe| in_bundle(&exe))
+}
+
+fn in_bundle(exe: &Path) -> bool {
+    exe.ancestors().any(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+}
 
 /// Where a notification leads; encoded in the notification tag so it survives the round trip.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +338,7 @@ impl Hub {
     }
 
     fn notify_events(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
+        let events: Vec<Event> = events.into_iter().filter(|e| wanted(&self.config.notify, e)).collect();
         let extra = events.len().saturating_sub(MAX_PER_CHECK);
         for event in events.iter().take(MAX_PER_CHECK) {
             crate::sandbox::notify(cx, notification(event));
@@ -360,7 +398,28 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::Link;
+    use std::path::Path;
+
+    use ultira_atlassian::NotifyKinds;
+
+    use super::{Link, in_bundle, wanted};
+    use crate::watch::Event;
+
+    #[test]
+    fn kinds_switch_off_one_by_one() {
+        let kinds = NotifyKinds { assigned: false, ..NotifyKinds::default() };
+        let assigned = Event::Assigned { key: "PAY-330".into(), summary: "Incident".into(), updated: None };
+        let mention = Event::Mentioned { key: "PAY-311".into(), summary: "Retries".into(), by: "Priya".into(), comment: "1".into(), at: None };
+        assert!(!wanted(&kinds, &assigned));
+        assert!(wanted(&kinds, &mention));
+        assert!(wanted(&NotifyKinds::default(), &assigned));
+    }
+
+    #[test]
+    fn only_a_bundled_app_can_notify() {
+        assert!(in_bundle(Path::new("/Applications/Ultira.app/Contents/MacOS/ultira")));
+        assert!(!in_bundle(Path::new("/Users/sam/ultira/target/debug/ultira")));
+    }
 
     #[test]
     fn links_survive_the_tag_round_trip() {

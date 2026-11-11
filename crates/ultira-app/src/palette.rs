@@ -681,8 +681,8 @@ impl Hub {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    .child(div().min_w_0().truncate().text_size(px(15.)).text_color(c(TEXT)).font_medium().child(hit.title.clone()))
-                    .when(!hit.detail.is_empty(), |el| el.child(div().flex_shrink_0().max_w(px(260.)).truncate().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(hit.detail.clone()))),
+                    .child(ui::truncated(hit.title.clone()).text_size(px(15.)).text_color(c(TEXT)).font_medium())
+                    .when(!hit.detail.is_empty(), |el| el.child(ui::truncated(hit.detail.clone()).flex_shrink_0().max_w(px(260.)).text_size(px(13.)).text_color(c(TEXT_FAINT)))),
             )
             .when_some(hit.keys.clone(), |el, keys| el.child(h_flex().gap_1().children(keys.split(' ').map(ui::kbd))))
     }

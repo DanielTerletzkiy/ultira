@@ -991,7 +991,7 @@ impl Hub {
                         .gap_2()
                         .text_size(px(14.))
                         .child(Icon::new(icon).small().text_color(c(hex)))
-                        .child(div().flex_1().min_w_0().truncate().child(check.name))
+                        .child(ui::truncated(check.name).flex_1())
                         .when_some(url, |el, url| {
                             el.cursor_pointer()
                                 .hover(|el| el.bg(c(theme::HOVER)))
@@ -1037,14 +1037,14 @@ impl Hub {
                     .pt_4()
                     .gap_2()
                     .child(ui::pill(label, hex))
-                    .child(div().flex_1().min_w_0().truncate().child(ui::faint(format!("#{} · {}", pr.number, pr.repo))))
+                    .child(ui::truncated(format!("#{} · {}", pr.number, pr.repo)).flex_1().text_size(px(13.)).text_color(c(TEXT_FAINT)))
                     .child(ui::ghost_icon("close-preview", IconName::X).tooltip_key("Close", "Space").on_click(cx.listener(|this, _, _, cx| {
                         this.pr_preview = None;
                         cx.notify();
                     }))),
             )
             .child(div().px_5().pt_2().text_size(px(16.)).font_semibold().child(pr.title.clone()))
-            .when(!branches.is_empty(), |el| el.child(div().px_5().pt_1().child(ui::faint(branches).truncate())))
+            .when(!branches.is_empty(), |el| el.child(div().px_5().pt_1().child(ui::truncated(branches).text_size(px(13.)).text_color(c(TEXT_FAINT)))))
             .child(
                 h_flex()
                     .px_5()
@@ -1183,8 +1183,8 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) 
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().text_size(px(15.)).font_medium().text_color(c(TEXT)).truncate().child(pr.title.clone()))
-                .child(ui::faint(details.join("  ·  ")).truncate())
+                .child(ui::truncated(pr.title.clone()).text_size(px(15.)).font_medium().text_color(c(TEXT)))
+                .child(ui::truncated(details.join("  ·  ")).text_size(px(13.)).text_color(c(TEXT_FAINT)))
                 .child(pr_facts(pr, me, !wide)),
         )
         .when(wide, |el| {

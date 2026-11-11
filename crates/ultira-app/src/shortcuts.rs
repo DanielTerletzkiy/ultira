@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::IssueSummary;
 
-use crate::hub::{Hub, View};
+use crate::hub::{Hub, ProjectFilter, View};
 use crate::pulls::PrTab;
 use crate::theme::{BORDER, CARD, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui;
@@ -102,7 +102,7 @@ fn table() -> Vec<Shortcut> {
         s!("cmd-,", "⌘,", GoSettings, Scope::Always, "Open Settings"),
         s!("cmd-k", "⌘K", SearchEverything, Scope::Always, "Search tickets, PRs, projects, branches, agents, actions"),
         s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
-        s!("escape", "Esc", Dismiss, Scope::Always, "Clear the search · leave the field · close · back to the list"),
+        s!("escape", "Esc", Dismiss, Scope::Always, "Clear the search or filter · leave the field · close · back to the list"),
         // macOS delivers the produced character (Shift+/ on US, Shift+ß on German) as `?`.
         s!("?", "?", ToggleShortcuts, Scope::Anywhere, "Show these shortcuts"),
         s!("/", "/", FocusPageSearch, Scope::Pages(FILTERED), "Filter this list"),
@@ -315,7 +315,7 @@ impl Hub {
     }
 
     /// Escape: close what's open, else clear the search you're in, else leave the text field,
-    /// else go back to the list, else clear the list's search.
+    /// else go back to the list, else clear the list's search, else its stat-card filter.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed_in = [&self.ticket_search, &self.project_search, &self.pr_search]
             .into_iter()
@@ -354,6 +354,8 @@ impl Hub {
             self.project_open = false;
         } else if let Some(input) = self.list_search().filter(|i| !i.read(cx).value().is_empty()).cloned() {
             self.clear_search(&input, window, cx);
+        } else if self.view == View::Projects && self.project_filter != ProjectFilter::All {
+            self.set_project_filter(ProjectFilter::All, cx);
         }
         cx.notify();
     }

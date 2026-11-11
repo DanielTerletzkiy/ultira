@@ -51,6 +51,8 @@ pub struct Catalog {
     pub usage: Vec<Usage>,
     /// Primary language of every project in `usage`, so suggestions don't hit the disk repeatedly.
     usage_languages: HashMap<PathBuf, Option<Language>>,
+    /// The IDE a project always opens in, whatever opened it last.
+    defaults: HashMap<PathBuf, String>,
 }
 
 impl Catalog {
@@ -70,7 +72,27 @@ impl Catalog {
             .iter()
             .map(|u| (u.project.clone(), detect_languages(&u.project).first().copied()))
             .collect();
-        Catalog { installed, usage, usage_languages }
+        Catalog { installed, usage, usage_languages, defaults: HashMap::new() }
+    }
+
+    /// Records an opening the IDEs' own stores don't have (yet), such as one through Ultira.
+    pub fn add_usage(&mut self, usage: Usage) {
+        let language = detect_languages(&usage.project).first().copied();
+        self.usage_languages.entry(usage.project.clone()).or_insert(language);
+        self.usage.push(usage);
+    }
+
+    /// Makes `project` always open in `ide`; `None` goes back to the last used one.
+    pub fn set_default(&mut self, project: &Path, ide: Option<String>) {
+        match ide {
+            Some(id) => self.defaults.insert(project.to_path_buf(), id),
+            None => self.defaults.remove(project),
+        };
+    }
+
+    /// The installed IDE set as `project`'s default.
+    pub fn default_for(&self, project: &Path) -> Option<&Ide> {
+        self.ide(self.defaults.get(project)?)
     }
 
     pub(crate) fn usage_language(&self, project: &Path) -> Option<Language> {
@@ -90,9 +112,10 @@ impl Catalog {
         hits
     }
 
-    /// The installed IDE this project should open in: the last one used, otherwise the best suggestion.
+    /// The installed IDE this project should open in: its default, else the last one used, else
+    /// the best suggestion.
     pub fn preferred(&self, project: &Path) -> Option<(&Ide, Option<Suggestion>)> {
-        if let Some(ide) = self.used_by(project).iter().find_map(|u| self.ide(&u.ide_id)) {
+        if let Some(ide) = self.default_for(project).or_else(|| self.used_by(project).iter().find_map(|u| self.ide(&u.ide_id))) {
             return Some((ide, None));
         }
         let suggestion = self.suggest(project).into_iter().next()?;

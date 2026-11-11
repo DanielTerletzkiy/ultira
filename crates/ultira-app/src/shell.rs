@@ -144,7 +144,7 @@ impl Hub {
                 for section in crate::settings::SettingsSection::ALL {
                     out.push(
                         ui::nav_item(SharedString::from(format!("set-{}", section.label())), section.icon(), section.label(), None, self.settings_section == section)
-                            .child(ui::dot(self.section_hex(section), 7.))
+                            .when_some(self.section_hex(section), |el, hex| el.child(ui::dot(hex, 7.)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings_section = section;
                                 this.settings.error = None;
@@ -156,6 +156,10 @@ impl Hub {
             }
             View::Agents => out.extend(self.render_agent_filters(cx)),
             View::Home | View::Projects => {}
+        }
+        // Settings lists only its sections: Needs you would compete with them for the column.
+        if self.view == View::Settings {
+            return out;
         }
 
         // Needs you, on every screen, grouped by why. What belongs here: agents waiting for you,
@@ -446,7 +450,7 @@ fn needs_row(id: impl Into<ElementId>, icon: IconName, hex: u32, text: String, w
         .text_size(px(15.))
         .text_color(c(TEXT_MUTED))
         .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT)))
-        .tooltip_text(why)
+        .tooltip_text(format!("{text}\n{why}"))
         .child(Icon::new(icon).xsmall().text_color(c(hex)))
         .child(div().flex_1().truncate().child(text))
 }
@@ -487,8 +491,8 @@ pub(crate) fn page_header(title: impl Into<SharedString>, subtitle: impl Into<Sh
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(div().text_size(px(22.)).font_semibold().truncate().child(title.into()))
-                .child(div().text_size(px(14.)).text_color(c(TEXT_MUTED)).truncate().child(subtitle.into())),
+                .child(ui::truncated(title).text_size(px(22.)).font_semibold())
+                .child(ui::truncated(subtitle).text_size(px(14.)).text_color(c(TEXT_MUTED))),
         )
 }
 
