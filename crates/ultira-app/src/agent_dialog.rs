@@ -78,11 +78,13 @@ impl Hub {
             return ((*free).clone(), None);
         }
         if let (Some(busy), Some(status)) = (ticket.first(), status) {
+            // A busy `x-2` is followed by `x-3`, not `x-2-2`.
+            let stem = busy.rsplit_once('-').filter(|(stem, n)| n.parse::<u32>().is_ok() && ticket.iter().any(|b| b == stem)).map_or(busy.as_str(), |(stem, _)| stem);
             let mut n = 2;
-            while status.branches.contains(&format!("{busy}-{n}")) {
+            while status.branches.contains(&format!("{stem}-{n}")) {
                 n += 1;
             }
-            return (format!("{busy}-{n}"), Some((*busy).clone()));
+            return (format!("{stem}-{n}"), Some((*busy).clone()));
         }
         let summary = self.current_issue().map(|i| i.summary.summary.clone()).unwrap_or_default();
         (crate::projects::branch_name(key, &summary), None)
@@ -181,7 +183,7 @@ impl Hub {
                     .flex_1()
                     .min_w_0()
                     .child(div().text_size(px(14.)).font_medium().child(format!("{} {} in {busy}", agent.tool.name(), crate::cleanup::agent_doing(agent))))
-                    .child(ui::faint(format!("Two agents in one checkout would edit the same files, so this one gets {branch} in a worktree of its own."))),
+                    .child(ui::faint(format!("Two agents in one checkout would edit the same files, so this one gets {branch}."))),
             )
             .child(ui::outline_button("go-to-agent", Some(IconName::Bot), "Go to agent").on_click(cx.listener(move |this, _, _, cx| {
                 this.close_agent_dialog(cx);

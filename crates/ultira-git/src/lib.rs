@@ -519,14 +519,19 @@ pub fn checkout_branch(repo: &Path, branch: &str, switching: Switching, base: Op
 /// has everything (or `origin` can't be reached).
 fn fresh_base(repo: &Path, status: &RepoStatus) -> Base {
     let Some(default) = status.default_branch.clone() else { return Base { name: "HEAD".into(), behind: 0, fetch_error: None } };
-    let local = Base { name: default.clone(), behind: 0, fetch_error: None };
+    let remote = format!("origin/{default}");
+    // Some never keep a local default branch: then origin's, as last fetched, is all there is.
+    let has_local = status.branches.contains(&default);
+    let local = Base { name: if has_local { default.clone() } else { remote.clone() }, behind: 0, fetch_error: None };
     if status.remote_url.is_none() {
         return local;
     }
     if let Err(err) = git_within(repo, &["fetch", "--quiet", "origin", &default], Duration::from_secs(15)) {
         return Base { fetch_error: Some(format!("{err:#}")), ..local };
     }
-    let remote = format!("origin/{default}");
+    if !has_local {
+        return local;
+    }
     let Ok(counts) = git(repo, &["rev-list", "--left-right", "--count", &format!("{default}...{remote}")]) else { return local };
     let mut counts = counts.split_whitespace().map(|n| n.parse::<u32>().unwrap_or(0));
     let (ahead, behind) = (counts.next().unwrap_or(0), counts.next().unwrap_or(0));
@@ -876,6 +881,14 @@ mod tests {
         assert_eq!(created.name, "main");
         assert!(created.fetch_error.is_some());
         assert_eq!(tip("ABC-3"), tip("main"));
+
+        // No local main at all: origin's.
+        sh(&repo, &["remote", "set-url", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "set-head", "origin", "main"]);
+        sh(&repo, &["branch", "-q", "-D", "main"]);
+        let created = checkout_branch(&repo, "ABC-4", Switching::IfClean, None).unwrap().created.unwrap();
+        assert_eq!((created.name.as_str(), created.fetch_error), ("origin/main", None));
+        assert_eq!(tip("ABC-4"), tip("origin/main"));
     }
 
     #[test]

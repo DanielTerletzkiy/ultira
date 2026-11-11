@@ -20,6 +20,8 @@ const STALE_DAYS: i64 = 30;
 pub(crate) enum Removal {
     Running,
     Failed(String),
+    /// Refused: an agent works or waits there. Shown only while it still does.
+    AgentBusy,
 }
 
 /// A worktree whose Remove button was clicked once, waiting for the second click.
@@ -78,6 +80,11 @@ impl Hub {
         self.agents.iter().find(|a| a.state != State::Done && a.cwd.starts_with(path))
     }
 
+    /// An agent working or waiting for you in the worktree at `path`: removal waits for it.
+    pub(crate) fn busy_agent_in(&self, path: &Path) -> Option<&Agent> {
+        self.agent_in_worktree(path).filter(|a| matches!(a.state, State::Working | State::NeedsInput))
+    }
+
     /// The worktree's branch is done for good (merged, or its remote branch deleted), so
     /// removing the worktree offers to delete it too.
     pub(crate) fn branch_done(&self, project: usize, wt: &Worktree) -> bool {
@@ -115,9 +122,8 @@ impl Hub {
         if matches!(self.removals.get(&path), Some(Removal::Running)) {
             return;
         }
-        if let Some(agent) = self.agent_in_worktree(&path).filter(|a| matches!(a.state, State::Working | State::NeedsInput)) {
-            let refusal = format!("{} {} in this worktree; finish or stop that session first", agent.tool.name(), agent_doing(agent));
-            self.removals.insert(path, Removal::Failed(refusal));
+        if self.busy_agent_in(&path).is_some() {
+            self.removals.insert(path, Removal::AgentBusy);
             cx.notify();
             return;
         }
@@ -168,6 +174,11 @@ impl Hub {
             cx.notify();
         }
     }
+}
+
+/// Why [`Removal::AgentBusy`] refused.
+pub(crate) fn busy_refusal(agent: &Agent) -> String {
+    format!("{} {} in this worktree; finish or stop that session first", agent.tool.name(), agent_doing(agent))
 }
 
 /// "is working", "is waiting for you", …: what an agent is up to, after its name.

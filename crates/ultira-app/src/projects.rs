@@ -93,7 +93,11 @@ impl Hub {
     /// are and open the branch in a new worktree.
     fn answer_switch(&mut self, carry: bool, cx: &mut Context<Self>) {
         let Some(ask) = self.confirm_switch.take() else { return };
-        let switching = if carry { Switching::CarryUntracked } else { Switching::IfClean };
+        // An agent may have started in the main checkout while the question was open.
+        let switching = match self.switching(ask.project) {
+            Switching::IfClean if carry => Switching::CarryUntracked,
+            switching => switching,
+        };
         self.checkout_and_open(ask.project, ask.branch, switching, cx);
     }
 
@@ -461,6 +465,7 @@ impl Hub {
                     let removing = matches!(removal, Some(crate::cleanup::Removal::Running));
                     let refused = match removal {
                         Some(crate::cleanup::Removal::Failed(err)) => Some(err.clone()),
+                        Some(crate::cleanup::Removal::AgentBusy) => self.busy_agent_in(&wt.path).map(crate::cleanup::busy_refusal),
                         _ => None,
                     };
                     let agent = self.agent_in_worktree(&wt.path);
