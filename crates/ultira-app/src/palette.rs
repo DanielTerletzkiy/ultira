@@ -13,7 +13,6 @@ use gpui_kit::*;
 use ultira_atlassian::IssueSummary;
 
 use crate::hub::{Hub, View};
-use crate::pulls::{PrFilter, PrTab};
 use crate::theme::{self, BLUE, BORDER, CARD, SELECTED, SIDEBAR, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::ui;
 
@@ -242,10 +241,16 @@ impl Hub {
         match (hit.target, ide) {
             (target, Some(_)) => self.open_target_in_ide(target, cx),
             (Target::Ticket(key), None) => self.open_ticket(key, cx),
-            (Target::Pr(id), None) => self.show_pr(&id, window, cx),
-            (Target::Project(index) | Target::Branch(index, _), None) => {
+            (Target::Pr(id), None) => self.open_pr(&id, Some(window), cx),
+            (Target::Project(index), None) => {
                 self.go_to(View::Projects, cx);
                 self.open_project(index, cx);
+            }
+            (Target::Branch(index, branch), None) => {
+                self.go_to(View::Projects, cx);
+                self.open_project(index, cx);
+                // On its row, so Enter switches to it.
+                self.branch_cursor = Some(branch);
             }
             (Target::Agent(id), None) => {
                 if let Some(agent) = self.agents.iter().find(|a| a.session_id == id).cloned() {
@@ -256,35 +261,6 @@ impl Hub {
             (Target::Action(action), None) => window.dispatch_action(action, cx),
         }
         cx.notify();
-    }
-
-    /// The tab of the Pull requests page that lists the PR. That page shows no open ticket, so
-    /// the Ticket tab counts only for the pinned one.
-    fn pr_tab(&self, id: &str) -> Option<PrTab> {
-        [PrTab::Mine, PrTab::Reviewing, PrTab::Ticket]
-            .into_iter()
-            .filter(|&tab| tab != PrTab::Ticket || self.context.is_some())
-            .find(|&tab| self.prs_for(tab).pull_requests.iter().any(|p| p.identity() == id))
-    }
-
-    /// The PR on its page: the tab that lists it, with the cursor on it and its preview open.
-    fn show_pr(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.pr_tab(id) else {
-            // Only another ticket's lookup has it: its page is the provider's, and you stay here.
-            if let Some(url) = self.known_prs().find(|p| p.identity() == id).map(|p| p.url.clone()) {
-                crate::sandbox::open_url(cx, &url);
-            }
-            return;
-        };
-        self.go_to(View::PullRequests, cx);
-        self.set_pr_tab(tab, cx);
-        if !self.shown_prs(cx).iter().any(|p| p.identity() == id) {
-            self.pr_filter = PrFilter::All;
-            let search = self.pr_search.clone();
-            self.clear_search(&search, window, cx);
-        }
-        self.pr_cursor = Some(id.to_string());
-        self.preview_pr(id.to_string(), cx);
     }
 
     /// What Cmd-Enter does with `target` ("Open in IntelliJ IDEA"), when it has a place on disk
@@ -553,9 +529,10 @@ impl Hub {
         }
         let open = chosen.as_ref().map(|hit| match &hit.target {
             Target::Ticket(_) => "Open ticket",
-            Target::Pr(id) if self.pr_tab(id).is_some() => "Show in Pull requests",
+            Target::Pr(id) if self.pr_tab_of(id).is_some() => "Show in Pull requests",
             Target::Pr(_) => "Open in browser",
-            Target::Project(_) | Target::Branch(..) => "Open project",
+            Target::Project(_) => "Open project",
+            Target::Branch(..) => "Open project at branch",
             Target::Agent(_) => "Go to agent",
             Target::Action(_) => "Run",
         });

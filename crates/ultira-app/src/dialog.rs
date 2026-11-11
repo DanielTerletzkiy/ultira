@@ -16,7 +16,8 @@ use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
 
 pub struct PrDialog {
-    project: usize,
+    /// The repository's folder, not its index: a rescan may reorder the projects meanwhile.
+    path: std::path::PathBuf,
     repo: RepoRef,
     source: String,
     title: Entity<InputState>,
@@ -54,7 +55,7 @@ impl Hub {
         };
         let unpushed = ultira_git::unpushed(&p.path, &branch);
         self.pr_dialog = Some(PrDialog {
-            project,
+            path: p.path.clone(),
             repo,
             title: cx.new(|cx| InputState::new(window, cx).default_value(title)),
             target: cx.new(|cx| InputState::new(window, cx).default_value(default_target)),
@@ -99,7 +100,7 @@ impl Hub {
         dialog.error = None;
         let needs_push = dialog.unpushed != Some(0);
         let repo = dialog.repo.clone();
-        let path = self.projects[dialog.project].path.clone();
+        let path = dialog.path.clone();
         let forges = self.forges.clone();
         self.background(
             cx,

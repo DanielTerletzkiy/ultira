@@ -1,7 +1,7 @@
 //! How far a ticket's work has come (branch → push → pull request → merge) and what is next.
 //! Home's Working-on card and the sidebar card both read it, so they never disagree.
 
-use ultira_forge::{BuildState, PrState, PullRequest};
+use ultira_forge::{BuildState, PrState, PullRequest, Standing};
 
 use crate::hub::Hub;
 
@@ -11,7 +11,7 @@ pub(crate) struct Progress {
     pub prs: Vec<PullRequest>,
     pub steps: [(&'static str, bool); 4],
     pub next: Option<Next>,
-    /// Where the open PR stands: "draft · 0/2 approved · build failing".
+    /// Where the open PR stands: "draft · 0/2 approved · build failed".
     pub pr_note: Option<String>,
 }
 
@@ -103,23 +103,21 @@ impl Hub {
     }
 }
 
-/// What an open PR needs before it can be merged, most urgent first.
+/// What an open PR needs before it can be merged, from [`PullRequest::standing`] like its badge,
+/// Needs you and Merge, so "Next up" never says otherwise. Blocked: its first blocker.
 fn pr_todo(pr: &PullRequest) -> &'static str {
-    let build = pr.build.map(|b| b.state);
-    if build == Some(BuildState::Failed) {
-        "fix build"
-    } else if !pr.changes_requested_by().is_empty() {
-        "address review"
-    } else if pr.state == PrState::Draft {
-        "mark ready for review"
-    } else if pr.approvers().is_empty() {
-        "get reviews"
-    } else if pr.tasks.is_some_and(|t| t.open > 0) {
-        "resolve tasks"
-    } else if build == Some(BuildState::Running) {
-        "wait for build"
-    } else {
-        "merge"
+    let failed = pr.build.is_some_and(|b| b.state == BuildState::Failed);
+    match pr.standing() {
+        // Worth fixing before anyone is asked to look.
+        Standing::Draft if failed => "fix build",
+        Standing::Draft => "mark ready for review",
+        Standing::Blocked if !pr.changes_requested_by().is_empty() => "address review",
+        Standing::Blocked if failed => "fix build",
+        Standing::Blocked => "resolve tasks",
+        Standing::WaitingForReview => "get reviews",
+        Standing::WaitingForBuild => "wait for build",
+        Standing::Ready => "merge",
+        Standing::Merged | Standing::Declined => "nothing",
     }
 }
 
@@ -139,7 +137,7 @@ fn pr_note(pr: &PullRequest) -> Vec<String> {
         note.push(format!("{} task{} open", t.open, if t.open == 1 { "" } else { "s" }));
     }
     note.extend(pr.build.and_then(|b| match b.state {
-        BuildState::Failed => Some("build failing".to_string()),
+        BuildState::Failed => Some("build failed".to_string()),
         BuildState::Running => Some("build running".into()),
         BuildState::Passed | BuildState::Stopped => None,
     }));
@@ -172,6 +170,7 @@ mod tests {
             head: None,
             checks: Vec::new(),
             open_tasks: Vec::new(),
+            from_fork: false,
         }
     }
 
@@ -181,7 +180,21 @@ mod tests {
         assert_eq!(pr_todo(&draft), "mark ready for review");
         draft.build = Some(Build { state: BuildState::Failed, passed: 1, total: 2 });
         assert_eq!(pr_todo(&draft), "fix build");
-        assert_eq!(pr_note(&draft).join(" · "), "draft · 0/1 approved · build failing");
+        assert_eq!(pr_note(&draft).join(" · "), "draft · 0/1 approved · build failed");
+    }
+
+    #[test]
+    fn next_up_agrees_with_where_the_pr_stands() {
+        let mut open = pr(PrState::Open);
+        open.tasks = Some(Tasks { open: 1, total: 1 });
+        assert_eq!((open.standing(), pr_todo(&open)), (Standing::Blocked, "resolve tasks"), "blocked before anyone reviews");
+        let mut draft = pr(PrState::Draft);
+        draft.reviewers[0].review = Review::ChangesRequested;
+        assert_eq!(pr_todo(&draft), "mark ready for review", "the badge says Draft");
+        let mut unknown = pr(PrState::Open);
+        unknown.reviewers[0].review = Review::Approved;
+        unknown.details = false;
+        assert_eq!((unknown.standing(), pr_todo(&unknown)), (Standing::WaitingForBuild, "wait for build"), "Merge would refuse it");
     }
 
     #[test]

@@ -186,6 +186,9 @@ pub struct Hub {
     pub(crate) reviewed: crate::watch::Reviewed,
     /// Recent ticket comments that @mention you and that you haven't answered.
     pub(crate) mentions: Vec<ultira_atlassian::Mention>,
+    /// Mentions were read since Jira connected. Until then a list only takes stock: the first one
+    /// can come long after the first check (Jira connected later, a lookup failed).
+    pub(crate) mentions_known: bool,
     /// Your names on the PR providers (plus Jira's), to tell your own activity apart.
     pub(crate) my_names: Vec<String>,
     pub(crate) mcp_bridge: crate::mcp::Bridge,
@@ -335,6 +338,7 @@ impl Hub {
             activity: crate::watch::Activity::load(),
             reviewed: crate::watch::Reviewed::load(),
             mentions: Vec::new(),
+            mentions_known: false,
             my_names: Vec::new(),
             mcp_bridge: crate::mcp::Bridge::Off,
             mcp_registration: None,
@@ -431,9 +435,11 @@ impl Hub {
         let scanned = config.projects.clone();
         self.background(cx, move || scan::scan(&config), move |this, (catalog, projects), cx| {
             let selected_path = this.selected_project().map(|p| p.path.clone());
+            let before: Vec<PathBuf> = this.projects.iter().map(|p| p.path.clone()).collect();
             crate::projects::set_ide_icons(&catalog);
             this.catalog = catalog;
             this.projects = projects;
+            this.follow_moved_projects(&before);
             this.watch_projects(cx);
             this.scanning = false;
             if crate::pulls::demo_mode() {
@@ -454,6 +460,24 @@ impl Hub {
             if this.config.projects != scanned {
                 this.rescan(cx);
             }
+        });
+    }
+
+    /// Open dialogs hold project indices, which a rescan reorders: point them at the same
+    /// repositories again (`before`: the folders by old index). A pick whose project went away
+    /// is cleared, so nothing runs in whichever repository took its place.
+    fn follow_moved_projects(&mut self, before: &[PathBuf]) {
+        let projects = &self.projects;
+        let moved = |i: usize| before.get(i).and_then(|path| projects.iter().position(|p| &p.path == path));
+        if let Some(d) = self.branch_dialog.as_mut() {
+            d.picker.project = d.picker.project.and_then(moved);
+        }
+        if let Some(d) = self.agent_dialog.as_mut() {
+            d.picker.project = d.picker.project.and_then(moved);
+        }
+        self.confirm_switch = self.confirm_switch.take().and_then(|mut ask| {
+            ask.project = moved(ask.project)?;
+            Some(ask)
         });
     }
 

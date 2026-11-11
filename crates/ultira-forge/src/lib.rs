@@ -87,6 +87,8 @@ pub struct PullRequest {
     pub checks: Vec<Check>,
     /// What the open tasks ask for (Bitbucket only).
     pub open_tasks: Vec<String>,
+    /// The source branch lives in another repository (a fork), so `origin` doesn't have it.
+    pub from_fork: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -267,6 +269,11 @@ fn same_commit(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
 }
 
+/// Why a merge was refused: the PR's head moved after Ultira showed it.
+fn head_moved() -> anyhow::Error {
+    anyhow::anyhow!("it has new commits since you looked: refresh and review them first")
+}
+
 impl PullRequest {
     /// Whether the PR belongs to `issue_key` by branch or title, matching whole keys only.
     pub fn mentions(&self, issue_key: &str) -> bool {
@@ -343,6 +350,7 @@ impl PullRequest {
             self.repo = other.repo;
         }
         self.head = self.head.take().or(other.head);
+        self.from_fork |= other.from_fork;
         if !self.details && (other.details || self.reviewers.is_empty()) {
             self.reviewers = other.reviewers;
             self.tasks = other.tasks;
@@ -486,12 +494,14 @@ impl Forges {
         .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
     }
 
-    /// Merges the PR with the repository's default strategy.
+    /// Merges the PR with the repository's default strategy, only while its head is still the
+    /// commit Ultira showed: commits pushed since were never reviewed here.
     pub fn merge(&self, pr: &PullRequest) -> anyhow::Result<()> {
+        let Some(head) = pr.head.as_deref() else { anyhow::bail!("its latest commit isn't known: refresh and try again") };
         match pr.provider {
-            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.merge(pr)),
-            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.merge(pr)),
-            Provider::GitHub => self.github.as_ref().map(|c| c.merge(pr)),
+            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.merge(pr, head)),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.merge(pr, head)),
+            Provider::GitHub => self.github.as_ref().map(|c| c.merge(pr, head)),
         }
         .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
     }
@@ -707,6 +717,7 @@ mod tests {
             head: None,
             checks: Vec::new(),
             open_tasks: Vec::new(),
+            from_fork: false,
         }
     }
 

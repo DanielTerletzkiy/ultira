@@ -98,11 +98,7 @@ impl Hub {
         };
         // The PR cards open their list on the PR page.
         let open_list = |card: Div, id: &'static str, tip: &'static str, tab: PrTab| {
-            card.id(id).cursor_pointer().hover(|el| el.bg(c(theme::HOVER))).tooltip_text(tip).on_click(cx.listener(move |this, _, _, cx| {
-                this.pr_filter = crate::pulls::PrFilter::All;
-                this.set_pr_tab(tab, cx);
-                this.go_to(View::PullRequests, cx);
-            }))
+            card.id(id).cursor_pointer().hover(|el| el.bg(c(theme::HOVER))).tooltip_text(tip).on_click(cx.listener(move |this, _, window, cx| this.show_whole_list(tab, window, cx)))
         };
         let stats = h_flex()
             .flex_shrink_0()
@@ -395,8 +391,8 @@ impl Hub {
                     })
                 } else {
                     el.children(rows.iter().take(HOME_ROWS).enumerate().map(|(i, pr)| {
-                        let target = pr.clone();
-                        pr_row(1000 + i, pr, false, &me).on_click(cx.listener(move |this, _, _, cx| this.open_pr(&target, cx)))
+                        let target = pr.identity();
+                        pr_row(1000 + i, pr, false, &me).on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
                     }))
                 }
             })
@@ -412,7 +408,7 @@ impl Hub {
                         .text_color(c(TEXT_MUTED))
                         .cursor_pointer()
                         .hover(|el| el.text_color(c(TEXT)))
-                        .on_click(cx.listener(|this, _, _, cx| this.set_view(View::PullRequests, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.show_whole_list(tab, window, cx)))
                         .child(format!("View all {}", found.pull_requests.len())),
                 )
             })

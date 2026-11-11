@@ -70,6 +70,7 @@ impl GitHub {
             head: None,
             checks: Vec::new(),
             open_tasks: Vec::new(),
+            from_fork: false,
         })
     }
 
@@ -79,6 +80,8 @@ impl GitHub {
         let v = http::get(&self.agent, &base, &self.auth)?;
         pr.source_branch = v["head"]["ref"].as_str().map(str::to_string);
         pr.target_branch = v["base"]["ref"].as_str().map(str::to_string);
+        // A deleted fork leaves `head.repo` null: still not origin's branch.
+        pr.from_fork = v["head"]["repo"]["full_name"].as_str() != v["base"]["repo"]["full_name"].as_str();
         let comments = v["comments"].as_u64().unwrap_or(0) + v["review_comments"].as_u64().unwrap_or(0);
         pr.comments = Some(comments as u32);
 
@@ -152,9 +155,13 @@ impl GitHub {
         http::post(&self.agent, &url, &self.auth, &serde_json::json!({ "event": "APPROVE" })).map(|_| ())
     }
 
-    pub fn merge(&self, pr: &PullRequest) -> Result<()> {
+    /// Merges only while the head is still `head`: GitHub answers 409 when it moved.
+    pub fn merge(&self, pr: &PullRequest, head: &str) -> Result<()> {
         let url = format!("{API}/repos/{}/pulls/{}/merge", pr.repo, pr.number);
-        http::put(&self.agent, &url, &self.auth, &serde_json::json!({})).map(|_| ())
+        match http::put(&self.agent, &url, &self.auth, &serde_json::json!({ "sha": head })) {
+            Err(err) if err.to_string().contains("HTTP 409") => Err(crate::head_moved()),
+            result => result.map(|_| ()),
+        }
     }
 
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {
@@ -215,6 +222,7 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
         head: None,
         checks: Vec::new(),
         open_tasks: Vec::new(),
+        from_fork: false,
     })
 }
 

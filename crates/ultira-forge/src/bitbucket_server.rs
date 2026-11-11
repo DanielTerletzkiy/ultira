@@ -72,6 +72,7 @@ impl BitbucketServer {
         if let Some(full) = parse_pr(&v) {
             pr.reviewers = full.reviewers;
             pr.comments = full.comments.or(pr.comments);
+            pr.from_fork = full.from_fork;
         }
         let open = v["properties"]["openTaskCount"].as_u64().unwrap_or(0) as u32;
         let resolved = v["properties"]["resolvedTaskCount"].as_u64().unwrap_or(0) as u32;
@@ -117,10 +118,15 @@ impl BitbucketServer {
             .collect())
     }
 
-    /// Merges at the version just read, so a PR that changed meanwhile isn't merged blind.
-    pub fn merge(&self, pr: &PullRequest) -> Result<()> {
+    /// Merges only while the head is still `head`, at the version read along with it, so a PR
+    /// that changes meanwhile isn't merged blind either.
+    pub fn merge(&self, pr: &PullRequest, head: &str) -> Result<()> {
         let path = Self::pr_path(pr);
-        let version = self.get(&path)?["version"].as_i64().unwrap_or(0);
+        let now = self.get(&path)?;
+        if !crate::same_commit(now["fromRef"]["latestCommit"].as_str().unwrap_or_default(), head) {
+            return Err(crate::head_moved());
+        }
+        let version = now["version"].as_i64().unwrap_or(0);
         http::post(&self.agent, &format!("{}{path}/merge?version={version}", self.base), &self.auth, &serde_json::json!({})).map(|_| ())
     }
 
@@ -201,6 +207,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         head: None,
         checks: Vec::new(),
         open_tasks: Vec::new(),
+        from_fork: v["fromRef"]["repository"]["id"].as_u64().is_some_and(|from| Some(from) != repo["id"].as_u64()),
     })
 }
 

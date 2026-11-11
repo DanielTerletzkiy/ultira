@@ -24,7 +24,7 @@ pub(crate) type AfterCheckout = Box<dyn FnOnce(&mut Hub, &mut Context<Hub>)>;
 
 /// A switch that would take untracked files along to `branch`, waiting for the user's answer.
 pub(crate) struct ConfirmSwitch {
-    project: usize,
+    pub(crate) project: usize,
     branch: String,
     untracked: usize,
     /// Open it in the IDE afterwards.
@@ -93,26 +93,32 @@ impl Hub {
         let catalog = self.catalog.clone();
         let busy = format!("Preparing {branch}…");
         self.set_message(busy.clone());
-        let work_branch = branch.clone();
+        let (work_branch, work_repo) = (branch.clone(), repo.clone());
         self.background(
             cx,
             move || {
-                let result = ultira_git::checkout_branch(&repo, &work_branch, switching, None);
-                (result, scan::project(&catalog, &repo))
+                let result = ultira_git::checkout_branch(&work_repo, &work_branch, switching, None);
+                (result, scan::project(&catalog, &work_repo))
             },
             move |this, (result, refreshed), cx| {
                 this.settle_message(&busy);
+                // By path: a rescan meanwhile (a folder hidden or added) moves the projects around.
+                let at = this.projects.iter().position(|p| p.path == repo);
                 // Described before the refresh: the reason is about the checkout as it was.
                 let result = result.map(|opened| {
                     let how = match &opened.checkout {
-                        Checkout::AlreadyThere(path) if *path != this.projects[index].path => format!("already checked out in {}", short_home(path)),
+                        Checkout::AlreadyThere(path) if *path != repo => format!("already checked out in {}", short_home(path)),
                         Checkout::AlreadyThere(_) => "already checked out".to_string(),
                         Checkout::Switched(_) => "switched".to_string(),
-                        Checkout::NewWorktree(_, reason) => format!("new worktree, as {}", this.worktree_reason(index, *reason)),
+                        Checkout::NewWorktree(_, reason) => match at {
+                            Some(at) => format!("new worktree, as {}", this.worktree_reason(at, *reason)),
+                            None => "new worktree".to_string(),
+                        },
                     };
                     (opened, how)
                 });
-                this.projects[index] = refreshed;
+                this.put_project(refreshed);
+                this.apply_filter(cx);
                 match result {
                     Ok((opened, how)) => {
                         let created = opened.created.map(|base| format!(" · new branch {}", base_note(&base))).unwrap_or_default();
@@ -228,7 +234,8 @@ impl Hub {
             move || (ultira_git::push(&repo, &work_branch), scan::project(&catalog, &repo)),
             move |this, (result, refreshed), cx| {
                 this.settle_message(&busy);
-                this.projects[index] = refreshed;
+                this.put_project(refreshed);
+                this.apply_filter(cx);
                 match result {
                     Ok(()) => this.toast(ToastKind::Done, format!("Pushed {branch}"), None),
                     Err(err) => this.toast(ToastKind::Failed, format!("Couldn't push {branch}: {err:#}"), None),

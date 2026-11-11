@@ -303,9 +303,10 @@ impl Hub {
                         .collect();
                     let fresh = this.notified.take_new(events, now);
                     this.activity.add(fresh.iter().map(|e| entry(e, now)).collect());
-                    if this.config.notifications && this.watch.is_some() {
+                    if this.config.notifications && this.mentions_known {
                         this.notify_events(fresh, cx);
                     }
+                    this.mentions_known = true;
                     this.mentions = mentions;
                 }
                 let snapshot = Snapshot::new(now, &assigned, &mine.pull_requests, &reviewing.pull_requests, &me);
@@ -384,7 +385,7 @@ impl Hub {
             Link::Pr { url, .. } => {
                 let known = self.known_prs().find(|p| p.url == url).cloned();
                 match known {
-                    Some(pr) => self.open_pr(&pr, cx),
+                    Some(pr) => self.open_pr(&pr.identity(), None, cx),
                     None => crate::sandbox::open_url(cx, &url),
                 }
             }

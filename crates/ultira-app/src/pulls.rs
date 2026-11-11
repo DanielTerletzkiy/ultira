@@ -2,6 +2,7 @@
 //! background) and the Pull Requests page.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,6 +12,7 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use ultira_agents::State;
 use ultira_atlassian::{load_secret, secret};
 use ultira_forge::{BitbucketCloud, BitbucketServer, BuildState, Forges, Found, GitHub, PrState, Provider, PullRequest, Query, Queue, RepoRef, Review, Standing, dev_status};
 
@@ -465,10 +467,18 @@ impl Hub {
         self.background(
             cx,
             move || {
+                // A ticket pinned from a list was never opened: the development panel needs its id.
+                let id = match &jira {
+                    Some(jira) if id.is_empty() => jira.get_json(&format!("/rest/api/3/issue/{key}?fields=none")).ok().and_then(|v| Some(v["id"].as_str()?.to_string())).unwrap_or_default(),
+                    _ => id,
+                };
                 let found = find_ticket_prs(jira.as_deref().filter(|_| !id.is_empty()), &forges, &id, &key, &repos, &all_repos);
-                (key, found)
+                (key, id, found)
             },
-            move |this, (key, mut found), cx| {
+            move |this, (key, id, mut found), cx| {
+                if !id.is_empty() {
+                    this.issue_ids.entry(key.clone()).or_insert(id);
+                }
                 if this.prs_looking.get(&key) != Some(&request) {
                     return;
                 }
@@ -505,6 +515,17 @@ impl Hub {
         prs
     }
 
+    /// The whole list of `tab` on the PR page, as Home counts it: no filter, search or Hide drafts
+    /// left over from earlier narrows it.
+    pub(crate) fn show_whole_list(&mut self, tab: PrTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.pr_filter = PrFilter::All;
+        self.pr_hide_drafts = false;
+        let search = self.pr_search.clone();
+        self.clear_search(&search, window, cx);
+        self.set_pr_tab(tab, cx);
+        self.go_to(View::PullRequests, cx);
+    }
+
     /// Shows `tab` with `filter` (a stat card's click).
     fn show_prs(&mut self, tab: PrTab, filter: PrFilter, cx: &mut Context<Self>) {
         self.pr_filter = filter;
@@ -512,21 +533,35 @@ impl Hub {
         self.set_view(View::PullRequests, cx);
     }
 
-    /// Opens the PR page on `pr`, previewed, on the tab that lists it.
-    pub(crate) fn open_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
-        let id = pr.identity();
-        let listed = |found: &Found| found.pull_requests.iter().any(|p| p.identity() == id);
-        self.pr_tab = if listed(&self.reviewing) {
-            PrTab::Reviewing
-        } else if listed(&self.mine) {
-            PrTab::Mine
-        } else {
-            PrTab::Ticket
+    /// The tab of the Pull requests page that lists the PR (the Ticket tab: the pinned ticket's,
+    /// else the open one's).
+    pub(crate) fn pr_tab_of(&self, id: &str) -> Option<PrTab> {
+        [PrTab::Reviewing, PrTab::Mine, PrTab::Ticket].into_iter().find(|&tab| self.prs_for(tab).pull_requests.iter().any(|p| p.identity() == id))
+    }
+
+    /// The PR on its page: the tab that lists it, with the cursor on it and its preview open, and
+    /// whatever hid its row turned off (the search only given a window to clear it in). A PR no
+    /// tab lists (only another ticket's lookup has it) opens on the provider's page instead.
+    pub(crate) fn open_pr(&mut self, id: &str, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(tab) = self.pr_tab_of(id) else {
+            if let Some(url) = self.known_prs().find(|p| p.identity() == id).map(|p| p.url.clone()) {
+                crate::sandbox::open_url(cx, &url);
+            }
+            return;
         };
-        self.pr_filter = PrFilter::All;
+        // Not `go_to`: from a ticket's page, the Ticket tab is that ticket's.
         self.set_view(View::PullRequests, cx);
-        self.pr_cursor = Some(id.clone());
-        self.preview_pr(id, cx);
+        self.set_pr_tab(tab, cx);
+        if !self.shown_prs(cx).iter().any(|p| p.identity() == id) {
+            self.pr_filter = PrFilter::All;
+            self.pr_hide_drafts = false;
+            if let Some(window) = window {
+                let search = self.pr_search.clone();
+                self.clear_search(&search, window, cx);
+            }
+        }
+        self.pr_cursor = Some(id.to_string());
+        self.preview_pr(id.to_string(), cx);
     }
 
     /// Shows the PR in the preview pane and fetches its latest comments.
@@ -572,9 +607,14 @@ impl Hub {
         }
     }
 
-    /// What a PR action applies to: the previewed PR, else the one under the cursor.
-    pub(crate) fn pr_target(&self) -> Option<PullRequest> {
-        self.pr_preview.as_deref().or(self.pr_cursor.as_deref()).and_then(|id| self.pr_by_id(id)).cloned()
+    /// What a PR action applies to: the previewed PR, else the one under the cursor while the
+    /// list shows it (a filter, Hide drafts or the search may have hidden its row since).
+    pub(crate) fn pr_target(&self, cx: &App) -> Option<PullRequest> {
+        if let Some(pr) = self.pr_preview.as_deref().and_then(|id| self.pr_by_id(id)) {
+            return Some(pr.clone());
+        }
+        let id = self.pr_cursor.as_deref()?;
+        self.shown_prs(cx).into_iter().find(|p| p.identity() == id)
     }
 
     /// The local clone of the PR's repository.
@@ -582,21 +622,34 @@ impl Hub {
         (0..self.projects.len()).find(|&i| self.pr_in_project(pr, i))
     }
 
+    /// The local clone and branch Check out uses, or why there is none.
+    fn checkout_target(&self, pr: &PullRequest) -> Result<(usize, String), String> {
+        match (self.pr_project(pr), &pr.source_branch) {
+            (Some(index), Some(branch)) if !pr.from_fork => Ok((index, branch.clone())),
+            _ => Err(checkout_blocker(pr)),
+        }
+    }
+
     /// Checks the PR's branch out next to your own work (a worktree, the main checkout stays as it
     /// is) and opens it in the project's IDE.
     pub(crate) fn checkout_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
-        let (Some(index), Some(branch)) = (self.pr_project(pr), pr.source_branch.clone()) else {
-            self.toast(ToastKind::Failed, format!("Can't check out #{}: {}", pr.number, checkout_blocker(pr)), None);
-            return;
+        let (index, branch) = match self.checkout_target(pr) {
+            Ok(target) => target,
+            Err(why) => {
+                self.toast(ToastKind::Failed, format!("Can't check out #{}: {why}", pr.number), None);
+                return;
+            }
         };
         let project = &self.projects[index];
         let (repo, ide) = (project.path.clone(), project.preferred.as_ref().map(|(id, _)| id.clone()));
         let catalog = self.catalog.clone();
+        // An agent's checkout never changes under it: no fast-forward there.
+        let held: Vec<PathBuf> = self.agents.iter().filter(|a| a.state != State::Done).map(|a| a.cwd.clone()).collect();
         let busy = format!("Checking out {branch}…");
         self.set_message(busy.clone());
         self.background(
             cx,
-            move || (ultira_git::review_worktree(&repo, &branch).map_err(|e| format!("{e:#}")), scan::project(&catalog, &repo), branch),
+            move || (ultira_git::review_worktree(&repo, &branch, &held).map_err(|e| format!("{e:#}")), scan::project(&catalog, &repo), branch),
             move |this, (result, refreshed, branch), cx| {
                 this.settle_message(&busy);
                 this.put_project(refreshed);
@@ -606,7 +659,10 @@ impl Hub {
                         let path = opened.checkout.path().to_path_buf();
                         let place = match &opened.checkout {
                             ultira_git::Checkout::NewWorktree(..) => format!("new worktree {}", short_home(&path)),
-                            _ => format!("already checked out in {}", short_home(&path)),
+                            _ => match this.agent_in_worktree(&path) {
+                                Some(agent) => format!("already checked out in {} · {} works there, so it wasn't updated to origin", short_home(&path), agent.tool.name()),
+                                None => format!("already checked out in {}", short_home(&path)),
+                            },
                         };
                         let open = ToastAction::new("Reveal", move |_, cx| crate::sandbox::reveal(cx, &path));
                         match ide.and_then(|ide| this.launch_ide(&ide, opened.checkout.path())) {
@@ -710,7 +766,7 @@ impl Hub {
         };
         let asked = self.overview_count(&self.reviewing);
         let mut segmented = ui::segmented()
-            .child(seg("prs-reviewing", format!("Review · {}", self.review_count_label()), PrTab::Reviewing, format!("Need your review · {asked} asked for it in all"), "1"))
+            .child(seg("prs-reviewing", format!("Review · {}", self.review_count_label()), PrTab::Reviewing, format!("Needs your review · {asked} asked for it in all"), "1"))
             .child(seg("prs-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine, "Opened by you".into(), "2"));
         if let Some(key) = &ticket {
             segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket, "Linked to this ticket".into(), "3"));
@@ -778,7 +834,7 @@ impl Hub {
             ));
 
         let title = match tab {
-            PrTab::Reviewing => "Asking for your review".to_string(),
+            PrTab::Reviewing => "Needs your review".to_string(),
             PrTab::Mine => "Opened by you".to_string(),
             PrTab::Ticket => format!("Linked to {}", ticket.clone().unwrap_or_default()),
         };
@@ -1061,9 +1117,9 @@ impl Hub {
                     .gap_2()
                     .flex_wrap()
                     .child(act(ui::outline_button("preview-checkout", Some(IconName::GitBranch), "Check out"), Hub::checkout_pr, cx).tooltip_key(
-                        match self.pr_project(pr) {
-                            Some(i) => format!("Check the branch out in a worktree next to {} and open it in the IDE", self.projects[i].name),
-                            None => checkout_blocker(pr),
+                        match self.checkout_target(pr) {
+                            Ok((i, _)) => format!("Check the branch out in a worktree next to {} and open it in the IDE", self.projects[i].name),
+                            Err(why) => why,
                         },
                         "C",
                     ))
@@ -1115,10 +1171,7 @@ impl Hub {
     fn pr_menu(&self, pr: &PullRequest, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let hub = cx.entity().downgrade();
         let pr = pr.clone();
-        let checkout = match (self.pr_project(&pr), &pr.source_branch) {
-            (Some(_), Some(_)) => Ok(()),
-            _ => Err(checkout_blocker(&pr)),
-        };
+        let checkout = self.checkout_target(&pr).map(|_| ());
         let branch = pr.source_branch.as_ref().map(|_| ()).ok_or_else(|| "branch unknown".to_string());
         let approve = self.can_approve(&pr).map_err(str::to_string);
         let merge = if pr.standing() == Standing::Ready { Ok(()) } else { Err(standing_note(&pr, &self.me_names()).to_lowercase()) };
@@ -1314,6 +1367,7 @@ fn build_icon(state: BuildState) -> (IconName, u32) {
 fn checkout_blocker(pr: &PullRequest) -> String {
     match pr.source_branch {
         None => format!("{} didn't say which branch it is from", pr.provider.label()),
+        Some(_) if pr.from_fork => "its branch is in a fork, not on origin".to_string(),
         Some(_) => format!("{} isn't cloned in your projects folders", pr.repo),
     }
 }
@@ -1467,6 +1521,7 @@ mod tests {
             head: None,
             checks: Vec::new(),
             open_tasks: Vec::new(),
+            from_fork: false,
         }
     }
 

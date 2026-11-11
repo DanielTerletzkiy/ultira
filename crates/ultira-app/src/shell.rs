@@ -125,7 +125,7 @@ impl Hub {
                 out.push(ui::section_label("Filters").into_any_element());
                 let mut tabs = vec![
                     (PrTab::Reviewing, IconName::Eye, "Needs your review".to_string(), self.review_count()),
-                    (PrTab::Mine, IconName::User, "Opened by me".to_string(), self.overview_known(&self.mine).then_some(self.mine.pull_requests.len())),
+                    (PrTab::Mine, IconName::User, "Opened by you".to_string(), self.overview_known(&self.mine).then_some(self.mine.pull_requests.len())),
                 ];
                 if let Some(key) = self.pr_ticket() {
                     let count = self.prs_for_ticket(&key).pull_requests.len();
@@ -459,9 +459,9 @@ fn needs_row(id: impl Into<ElementId>, icon: IconName, hex: u32, text: String, w
 fn pr_needs_row(id: &str, icon: IconName, hex: u32, pr: &PullRequest, why: String, cx: &mut Context<Hub>) -> AnyElement {
     let key = pr_key(pr);
     let text = if key.is_some() { with_key(key, pr.title.clone()) } else { format!("#{} {}", pr.number, pr.title) };
-    let target = pr.clone();
+    let target = pr.identity();
     needs_row(SharedString::from(format!("{id}-{}", pr.identity())), icon, hex, text, why)
-        .on_click(cx.listener(move |this, _, _, cx| this.open_pr(&target, cx)))
+        .on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
         .into_any_element()
 }
 

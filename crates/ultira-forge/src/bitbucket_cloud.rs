@@ -11,13 +11,13 @@ use crate::{Build, BuildState, Check, Comment, NewPullRequest, PrState, Provider
 
 const API: &str = "https://api.bitbucket.org/2.0";
 const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,values.author.links.avatar.href,\
-values.source.branch.name,values.source.commit.hash,values.destination.branch.name,values.destination.repository.full_name,\
+values.source.branch.name,values.source.commit.hash,values.source.repository.full_name,values.destination.branch.name,values.destination.repository.full_name,\
 values.links.html.href,values.updated_on,values.comment_count,values.participants.role,\
 values.participants.approved,values.participants.state,values.participants.user.display_name,\
 values.participants.user.links.avatar.href";
 
 /// The same fields for a single pull request (no `values.` prefix).
-const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,author.links.avatar.href,source.branch.name,source.commit.hash,destination.branch.name,\
+const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,author.links.avatar.href,source.branch.name,source.commit.hash,source.repository.full_name,destination.branch.name,\
 destination.repository.full_name,links.html.href,updated_on,comment_count,participants.role,participants.approved,\
 participants.state,participants.user.display_name,participants.user.links.avatar.href";
 
@@ -107,6 +107,7 @@ impl BitbucketCloud {
             pr.source_branch = full.source_branch.or(pr.source_branch.take());
             pr.target_branch = full.target_branch.or(pr.target_branch.take());
             pr.head = full.head.or(pr.head.take());
+            pr.from_fork = full.from_fork;
         }
         let tasks = self.get(&format!("{base}/tasks?pagelen=100&fields=values.state,values.content.raw"))?;
         let tasks: Vec<&Value> = tasks["values"].as_array().into_iter().flatten().collect();
@@ -158,7 +159,12 @@ impl BitbucketCloud {
         http::post(&self.agent, &format!("{}/approve", pr_api(pr)), &self.auth, &serde_json::json!({})).map(|_| ())
     }
 
-    pub fn merge(&self, pr: &PullRequest) -> Result<()> {
+    /// Merges only while the head is still `head`; the API itself takes no expected commit.
+    pub fn merge(&self, pr: &PullRequest, head: &str) -> Result<()> {
+        let now = self.get(&format!("{}?fields=source.commit.hash", pr_api(pr)))?;
+        if !crate::same_commit(now["source"]["commit"]["hash"].as_str().unwrap_or_default(), head) {
+            return Err(crate::head_moved());
+        }
         http::post(&self.agent, &format!("{}/merge", pr_api(pr)), &self.auth, &serde_json::json!({})).map(|_| ())
     }
 
@@ -242,6 +248,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         head: v["source"]["commit"]["hash"].as_str().map(str::to_string),
         checks: Vec::new(),
         open_tasks: Vec::new(),
+        from_fork: v["source"]["repository"]["full_name"].as_str().is_some_and(|source| Some(source) != v["destination"]["repository"]["full_name"].as_str()),
     })
 }
 

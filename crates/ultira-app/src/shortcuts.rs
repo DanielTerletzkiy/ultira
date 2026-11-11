@@ -12,7 +12,8 @@ use gpui_kit::*;
 use ultira_atlassian::IssueSummary;
 
 use crate::hub::{Hub, ProjectFilter, View};
-use crate::pulls::PrTab;
+use crate::agents::AgentFilter;
+use crate::pulls::{PrFilter, PrTab};
 use crate::theme::{BORDER, CARD, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui;
 
@@ -113,7 +114,7 @@ fn table() -> Vec<Shortcut> {
         s!("enter", "⏎", OpenSelected, Scope::Pages(LISTS), "Open the selected row"),
         s!("enter", "⏎", SwitchBranch, Scope::Pages(&["project"]), "Switch to the selected branch (no IDE)"),
         s!("o", "O", OpenInIde, Scope::Pages(&["projects", "project"]), "Open in the preferred IDE"),
-        s!("1", "1", TabReview, Scope::Pages(&["pulls"]), "Waiting for your review"),
+        s!("1", "1", TabReview, Scope::Pages(&["pulls"]), "Needs your review"),
         s!("2", "2", TabMine, Scope::Pages(&["pulls"]), "Opened by you"),
         s!("3", "3", TabTicket, Scope::Pages(&["pulls"]), "Linked to the pinned (or open) ticket"),
         s!("f", "F", NextFilter, Scope::Pages(&["pulls"]), "Next quick filter"),
@@ -245,7 +246,7 @@ impl Hub {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| {
-                let url = if this.view == View::PullRequests { this.pr_target().map(|pr| pr.url) } else { this.current_issue().map(|i| i.url.clone()) };
+                let url = if this.view == View::PullRequests { this.pr_target(cx).map(|pr| pr.url) } else { this.current_issue().map(|i| i.url.clone()) };
                 if let Some(url) = url {
                     crate::sandbox::open_url(cx, &url);
                 }
@@ -279,7 +280,7 @@ impl Hub {
 
     /// Runs a PR action on the previewed PR, else the one under the cursor.
     fn on_pr_target(&mut self, run: fn(&mut Hub, &ultira_forge::PullRequest, &mut Context<Hub>), cx: &mut Context<Self>) {
-        if let Some(pr) = self.pr_target() {
+        if let Some(pr) = self.pr_target(cx) {
             run(self, &pr, cx);
         }
     }
@@ -356,6 +357,10 @@ impl Hub {
             self.clear_search(&input, window, cx);
         } else if self.view == View::Projects && self.project_filter != ProjectFilter::All {
             self.set_project_filter(ProjectFilter::All, cx);
+        } else if self.view == View::PullRequests && self.pr_filter != PrFilter::All {
+            self.pr_filter = PrFilter::All;
+        } else if self.view == View::Agents && self.agents_page.filter != AgentFilter::All {
+            self.agents_page.filter = AgentFilter::All;
         }
         cx.notify();
     }
@@ -516,6 +521,9 @@ impl Hub {
                     v_flex()
                         .id("shortcuts")
                         .w(px(520.))
+                        // Long pages (Pull requests) list more keys than a small window is tall:
+                        // title and footer stay, the lists scroll.
+                        .max_h(relative(0.94))
                         .p_5()
                         .gap_5()
                         .rounded(px(14.))
@@ -524,8 +532,16 @@ impl Hub {
                         .border_color(c(BORDER))
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(h_flex().child(div().flex_1().text_size(px(20.)).font_bold().child("Keyboard shortcuts")).child(ui::kbd("Esc")))
-                        .when(!here.is_empty(), |el| el.child(section("On this page", here)))
-                        .child(section("Everywhere", everywhere))
+                        .child(
+                            v_flex()
+                                .id("shortcuts-lists")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .gap_5()
+                                .when(!here.is_empty(), |el| el.child(section("On this page", here)))
+                                .child(section("Everywhere", everywhere)),
+                        )
                         .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child("Single keys pause while you type in a field. In a search, Enter goes to the results.")),
                 )
                 .into_any_element(),

@@ -33,6 +33,7 @@ impl Hub {
         jira.set_dormant_days(self.config.dormant_days);
         self.jira = Some(jira.clone());
         self.me = None;
+        self.mentions_known = false;
         self.jira_error = None;
         let context_key = self.config.context_issue.clone();
         let site = config.site.trim_start_matches("https://").to_string();
@@ -116,8 +117,9 @@ impl Hub {
 
     pub(crate) fn select_issue(&mut self, key: String, cx: &mut Context<Self>) {
         let Some(jira) = self.jira.clone() else { return };
-        if self.selected_issue.as_deref() != Some(key.as_str()) {
-            // The Server tab lists what Jira links to the open ticket: never the previous one's.
+        // The Server tab lists what Jira links to the open ticket: never the previous one's. The
+        // list cursor (j/k) moves `selected_issue` without loading, so compare the loaded ticket.
+        if self.current_issue().is_none_or(|i| i.summary.key != key) {
             self.remote_branches.clear();
             self.commits.clear();
         }

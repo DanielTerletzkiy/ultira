@@ -78,8 +78,8 @@ impl Hub {
             .child(ui::card_header("Pull requests", if looking && prs.is_empty() { String::new() } else { prs.len().to_string() }))
             .when(prs.is_empty(), |el| el.child(div().px_5().pb_4().child(ui::faint(if looking { "Looking for pull requests…" } else { "None linked yet" }))))
             .children(prs.iter().enumerate().map(|(i, pr)| {
-                let target = pr.clone();
-                compact_pr(i, pr, &me).on_click(cx.listener(move |this, _, _, cx| this.open_pr(&target, cx)))
+                let target = pr.identity();
+                compact_pr(i, pr, &me).on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
             }));
 
         let agents = self.render_agents_panel("ticket-agent", self.agents_for_ticket(&s.key), true, cx);

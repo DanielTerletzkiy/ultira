@@ -16,7 +16,7 @@ use crate::ui;
 
 pub struct BranchDialog {
     start: TicketStart,
-    picker: ProjectPicker,
+    pub(crate) picker: ProjectPicker,
     name: Entity<InputState>,
     _name_changes: Subscription,
 }

@@ -554,6 +554,7 @@ mod tests {
             head: None,
             checks: Vec::new(),
             open_tasks: Vec::new(),
+            from_fork: false,
         };
         let mut approved = base.clone();
         approved.reviewers[0].review = Review::Approved;
@@ -588,6 +589,7 @@ mod tests {
             head: Some("aaa111".into()),
             checks: Vec::new(),
             open_tasks: Vec::new(),
+            from_fork: false,
         };
         let mut reviewed = Reviewed::default();
         reviewed.observe([&pr].into_iter(), &me, t(0));

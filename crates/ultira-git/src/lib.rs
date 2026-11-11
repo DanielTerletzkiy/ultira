@@ -39,6 +39,9 @@ pub struct BranchInfo {
     /// It tracks (or tracked) a remote branch, i.e. it was pushed at some point. A merged branch
     /// that was never pushed is usually just new (no commits of its own yet), not finished.
     pub has_upstream: bool,
+    /// Never pushed, and it has commits no remote branch has: they are only on this machine.
+    /// Only worked out while there is a remote.
+    pub local_only: bool,
     /// Commits the upstream lacks / has that the branch lacks (0 without upstream).
     pub ahead: u32,
     pub behind: u32,
@@ -103,11 +106,11 @@ impl RepoStatus {
     }
 
     /// Whether `branch` has commits no remote has, as of the last fetch: it's ahead of its
-    /// upstream, or it was never pushed and has commits the default branch lacks. Without a
-    /// remote there is nowhere to push to.
+    /// upstream, or it was never pushed and has commits no remote branch has. Without a remote
+    /// there is nowhere to push to.
     pub fn has_unpushed(&self, branch: &str) -> bool {
         let Some(info) = self.branch_info.get(branch).filter(|_| self.remote_url.is_some()) else { return false };
-        if info.has_upstream { info.ahead > 0 } else { !info.merged && self.default_branch.as_deref() != Some(branch) }
+        if info.has_upstream { info.ahead > 0 } else { info.local_only }
     }
 
     /// The worktree `branch` is checked out in. One whose folder was deleted by hand holds
@@ -332,14 +335,23 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         let Some(name) = parts.next().filter(|n| !n.is_empty()) else { continue };
         let track = parts.next().unwrap_or_default();
         let count = |word: &str| track.split_once(word).and_then(|(_, rest)| rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0);
-        let info = BranchInfo {
+        let mut info = BranchInfo {
             merged: merged.contains(name) && status.default_branch.as_deref() != Some(name),
             upstream_gone: track.contains("gone"),
             ahead: count("ahead"),
             behind: count("behind"),
             last_commit: parts.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0),
             has_upstream: parts.next().is_some_and(|u| !u.trim().is_empty()),
+            local_only: false,
         };
+        // Not merged into the local default isn't enough: a new branch starts at `origin/main`
+        // while the local `main` is behind, with nothing of its own. When git can't tell, it
+        // counts as unpushed, to stay on the safe side.
+        info.local_only = status.remote_url.is_some()
+            && !info.has_upstream
+            && !info.merged
+            && status.default_branch.as_deref() != Some(name)
+            && !git(repo, &["rev-list", "--max-count=1", &format!("refs/heads/{name}"), "--not", "--remotes"]).is_ok_and(|out| out.trim().is_empty());
         status.branches.push(name.to_string());
         status.branch_info.insert(name.to_string(), info);
     }
@@ -607,16 +619,18 @@ pub fn agent_worktree(repo: &Path, branch: &str, base: Option<&str>) -> Result<O
 /// local branch tracks it, and it opens wherever it is checked out already, else in a new
 /// worktree. Like [`agent_worktree`] it never switches the main checkout: your own work stays put.
 /// An earlier review checkout is fast-forwarded to what was pushed since, so you never review
-/// stale code; one with commits of its own, or changes in the way, is left as it is.
-pub fn review_worktree(repo: &Path, branch: &str) -> Result<Opened> {
+/// stale code; one with commits of its own, changes or ignored files in the way, or an agent
+/// working in it (`held`: the folders agents work in) is left as it is.
+pub fn review_worktree(repo: &Path, branch: &str, held: &[PathBuf]) -> Result<Opened> {
     let tracking = format!("refs/remotes/origin/{branch}");
     git_within(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:{tracking}")], Duration::from_secs(30))?;
     if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_err() {
         git(repo, &["branch", "--quiet", "--track", branch, &format!("origin/{branch}")])?;
     }
     let opened = checkout_branch(repo, branch, Switching::Never, None)?;
-    if opened.checkout.path() != repo {
-        let _ = git(opened.checkout.path(), &["merge", "--ff-only", "--quiet", &tracking]);
+    let path = opened.checkout.path();
+    if path != repo && !held.iter().any(|cwd| cwd.starts_with(path)) {
+        let _ = git(path, &["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", &tracking]);
     }
     Ok(opened)
 }
@@ -718,11 +732,20 @@ pub fn fetch(repo: &Path) -> Result<()> {
 }
 
 /// Fetches, then fast-forwards the main checkout's branch to its upstream: never a merge commit
-/// or a rebase, and git refuses rather than touch local changes. Returns how many commits came in.
+/// or a rebase, and git refuses rather than touch local changes or overwrite ignored files the
+/// upstream now tracks (`.env`, local config). Returns how many commits came in.
 pub fn pull(repo: &Path) -> Result<u32> {
     fetch(repo)?;
     let before = git(repo, &["rev-parse", "HEAD"])?;
-    git(repo, &["merge", "--ff-only", "--quiet", "@{upstream}"])?;
+    // English messages, to tell that refusal apart.
+    if let Err(err) = git_env(repo, &["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "@{upstream}"], &[("LC_ALL", "C")]) {
+        let message = err.to_string();
+        let files: Vec<&str> = message.lines().filter(|l| l.starts_with('\t')).map(str::trim).collect();
+        if message.contains("would be overwritten by merge") && !files.is_empty() {
+            bail!("the upstream now tracks files you have untracked or ignored here: {}", files.join(", "));
+        }
+        return Err(err);
+    }
     let count = git(repo, &["rev-list", "--count", &format!("{}..HEAD", before.trim())])?;
     Ok(count.trim().parse().unwrap_or(0))
 }
@@ -858,24 +881,29 @@ mod tests {
         commit(&other, "PAY-305 local dates");
         sh(&other, &["push", "-q", "origin", "PAY-305-tz"]);
 
-        let opened = review_worktree(&repo, "PAY-305-tz").unwrap();
+        let opened = review_worktree(&repo, "PAY-305-tz", &[]).unwrap();
         assert!(matches!(opened.checkout, Checkout::NewWorktree(..)), "{opened:?}");
         assert_eq!(opened.created, None, "the pushed branch, not a new one from main");
         assert_eq!(head_branch(&repo).as_deref(), Some("main"), "main checkout untouched");
         assert_eq!(upstream(&repo, "PAY-305-tz").as_deref(), Some("origin/PAY-305-tz"));
         let log = git(opened.checkout.path(), &["log", "-1", "--format=%s"]).unwrap();
         assert_eq!(log.trim(), "PAY-305 local dates");
-        assert!(matches!(review_worktree(&repo, "PAY-305-tz").unwrap().checkout, Checkout::AlreadyThere(p) if p == opened.checkout.path()));
+        assert!(matches!(review_worktree(&repo, "PAY-305-tz", &[]).unwrap().checkout, Checkout::AlreadyThere(p) if p == opened.checkout.path()));
 
         commit(&other, "PAY-305 DST test");
         sh(&other, &["push", "-q", "origin", "PAY-305-tz"]);
-        review_worktree(&repo, "PAY-305-tz").unwrap();
+        review_worktree(&repo, "PAY-305-tz", &[]).unwrap();
         let log = git(opened.checkout.path(), &["log", "-1", "--format=%s"]).unwrap();
         assert_eq!(log.trim(), "PAY-305 DST test", "a second look sees what was pushed since");
+        commit(&other, "PAY-305 while an agent works");
+        sh(&other, &["push", "-q", "origin", "PAY-305-tz"]);
+        review_worktree(&repo, "PAY-305-tz", &[opened.checkout.path().join("src")]).unwrap();
+        let log = git(opened.checkout.path(), &["log", "-1", "--format=%s"]).unwrap();
+        assert_eq!(log.trim(), "PAY-305 DST test", "an agent works there: its files don't change under it");
         commit(opened.checkout.path(), "my local fixup");
         commit(&other, "PAY-305 more");
         sh(&other, &["push", "-q", "origin", "PAY-305-tz"]);
-        review_worktree(&repo, "PAY-305-tz").unwrap();
+        review_worktree(&repo, "PAY-305-tz", &[]).unwrap();
         let log = git(opened.checkout.path(), &["log", "-1", "--format=%s"]).unwrap();
         assert_eq!(log.trim(), "my local fixup", "diverged: your commit stays, nothing is merged");
     }
@@ -1274,12 +1302,36 @@ mod tests {
         sh(&other, &["push", "-q", "origin", "main"]);
         fetch(&repo).unwrap();
         assert_eq!(status(&repo).unwrap().behind, 2);
+        sh(&repo, &["branch", "-q", "--no-track", "PAY-330", "origin/main"]);
+        assert!(!status(&repo).unwrap().has_unpushed("PAY-330"), "starts at origin/main: nothing of its own, though main is behind");
         assert_eq!(pull(&repo).unwrap(), 2);
         assert_eq!(pull(&repo).unwrap(), 0, "up to date");
         commit(&repo, "ours");
         commit(&other, "theirs 3");
         sh(&other, &["push", "-q", "origin", "main"]);
         assert!(pull(&repo).is_err(), "diverged: no merge commit");
+    }
+
+    #[test]
+    fn pull_never_overwrites_ignored_files() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["clone", "-q", "--bare", repo.to_str().unwrap(), origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["fetch", "-q", "origin"]);
+        sh(&repo, &["branch", "-q", "--set-upstream-to", "origin/main"]);
+        exclude(&repo, ".env").unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=mine\n").unwrap();
+        let other = tmp.path().join("other");
+        sh(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        std::fs::write(other.join(".env"), "SECRET=template\n").unwrap();
+        sh(&other, &["add", ".env"]);
+        commit(&other, "track .env by mistake");
+        sh(&other, &["push", "-q", "origin", "main"]);
+
+        let err = pull(&repo).unwrap_err().to_string();
+        assert!(err.contains(".env"), "{err}");
+        assert_eq!(std::fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=mine\n");
     }
 
     #[test]

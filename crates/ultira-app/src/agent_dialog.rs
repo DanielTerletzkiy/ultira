@@ -10,6 +10,7 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_agents::{Agent, Start, Started, Target, Terminal, Tool};
+use ultira_atlassian::{Issue, IssueSummary};
 use ultira_git::{Plan, Switching};
 
 use crate::brief;
@@ -21,7 +22,10 @@ use crate::ui;
 
 pub struct AgentDialog {
     start: TicketStart,
-    picker: ProjectPicker,
+    /// The ticket as the dialog opened on it, for the brief: the open ticket may change meanwhile
+    /// (a notification clicked).
+    issue: Issue,
+    pub(crate) picker: ProjectPicker,
     target: Target,
     prompt: Entity<TextareaState>,
     pub(crate) busy: bool,
@@ -39,12 +43,14 @@ impl Hub {
         let ticket = issue.summary.clone();
         // Preselect the project that already has a branch for the ticket, else the likeliest one.
         let project = self.ticket_projects(&ticket.key, "").first().copied();
-        let branch = project.map(|i| self.agent_branch(i, &ticket.key).0).unwrap_or_default();
+        let branch = project.map(|i| self.agent_branch(i, &ticket).0).unwrap_or_default();
         let prompt = brief::prompt(issue, &branch);
         let picker = ProjectPicker::new(&ticket.key, project, window, cx);
+        let issue = issue.clone();
         let start = self.ticket_start(ticket, agent_start, cx);
         self.agent_dialog = Some(AgentDialog {
             start,
+            issue,
             picker,
             target: Target::from_id(&self.config.agents.launch),
             prompt: cx.new(|cx| TextareaState::new(window, cx).rows(4).default_value(prompt)),
@@ -58,7 +64,8 @@ impl Hub {
     /// busy branch: the ticket's newest branch no agent works in; when agents occupy them all,
     /// `<newest>-2` starting there (two agents in one checkout would edit the same files);
     /// without any, a new branch named after the ticket.
-    fn agent_branch(&self, project: usize, key: &str) -> (String, Option<String>) {
+    fn agent_branch(&self, project: usize, issue: &IssueSummary) -> (String, Option<String>) {
+        let key = issue.key.as_str();
         let status = self.projects[project].status.as_ref();
         let ticket: Vec<&String> = status.iter().flat_map(|s| &s.branches).filter(|b| ultira_git::branch_mentions(b, key)).collect();
         if let Some(free) = ticket.iter().find(|b| self.agent_on_branch(project, b).is_none()) {
@@ -73,8 +80,7 @@ impl Hub {
             }
             return (format!("{stem}-{n}"), Some((*busy).clone()));
         }
-        let summary = self.current_issue().map(|i| i.summary.summary.clone()).unwrap_or_default();
-        (crate::projects::branch_name(key, &summary), None)
+        (crate::projects::branch_name(key, &issue.summary), None)
     }
 
     /// A live agent in the checkout of `branch`: its worktree, or the main checkout.
@@ -91,17 +97,18 @@ impl Hub {
 
     fn start_agent(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.agent_dialog.as_ref() else { return };
-        let (Some(project), Some(issue)) = (dialog.picker.project, self.current_issue()) else { return };
+        let Some(project) = dialog.picker.project else { return };
+        let issue = &dialog.issue;
         let key = dialog.start.ticket.key.clone();
         let (ticket, change) = (dialog.start.ticket.clone(), self.start_change(&dialog.start));
         let p = &self.projects[project];
         let repo_path = p.path.clone();
-        let (branch, from) = self.agent_branch(project, &key);
+        let (branch, from) = self.agent_branch(project, &ticket);
         let base = p.status.as_ref().and_then(|s| s.default_branch.clone());
         let prs = self.prs_for_ticket(&key).pull_requests;
         let md = brief::ticket_brief(issue, &prs.iter().collect::<Vec<_>>(), Some(&brief::Where { branch: &branch, base: base.as_deref(), repo: &p.name }));
         let prompt = dialog.prompt.read(cx).value().trim().to_string();
-        let name = format!("{key} {}", issue.summary.summary);
+        let name = format!("{key} {}", ticket.summary);
         let target = dialog.target;
         let terminal = Terminal::from_id(&self.config.agents.terminal);
         if let Some(d) = self.agent_dialog.as_mut() {
@@ -183,9 +190,10 @@ impl Hub {
     pub(crate) fn render_agent_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.agent_dialog.as_ref()?;
         let key = dialog.start.ticket.key.clone();
+        let ticket = &dialog.start.ticket;
         let selected = dialog.picker.project;
         let row = |i: usize| {
-            let (branch, from) = self.agent_branch(i, &key);
+            let (branch, from) = self.agent_branch(i, ticket);
             let status = self.projects[i].status.as_ref();
             // As `agent_worktree` will do it: never switching the main checkout.
             let plan = status.map(|s| s.checkout_plan(&branch, Switching::Never));
@@ -208,7 +216,7 @@ impl Hub {
         let picker = self.render_project_picker("agent-project", &dialog.picker, 6, row, pick, cx);
         let occupied = selected.and_then(|i| {
             let (agent, busy) = self.agent_on_ticket(i, &key)?;
-            Some(self.render_occupied(agent, &busy, &self.agent_branch(i, &key).0, cx))
+            Some(self.render_occupied(agent, &busy, &self.agent_branch(i, ticket).0, cx))
         });
         let options = self.render_start_options("agent-option", &dialog.start, agent_start, cx);
         let target = dialog.target;
