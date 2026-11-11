@@ -16,6 +16,7 @@ use crate::dialog::PrDialog;
 use crate::pulls::{ForgeStatus, PrTab};
 use crate::scan::{self, Project};
 use crate::settings::{SettingsForm, SettingsSection};
+use crate::toast::{ToastAction, ToastKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -151,6 +152,7 @@ pub struct Hub {
     pub(crate) forges_checked: bool,
     pub(crate) pr_dialog: Option<PrDialog>,
     pub(crate) agent_dialog: Option<crate::agent_dialog::AgentDialog>,
+    pub(crate) branch_dialog: Option<crate::branch_dialog::BranchDialog>,
     /// What the last background check saw; notifications report the difference.
     pub(crate) watch: Option<crate::watch::Snapshot>,
     pub(crate) git_watch: Option<crate::gitwatch::GitWatch>,
@@ -282,6 +284,7 @@ impl Hub {
             forges_checked: false,
             pr_dialog: None,
             agent_dialog: None,
+            branch_dialog: None,
             watch: None,
             last_full: None,
             git_watch: None,
@@ -485,7 +488,18 @@ impl Hub {
         cx.notify();
     }
 
+    /// Pins `issue` (or unpins); replacing another pinned ticket says so, with Undo.
     pub(crate) fn set_context(&mut self, issue: Option<IssueSummary>, cx: &mut Context<Self>) {
+        let replaced = self.context.clone().filter(|old| issue.as_ref().is_some_and(|new| new.key != old.key));
+        let new_key = issue.as_ref().map(|i| i.key.clone()).unwrap_or_default();
+        self.pin(issue, cx);
+        if let Some(old) = replaced {
+            let text = format!("Working on {new_key} now, instead of {}", old.key);
+            self.toast(ToastKind::Info, text, Some(ToastAction::new("Undo", move |this, cx| this.pin(Some(old.clone()), cx))));
+        }
+    }
+
+    fn pin(&mut self, issue: Option<IssueSummary>, cx: &mut Context<Self>) {
         self.config.context_issue = issue.as_ref().map(|i| i.key.clone());
         self.save_config();
         // No footer message: the Working-on card shows the change, a third copy is only noise.

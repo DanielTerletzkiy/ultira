@@ -226,7 +226,7 @@ NAME` fires one now.
 - **Jira Cloud v3**: `myself`, `search/jql` (POST and GET, `fields`, `maxResults`, `nextPageToken`;
   the old `/search` answers 410 like Jira Cloud), `issue/{key}` (`fields=`, records issueHistory),
   `transitions` (GET/POST, workflow-aware, 400 for a transition that isn't available), `comment`
-  (GET/POST ADF, Sam autowatches), `project/search` (`status=archived&status=deleted`,
+  (GET/POST ADF, Sam autowatches), `assignee` (PUT, `accountId` or `null`), `project/search` (`status=archived&status=deleted`,
   `expand=insight` with `lastIssueUpdateTime`, paged `isLast`), `project/{key}`, `user`,
   `serverInfo`, and the development panel `rest/dev-status/latest/issue/detail` (`bitbucket` has
   data, `stash` and `GitHub` are empty). JQL: `AND`/`OR`/`NOT`/parentheses, `= != ~ !~ < > <= >=

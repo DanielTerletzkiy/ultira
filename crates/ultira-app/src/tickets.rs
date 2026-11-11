@@ -452,7 +452,9 @@ impl Hub {
                         if pinned {
                             ui::outline_button("pin", Some(IconName::Check), "Working on it").tooltip_key("Stop working on it (Jira isn't changed)", "W").on_click(on_click)
                         } else {
-                            ui::accent_button("pin", Some(IconName::Crosshair), "Work on this").tooltip_key(format!("Pin it as the ticket you're on. {}", crate::home::PIN_HINT), "W").on_click(on_click)
+                            let instead = self.context.as_ref().map(|c| format!(", instead of {}", c.key)).unwrap_or_default();
+                            let tip = format!("Pin it as the ticket you're on{instead}. {}", crate::home::PIN_HINT);
+                            ui::accent_button("pin", Some(IconName::Crosshair), "Work on this").tooltip_key(tip, "W").on_click(on_click)
                         }
                     }),
             );

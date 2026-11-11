@@ -45,6 +45,14 @@ impl Project {
     pub fn has_branch_for(&self, issue_key: &str) -> bool {
         self.status.as_ref().is_some_and(|s| s.branches.iter().any(|b| ultira_git::branch_mentions(b, issue_key)))
     }
+
+    /// Branches for other tickets of the same Jira space (`PAY-311` for `PAY-330`): where the
+    /// space's code usually lives.
+    pub fn space_branches(&self, issue_key: &str) -> usize {
+        let Some((space, _)) = issue_key.split_once('-') else { return 0 };
+        let of_space = |b: &&String| ultira_git::issue_key(b).is_some_and(|k| k.split_once('-').is_some_and(|(s, _)| s == space));
+        self.status.as_ref().map_or(0, |s| s.branches.iter().filter(of_space).count())
+    }
 }
 
 /// Folders scanned by default: `~/Projects`, JetBrains' `~/*Projects` and the usual `~/code`-style roots.

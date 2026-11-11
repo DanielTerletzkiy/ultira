@@ -9,7 +9,7 @@ use ultira_agents::State;
 use ultira_forge::{PrState, PullRequest, RepoRef, same_repo};
 use ultira_git::{NewWorktreeReason, Plan, RepoStatus};
 
-use crate::hub::{BranchTab, Hub, View};
+use crate::hub::{BranchTab, Hub};
 use crate::theme::{self, BLUE, BORDER, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::tickets::ago;
 use crate::toast::ToastKind;
@@ -97,10 +97,11 @@ impl Hub {
                 .pb_4()
                 .gap_3()
                 .child(ui::faint("No local branch yet. Pick a project and create one for this ticket."))
-                .child(
-                    ui::outline_button("go-projects", Some(IconName::GitBranchPlus), "Create a branch")
-                        .on_click(cx.listener(|this, _, _, cx| this.set_view(View::Projects, cx))),
-                )
+                .child(ui::outline_button("create-ticket-branch", Some(IconName::GitBranchPlus), "Create a branch").on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(ticket) = this.current_issue().map(|i| i.summary.clone()) {
+                        this.open_branch_dialog(ticket, None, window, cx);
+                    }
+                })))
                 .into_any_element();
         }
         v_flex()

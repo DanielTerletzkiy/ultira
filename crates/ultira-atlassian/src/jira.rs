@@ -211,6 +211,16 @@ impl Jira {
         read(response)
     }
 
+    fn put(&self, path: &str, body: &Value) -> Result<Value> {
+        let response = self
+            .agent
+            .put(format!("{}{path}", self.api))
+            .header("Authorization", &self.auth)
+            .header("Accept", "application/json")
+            .send_json(body)?;
+        read(response)
+    }
+
     pub fn myself(&self) -> Result<User> {
         user(&self.get("/rest/api/3/myself")?).context("unexpected /myself response")
     }
@@ -300,6 +310,12 @@ impl Jira {
 
     pub fn transition(&self, key: &str, transition_id: &str) -> Result<()> {
         self.post(&format!("/rest/api/3/issue/{key}/transitions"), &json!({ "transition": { "id": transition_id } }))?;
+        Ok(())
+    }
+
+    /// Assigns the ticket to `account_id`, or unassigns it.
+    pub fn assign(&self, key: &str, account_id: Option<&str>) -> Result<()> {
+        self.put(&format!("/rest/api/3/issue/{key}/assignee"), &json!({ "accountId": account_id }))?;
         Ok(())
     }
 

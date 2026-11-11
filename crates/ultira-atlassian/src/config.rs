@@ -41,6 +41,28 @@ pub struct Config {
     /// Hide tickets in Jira spaces where nothing changed for this many days (0: only archived).
     #[serde(default = "default_dormant_days")]
     pub dormant_days: u32,
+    /// What else starting work on a ticket (Create branch, Start agent) does, as last ticked.
+    #[serde(default)]
+    pub start: StartPrefs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartPrefs {
+    /// Move a ticket that is still to do to In Progress.
+    #[serde(default = "yes")]
+    pub in_progress: bool,
+    /// Take over a ticket that is someone else's or nobody's.
+    #[serde(default = "yes")]
+    pub assign: bool,
+    /// Open the branch in the project's IDE (Create branch).
+    #[serde(default = "yes")]
+    pub open_ide: bool,
+}
+
+impl Default for StartPrefs {
+    fn default() -> Self {
+        StartPrefs { in_progress: true, assign: true, open_ide: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +138,7 @@ impl Default for Config {
             refresh_secs: default_refresh(),
             agents: AgentPrefs::default(),
             dormant_days: default_dormant_days(),
+            start: StartPrefs::default(),
         }
     }
 }

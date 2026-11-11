@@ -776,6 +776,21 @@ pub fn issue_key(branch: &str) -> Option<String> {
     None
 }
 
+/// Whether git accepts `name` for a new branch (`git check-ref-format --branch`, without
+/// running git): no spaces, control characters, `..`, `@{`, `~^:?*[\`, empty or dot-led
+/// components, or a leading `-`.
+pub fn valid_branch_name(name: &str) -> bool {
+    let bad_char = |c: char| c.is_ascii_control() || c == ' ' || "~^:?*[\\".contains(c);
+    !name.is_empty()
+        && name != "@"
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.chars().any(bad_char)
+        && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
 /// Whether `branch` refers to `issue_key` as a whole key (`ABC-12` doesn't match `ABC-123`).
 pub fn branch_mentions(branch: &str, issue_key: &str) -> bool {
     branch.match_indices(issue_key).any(|(i, _)| {
@@ -842,6 +857,18 @@ mod tests {
         assert!(branch_mentions("feature/ABC-12-x", "ABC-12"));
         assert!(!branch_mentions("ABC-123", "ABC-12"));
         assert!(!branch_mentions("XABC-12", "ABC-12"));
+    }
+
+    #[test]
+    fn branch_names_agree_with_git() {
+        let names = [
+            "PAY-330-refund-api", "feature/PAY-330", "a.b", "fix/x_y-1", "", "-x", "a b", "a..b", "a/.b", "a/b.lock", "a//b", "a/", "a.", "a@{b", "a~1", "a:b", "a?", "a*",
+            "a[b", "a\\b", "a\tb",
+        ];
+        for name in names {
+            let git = Command::new("git").args(["check-ref-format", "--branch", name]).output().unwrap().status.success();
+            assert_eq!(valid_branch_name(name), git, "{name:?}");
+        }
     }
 
     #[test]

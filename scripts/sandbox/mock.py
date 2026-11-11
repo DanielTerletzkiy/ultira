@@ -634,7 +634,7 @@ class Mock:
                 if not space or space["archived"]:
                     raise jira_error(404, f"No project could be found with key '{m.group(1)}'.")
                 return 200, self.project_json(space, insight=True), {}
-            m = re.fullmatch(r"/rest/api/[23]/issue/([^/]+)(/transitions|/comment)?", path)
+            m = re.fullmatch(r"/rest/api/[23]/issue/([^/]+)(/transitions|/comment|/assignee)?", path)
             if m:
                 issue = self.find_issue(m.group(1))
                 sub = m.group(2)
@@ -652,6 +652,9 @@ class Mock:
                     return 200, {"startAt": 0, "maxResults": len(comments), "total": len(comments), "comments": comments}, {}
                 if sub == "/comment" and method == "POST":
                     return 201, self.post_comment(issue, body), {}
+                if sub == "/assignee" and method == "PUT":
+                    self.put_assignee(issue, body)
+                    return 204, None, {}
                 raise jira_error(405, f"Method {method} is not allowed here.")
         raise jira_error(404, "The requested resource could not be found.")
 
@@ -791,6 +794,17 @@ class Mock:
         if not match:
             raise jira_error(400, f"Transition id '{tid}' is not valid for this issue.")
         self.set_status(issue, match[2])
+
+    def put_assignee(self, issue, body):
+        if self.archived(issue):
+            raise jira_error(400, f"{issue['key']} is in an archived space and can't be changed.")
+        account = (body or {}).get("accountId")
+        person = self.person_by_name(account) if account else None
+        if account and not person:
+            raise jira_error(400, errors={"assignee": f"User '{account}' cannot be assigned issues."})
+        issue["assignee"] = person
+        issue["updated"] = now().isoformat()
+        self.touch()
 
     def set_status(self, issue, status):
         issue["status"] = status

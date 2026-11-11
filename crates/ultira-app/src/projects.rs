@@ -19,6 +19,9 @@ use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, TEXT_FAINT, TEXT_MUTED, VIO
 use crate::toast::ToastKind;
 use crate::ui::{self, TooltipText};
 
+/// What runs once a branch is on disk (Create branch's Jira changes).
+pub(crate) type AfterCheckout = Box<dyn FnOnce(&mut Hub, &mut Context<Hub>)>;
+
 /// A switch that would take untracked files along to `branch`, waiting for the user's answer.
 pub(crate) struct ConfirmSwitch {
     project: usize,
@@ -26,6 +29,7 @@ pub(crate) struct ConfirmSwitch {
     untracked: usize,
     /// Open it in the IDE afterwards.
     open: bool,
+    then: Option<AfterCheckout>,
 }
 
 impl Hub {
@@ -50,23 +54,24 @@ impl Hub {
 
     /// Gets `branch` onto disk (switch, existing worktree or new worktree) and opens it in the IDE.
     pub(crate) fn open_branch(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
-        self.get_branch(index, branch, true, cx);
+        self.get_branch(index, branch, true, None, cx);
     }
 
     /// Gets `branch` onto disk like [`Hub::open_branch`], without opening an IDE.
     pub(crate) fn switch_branch(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
-        self.get_branch(index, branch, false, cx);
+        self.get_branch(index, branch, false, None, cx);
     }
 
-    /// A switch that would carry untracked files along to the other branch asks first.
-    fn get_branch(&mut self, index: usize, branch: String, open: bool, cx: &mut Context<Self>) {
+    /// A switch that would carry untracked files along to the other branch asks first. `then`
+    /// runs once the branch is on disk.
+    pub(crate) fn get_branch(&mut self, index: usize, branch: String, open: bool, then: Option<AfterCheckout>, cx: &mut Context<Self>) {
         let Some(status) = self.projects.get(index).and_then(|p| p.status.as_ref()) else { return };
         if let Plan::NewWorktree(NewWorktreeReason::UntrackedFiles(untracked)) = status.checkout_plan(&branch, self.switching(index)) {
-            self.confirm_switch = Some(ConfirmSwitch { project: index, branch, untracked, open });
+            self.confirm_switch = Some(ConfirmSwitch { project: index, branch, untracked, open, then });
             cx.notify();
             return;
         }
-        self.checkout(index, branch, self.switching(index), open, cx);
+        self.checkout(index, branch, self.switching(index), open, then, cx);
     }
 
     /// How far opening a branch may change the project's main checkout.
@@ -74,7 +79,7 @@ impl Hub {
         if self.main_checkout_busy(index) { Switching::Never } else { Switching::IfClean }
     }
 
-    fn checkout(&mut self, index: usize, branch: String, switching: Switching, open: bool, cx: &mut Context<Self>) {
+    fn checkout(&mut self, index: usize, branch: String, switching: Switching, open: bool, then: Option<AfterCheckout>, cx: &mut Context<Self>) {
         let Some(project) = self.projects.get(index) else { return };
         let ide_id = match (open, &project.preferred) {
             (true, None) => return,
@@ -92,7 +97,7 @@ impl Hub {
                 let result = ultira_git::checkout_branch(&repo, &work_branch, switching, None);
                 (result, scan::project(&catalog, &repo))
             },
-            move |this, (result, refreshed), _| {
+            move |this, (result, refreshed), cx| {
                 this.settle_message(&busy);
                 // Described before the refresh: the reason is about the checkout as it was.
                 let result = result.map(|opened| {
@@ -115,6 +120,9 @@ impl Hub {
                                 this.toast(ToastKind::Done, format!("{branch}: {how}{created}{opening}"), None);
                             }
                         }
+                        if let Some(then) = then {
+                            then(this, cx);
+                        }
                     }
                     Err(err) => this.toast(ToastKind::Failed, format!("Couldn't {} {branch}: {err:#}", if open { "open" } else { "check out" }), None),
                 }
@@ -131,7 +139,7 @@ impl Hub {
             Switching::IfClean if carry => Switching::CarryUntracked,
             switching => switching,
         };
-        self.checkout(ask.project, ask.branch, switching, ask.open, cx);
+        self.checkout(ask.project, ask.branch, switching, ask.open, ask.then, cx);
     }
 
     pub(crate) fn render_switch_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -641,6 +649,7 @@ impl Hub {
         };
         // Same plan as the button's action, so the card never promises something else.
         let (place, tip) = self.branch_place(index, &branch, true);
+        let create = existing.is_empty();
         Some(
             ui::card()
                 .flex_shrink_0()
@@ -660,9 +669,12 @@ impl Hub {
                                 .child(ui::faint(format!("{hint} · {place}")).truncate()),
                         )
                         .child(
-                            ui::accent_button("context-branch", Some(if existing.is_empty() { IconName::GitBranchPlus } else { IconName::GitBranch }), label)
-                                .tooltip_text(tip)
-                                .on_click(cx.listener(move |this, _, _, cx| this.open_branch(index, branch.clone(), cx))),
+                            ui::accent_button("context-branch", Some(if create { IconName::GitBranchPlus } else { IconName::GitBranch }), label)
+                                .tooltip_text(if create { format!("Asks for the name first, and can start {} in Jira too\n{tip}", ctx.key) } else { tip })
+                                .on_click(cx.listener(move |this, _, window, cx| match this.context.clone().filter(|_| create) {
+                                    Some(ticket) => this.open_branch_dialog(ticket, Some(index), window, cx),
+                                    None => this.open_branch(index, branch.clone(), cx),
+                                })),
                         ),
                 )
                 .into_any_element(),
