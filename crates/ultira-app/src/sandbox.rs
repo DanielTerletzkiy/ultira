@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
-use ultira_agents::{Start, Started, Target, Terminal};
+use ultira_agents::{Agent, Focused, Start, Started, Target, Terminal};
 
 fn dir() -> Option<PathBuf> {
     std::env::var_os("ULTIRA_SANDBOX").filter(|_| cfg!(feature = "screenshot")).map(PathBuf::from)
@@ -63,6 +63,23 @@ pub(crate) fn start_agent(start: &Start, target: Target, terminal: Terminal) -> 
         return ultira_agents::start(start, target, terminal);
     }
     fake_session(start, target).map(|()| Started::Opened)
+}
+
+/// Brings a terminal agent's tab to the front; in a sandbox, records which session would come up.
+pub(crate) fn focus_agent(agent: &Agent) -> Result<Focused, String> {
+    let pid = agent.pid.map_or("ended".to_string(), |p| format!("pid {p}"));
+    if intercept("terminal-focus", &format!("{} ({pid}) in {}", agent.title(), agent.cwd.display())) {
+        return Ok(Focused::Tab);
+    }
+    ultira_agents::focus(agent)
+}
+
+/// Continues an ended session in a new terminal window.
+pub(crate) fn resume_agent(agent: &Agent, terminal: Terminal) -> Result<Started, String> {
+    if intercept("agent", &format!("{terminal:?} in {}: {}", agent.cwd.display(), agent.resume_command())) {
+        return Ok(Started::Opened);
+    }
+    ultira_agents::resume(agent, terminal)
 }
 
 /// Edits Claude Code's user config in the sandbox's home as the intercepted `claude mcp add`

@@ -23,6 +23,7 @@ pub enum View {
     Projects,
     Tickets,
     PullRequests,
+    Agents,
     Settings,
 }
 
@@ -155,6 +156,7 @@ pub struct Hub {
     pub(crate) agent_sources: Arc<ultira_agents::Agents>,
     pub(crate) agent_watch: Option<crate::agents::AgentWatch>,
     pub(crate) agent_tracking: crate::agents::AgentTracking,
+    pub(crate) agents_page: crate::agents::AgentsPage,
     /// Worktree whose Remove button was clicked once (asks to confirm).
     pub(crate) confirm_remove: Option<crate::cleanup::Armed>,
     /// A switch that would take untracked files along, waiting for an answer.
@@ -278,6 +280,7 @@ impl Hub {
             agent_sources: Arc::new(ultira_agents::Agents::detect()),
             agent_watch: None,
             agent_tracking: Default::default(),
+            agents_page: Default::default(),
             confirm_remove: None,
             confirm_switch: None,
             removals: Default::default(),

@@ -123,6 +123,19 @@ pub fn quick_status(path: &Path) -> Option<(usize, Option<u32>)> {
     Some((dirty, ahead))
 }
 
+/// The uncommitted files of the checkout at `path`, as `git status --short` shows them
+/// (`" M src/a.rs"`, `"?? notes.md"`).
+pub fn changed_files(path: &Path) -> Option<Vec<String>> {
+    let out = git(path, &["status", "--porcelain=v1", "--untracked-files=normal"]).ok()?;
+    Some(out.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
+}
+
+/// Commits on HEAD not pushed to its upstream, newest first (`"a1b2c3d Fix the cap"`); empty
+/// without an upstream.
+pub fn unpushed_commits(path: &Path) -> Vec<String> {
+    git(path, &["log", "--format=%h %s", "@{upstream}..HEAD"]).map(|out| out.lines().map(str::to_string).collect()).unwrap_or_default()
+}
+
 /// Whether `path` is inside a linked worktree (not a repository's main checkout).
 pub fn is_linked_worktree(path: &Path) -> bool {
     let Some(dot_git) = path.ancestors().map(|d| d.join(".git")).find(|g| g.exists()) else { return false };
@@ -775,6 +788,10 @@ mod tests {
         commit(&repo, "two");
         let info = &status(&repo).unwrap().branch_info["ABC-1"];
         assert_eq!((info.ahead, info.behind, info.has_upstream), (2, 0, true));
+        assert_eq!(unpushed_commits(&repo).iter().map(|c| c.split_once(' ').unwrap().1).collect::<Vec<_>>(), ["two", "one"]);
+        assert_eq!(changed_files(&repo).unwrap(), Vec::<String>::new());
+        std::fs::write(repo.join("notes.md"), "x").unwrap();
+        assert_eq!(changed_files(&repo).unwrap(), ["?? notes.md"]);
     }
 
     #[test]

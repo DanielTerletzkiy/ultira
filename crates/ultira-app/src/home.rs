@@ -313,7 +313,8 @@ impl Hub {
                                     }))
                                     .when(pinned, |el| {
                                         el.child(div().id(SharedString::from(format!("home-pinned-{}", issue.key))).tooltip_text("You're working on this").child(ui::dot(theme::accent(), 7.)))
-                                    }),
+                                    })
+                                    .children(self.ticket_agent_mark("home", &issue.key)),
                             ),
                     )
                     .child(

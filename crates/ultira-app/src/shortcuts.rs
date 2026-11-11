@@ -23,6 +23,7 @@ actions!(
         GoTickets,
         GoPulls,
         GoProjects,
+        GoAgents,
         GoSettings,
         SearchEverything,
         FocusPageSearch,
@@ -64,7 +65,7 @@ struct Shortcut {
     scope: Scope,
 }
 
-const LISTS: &[&str] = &["home", "tickets", "pulls", "projects"];
+const LISTS: &[&str] = &["home", "tickets", "pulls", "projects", "agents"];
 /// Lists with a filter box of their own.
 const FILTERED: &[&str] = &["tickets", "pulls", "projects"];
 
@@ -89,6 +90,7 @@ fn table() -> Vec<Shortcut> {
         s!("cmd-2", "⌘2", GoTickets, Scope::Always, "Go to Tickets"),
         s!("cmd-3", "⌘3", GoPulls, Scope::Always, "Go to Pull requests"),
         s!("cmd-4", "⌘4", GoProjects, Scope::Always, "Go to Projects"),
+        s!("cmd-5", "⌘5", GoAgents, Scope::Always, "Go to Agents"),
         s!("cmd-,", "⌘,", GoSettings, Scope::Always, "Open Settings"),
         s!("cmd-k", "⌘K", SearchEverything, Scope::Always, "Search tickets, PRs, projects, branches, agents, actions"),
         s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
@@ -134,6 +136,7 @@ impl Hub {
             View::PullRequests => "pulls",
             View::Projects if self.project_open && self.selected.is_some() => "project",
             View::Projects => "projects",
+            View::Agents => "agents",
             View::Settings => "settings",
         }
     }
@@ -182,7 +185,7 @@ impl Hub {
             View::Tickets => Some(&self.ticket_search),
             View::PullRequests => Some(&self.pr_search),
             View::Projects => Some(&self.project_search),
-            View::Home | View::Settings => None,
+            View::Home | View::Agents | View::Settings => None,
         }
     }
 
@@ -192,6 +195,7 @@ impl Hub {
             .on_action(cx.listener(|this, _: &GoTickets, _, cx| this.go_to(View::Tickets, cx)))
             .on_action(cx.listener(|this, _: &GoPulls, _, cx| this.go_to(View::PullRequests, cx)))
             .on_action(cx.listener(|this, _: &GoProjects, _, cx| this.go_to(View::Projects, cx)))
+            .on_action(cx.listener(|this, _: &GoAgents, _, cx| this.go_to(View::Agents, cx)))
             // The app menu's Settings… (⌘,) gets here even while a dialog is open.
             .on_action(cx.listener(|this, _: &GoSettings, _, cx| {
                 if !this.modal_open {
@@ -267,6 +271,7 @@ impl Hub {
                 self.load_prs(cx);
             }
             "projects" | "project" => self.rescan(cx),
+            "agents" => self.refresh_agents(cx),
             "home" => {
                 if self.jira.is_some() {
                     self.load_issues(cx);
@@ -332,6 +337,7 @@ impl Hub {
             View::Home => self.home_cursor().is_some(),
             View::Tickets => self.ticket_cursor(cx).is_some(),
             View::PullRequests => self.pr_cursor.as_ref().is_some_and(|c| self.shown_prs(cx).iter().any(|p| &p.identity() == c)),
+            View::Agents => self.agent_cursor().is_some(),
             View::Projects | View::Settings => true,
         };
         if !shown {
@@ -374,6 +380,11 @@ impl Hub {
                 let at = self.pr_cursor.as_ref().and_then(|c| ids.iter().position(|id| id == c));
                 self.pr_cursor = step(at, ids.len()).map(|i| ids[i].clone());
             }
+            View::Agents => {
+                let ids: Vec<String> = self.listed_agents().iter().map(|a| a.session_id.clone()).collect();
+                let at = self.agents_page.cursor.as_ref().and_then(|c| ids.iter().position(|id| id == c));
+                self.agents_page.cursor = step(at, ids.len()).map(|i| ids[i].clone());
+            }
             _ => {}
         }
         cx.notify();
@@ -402,8 +413,20 @@ impl Hub {
                     crate::sandbox::open_url(cx, &url);
                 }
             }
+            // Like a click on the row.
+            View::Agents => match self.agent_cursor().cloned() {
+                Some(agent) if agent.state == ultira_agents::State::Done => self.toggle_agent_changes(&agent, cx),
+                Some(agent) => self.open_agent(&agent, cx),
+                None => {}
+            },
             _ => {}
         }
+    }
+
+    /// The agent under the Agents page's cursor, if the filters leave it listed.
+    fn agent_cursor(&self) -> Option<&ultira_agents::Agent> {
+        let id = self.agents_page.cursor.as_ref()?;
+        self.listed_agents().into_iter().find(|a| &a.session_id == id)
     }
 
     /// `?`: the shortcuts for this page, then the ones that work everywhere.

@@ -578,6 +578,7 @@ impl Hub {
                     .when(!self.agents_for_project(index).is_empty(), |el| {
                         el.child(self.render_agents_panel("project-agent", self.agents_for_project(index), false, cx))
                     })
+                    .when_some(self.render_left_behind(index, cx), |el, left| el.child(left))
                     .child(branches)
                     .children(worktrees),
             )

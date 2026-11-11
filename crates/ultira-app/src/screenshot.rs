@@ -65,6 +65,7 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
         Ok("home") => View::Home,
         Ok("settings") => View::Settings,
         Ok("prs") => View::PullRequests,
+        Ok("agents") => View::Agents,
         Ok("ticket") => {
             hub.ticket_open = true;
             View::Tickets

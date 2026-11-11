@@ -47,11 +47,13 @@ impl ClaudeCode {
             Some("claude-desktop") => Surface::Desktop { session: v["hostSessionId"].as_str().map(str::to_string) },
             _ => Surface::Cli,
         };
+        let transcript = self.transcript(&cwd, &session_id);
         let last_activity = ["updatedAt", "statusUpdatedAt"]
             .iter()
             .filter_map(|k| v[*k].as_u64().map(millis))
-            .chain(self.transcript(&cwd, &session_id).and_then(|t| modified(&t)))
+            .chain(transcript.as_deref().and_then(modified))
             .max();
+        let tail = transcript.as_deref().map(read_tail).unwrap_or_default();
         Some(Agent {
             tool: Tool::Claude,
             pid: Some(pid),
@@ -64,6 +66,8 @@ impl ClaudeCode {
             branch: ultira_git::head_branch(&cwd),
             dirty_files: None,
             ahead: None,
+            pending: tail.pending,
+            last_message: tail.said,
             session_id,
             cwd,
         })
@@ -96,6 +100,98 @@ fn state(status: &str) -> State {
         "busy" | "working" | "running" => State::Working,
         "waiting" | "requires_action" | "blocked" => State::NeedsInput,
         _ => State::Idle,
+    }
+}
+
+/// How much of a transcript's end is read: the last turn, not the whole (often megabytes) history.
+const TAIL_BYTES: u64 = 64 * 1024;
+
+/// What the end of a transcript says.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Tail {
+    /// The last line the agent wrote.
+    said: Option<String>,
+    /// A tool call without its result yet: what a waiting agent asks permission for.
+    pending: Option<String>,
+}
+
+fn read_tail(path: &Path) -> Tail {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else { return Tail::default() };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).is_err() || file.read_to_end(&mut bytes).is_err() {
+        return Tail::default();
+    }
+    // The first line is usually cut in half; it fails to parse and is skipped.
+    tail(&String::from_utf8_lossy(&bytes))
+}
+
+/// Walks the transcript lines in order: assistant text and tool calls, and the results that
+/// answer them. Subagents' lines (`isSidechain`) are their own conversation.
+fn tail(text: &str) -> Tail {
+    let mut out = Tail::default();
+    for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        if v["isSidechain"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(content) = v["message"]["content"].as_array() else {
+            if v["type"] == "user" && v["message"]["content"].is_string() {
+                out.pending = None;
+            }
+            continue;
+        };
+        for part in content {
+            match (v["type"].as_str(), part["type"].as_str()) {
+                (Some("assistant"), Some("text")) => {
+                    if let Some(line) = part["text"].as_str().and_then(last_line) {
+                        out.said = Some(line);
+                    }
+                    out.pending = None;
+                }
+                (Some("assistant"), Some("tool_use")) => out.pending = Some(tool_call(part)),
+                (Some("user"), _) => out.pending = None,
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The last line of a message worth showing (questions and conclusions come last), without
+/// Markdown list or heading marks.
+fn last_line(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.starts_with("```") && *l != "---")?;
+    let line = line.trim_start_matches(['#', '>', '-', '*', ' ']).trim();
+    (!line.is_empty()).then(|| clip(line, 200))
+}
+
+/// A tool call as the rest of "Asks to …".
+fn tool_call(part: &Value) -> String {
+    let name = part["name"].as_str().unwrap_or("a tool");
+    let input = &part["input"];
+    let file = || input["file_path"].as_str().or(input["notebook_path"].as_str()).map(|p| Path::new(p).file_name().map_or(p.to_string(), |n| n.to_string_lossy().into_owned()));
+    match name {
+        "Bash" => match input["command"].as_str().and_then(|c| c.lines().next()) {
+            Some(command) => format!("run `{}`", clip(command, 80)),
+            None => "run a command".into(),
+        },
+        "Edit" | "MultiEdit" | "NotebookEdit" => format!("edit {}", file().unwrap_or_else(|| "a file".into())),
+        "Write" => format!("write {}", file().unwrap_or_else(|| "a file".into())),
+        "Read" => format!("read {}", file().unwrap_or_else(|| "a file".into())),
+        "WebFetch" => format!("fetch {}", input["url"].as_str().map_or("a page".into(), |u| clip(u, 80))),
+        "WebSearch" => format!("search the web for “{}”", input["query"].as_str().map_or(String::new(), |q| clip(q, 60))),
+        other => match other.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
+            Some((server, tool)) => format!("use {tool} ({server})"),
+            None => format!("use {other}"),
+        },
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", text[..at].trim_end()),
+        None => text.to_string(),
     }
 }
 
@@ -145,6 +241,29 @@ mod tests {
         assert_eq!(a.open_url().as_deref(), Some("claude://code/continue?session=local_123"));
         // The transcript write is newer than `updatedAt`.
         assert!(a.last_activity.unwrap() > millis(1_000));
+    }
+
+    #[test]
+    fn the_tail_says_what_a_session_waits_for() {
+        let line = |v: serde_json::Value| format!("{v}\n");
+        let said = |text: &str| line(serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": text }] } }));
+        let tool = |name: &str, input: serde_json::Value| line(serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": name, "input": input }] } }));
+        let result = line(serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "content": "ok" }] } }));
+        let half = "ssistant\", \"message\": {}}\n";
+
+        let waiting = format!("{half}{}{}{result}{}", said("Reading it."), tool("Read", serde_json::json!({ "file_path": "/p/a.go" })), said("Done.\n\n- Shall I run the tests?\n```"))
+            + &tool("Bash", serde_json::json!({ "command": "go test -race ./...\necho done" }));
+        assert_eq!(tail(&waiting), Tail { said: Some("Shall I run the tests?".into()), pending: Some("run `go test -race ./...`".into()) });
+
+        let answered = format!("{waiting}{result}");
+        assert_eq!(tail(&answered).pending, None);
+        // A tool call with nothing after it but text means it ran.
+        assert_eq!(tail(&(tool("Edit", serde_json::json!({ "file_path": "/p/src/x.rs" })) + &said("Edited."))).pending, None);
+        assert_eq!(tail(&tool("Edit", serde_json::json!({ "file_path": "/p/src/x.rs" }))).pending.as_deref(), Some("edit x.rs"));
+        assert_eq!(tail(&tool("mcp__ultira__get_ticket", serde_json::json!({}))).pending.as_deref(), Some("use get_ticket (ultira)"));
+        // A subagent's lines don't count.
+        let sidechain = line(serde_json::json!({ "type": "assistant", "isSidechain": true, "message": { "content": [{ "type": "text", "text": "sub" }] } }));
+        assert_eq!(tail(&(said("Main.") + &sidechain)).said.as_deref(), Some("Main."));
     }
 
     #[test]

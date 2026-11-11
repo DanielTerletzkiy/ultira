@@ -6,7 +6,6 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use ultira_agents::State;
 use ultira_atlassian::{IssueQuery, IssueSummary, StatusCategory};
 
 use crate::hub::{Hub, View};
@@ -27,6 +26,8 @@ impl Hub {
             (Some(n), note) if n > 0 => Some((n.to_string(), format!("Pull requests · {n} waiting for your review{}", note.map(|n| format!(" · {n}")).unwrap_or_default()))),
             _ => None,
         };
+        let waiting = self.agents_needing_you().len();
+        let agents = (waiting > 0).then(|| (waiting.to_string(), format!("Agents · {waiting} need{} you", if waiting == 1 { "s" } else { "" })));
         let item = |id: &'static str, icon: IconName, tip: &'static str, keys: &'static str, view: View, badge: Option<(String, String)>| {
             let active = self.view == view;
             let tip = badge.as_ref().map_or(tip.to_string(), |(_, tip)| tip.clone());
@@ -95,6 +96,7 @@ impl Hub {
             .child(item("rail-tickets", IconName::Ticket, "Tickets", "⌘2", View::Tickets, tickets))
             .child(item("rail-prs", IconName::GitPullRequest, "Pull requests", "⌘3", View::PullRequests, prs))
             .child(item("rail-projects", IconName::FolderGit2, "Projects", "⌘4", View::Projects, None))
+            .child(item("rail-agents", IconName::Bot, "Agents", "⌘5", View::Agents, agents))
             .child(div().flex_1())
             .child(item("rail-settings", IconName::Settings, "Settings", "⌘,", View::Settings, None))
     }
@@ -150,6 +152,7 @@ impl Hub {
                     );
                 }
             }
+            View::Agents => out.extend(self.render_agent_filters(cx)),
             View::Home | View::Projects => {}
         }
 
@@ -167,14 +170,17 @@ impl Hub {
         out.push(ui::section_label("Needs you").into_any_element());
 
         if !agents.is_empty() {
-            out.push(needs_header("needs-agents-header", "Agents waiting", agents.len().to_string()).into_any_element());
+            out.push(
+                needs_header("needs-agents-header", "Agents waiting", agents.len().to_string())
+                    .cursor_pointer()
+                    .hover(|el| el.text_color(c(TEXT)))
+                    .tooltip_text("All agents that need you")
+                    .on_click(cx.listener(|this, _, _, cx| this.show_agents(crate::agents::AgentFilter::NeedsYou, cx)))
+                    .into_any_element(),
+            );
         }
         for (i, agent) in agents.into_iter().take(3).enumerate() {
-            let why = match agent.state {
-                State::NeedsInput => format!("{} is waiting for your answer", agent.tool.name()),
-                State::Stalled => format!("{} has been silent for a while and may be stuck", agent.tool.name()),
-                state => format!("{} · {}", agent.tool.name(), state.label()),
-            };
+            let why = format!("{} · {}", agent.tool.name(), agent.ask().unwrap_or_else(|| agent.doing()));
             out.push(
                 needs_row(("needs-agent", i), IconName::Bot, crate::agents::state_hex(agent.state), with_key(agent.issue_key(), agent.title()), why)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_agent(&agent, cx)))
@@ -243,6 +249,7 @@ impl Hub {
             View::Tickets => "Tickets",
             View::Projects => "Projects",
             View::PullRequests => "Pull requests",
+            View::Agents => "Agents",
             View::Settings => "Settings",
         };
         let list = self.render_view_list(cx);
@@ -479,6 +486,7 @@ impl Render for Hub {
             View::Projects if self.project_open && self.selected.is_some() => self.render_project_page(cx),
             View::Projects => self.render_projects_page(cx),
             View::PullRequests => self.render_prs_page(cx),
+            View::Agents => self.render_agents_page(cx),
             View::Settings => self.render_settings_page(window, cx),
         };
 

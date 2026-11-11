@@ -5,6 +5,7 @@
 //! only sees [`Agent`], never a particular tool.
 
 mod claude;
+mod focus;
 mod launch;
 
 use std::path::{Path, PathBuf};
@@ -12,9 +13,13 @@ use std::time::{Duration, SystemTime};
 
 pub use claude::ClaudeCode;
 
+/// The status of a session whose folder was removed (with its worktree) while it was open.
+pub const FOLDER_GONE: &str = "worktree removed";
+
 /// Idle with uncommitted changes for this long counts as stalled.
 pub const FORGOTTEN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-pub use launch::{Start, Started, Target, Terminal, start};
+pub use focus::{Focused, focus};
+pub use launch::{Start, Started, Target, Terminal, resume, start};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tool {
@@ -73,7 +78,8 @@ pub struct Agent {
     /// Session title, when the tool has one.
     pub name: Option<String>,
     pub state: State,
-    /// The tool's own word for the state (`busy`, `requires_action`, …), for tooltips.
+    /// The tool's own word for the state (`busy`, `requires_action`, …); [`Agent::doing`] says
+    /// it in plain words.
     pub status: String,
     pub surface: Surface,
     pub started: Option<SystemTime>,
@@ -85,6 +91,10 @@ pub struct Agent {
     pub dirty_files: Option<usize>,
     /// Commits not pushed to the upstream (`None` without upstream).
     pub ahead: Option<u32>,
+    /// A tool call still waiting for its result, as "run `go test ./...`" (from the transcript).
+    pub pending: Option<String>,
+    /// The last thing the agent wrote, one line.
+    pub last_message: Option<String>,
 }
 
 impl Agent {
@@ -99,6 +109,30 @@ impl Agent {
             (Tool::Claude, Surface::Desktop { session: Some(id) }) => Some(format!("claude://code/continue?session={id}")),
             _ => None,
         }
+    }
+
+    /// What a waiting agent asks for, when its transcript says: "Asks to run `go test ./...`".
+    pub fn ask(&self) -> Option<String> {
+        self.pending.as_ref().filter(|_| self.state == State::NeedsInput).map(|p| format!("Asks to {p}"))
+    }
+
+    /// The state in plain words, for tooltips: the one place the tool's own statuses
+    /// (`requires_action`, `busy`, …) turn into something a person reads.
+    pub fn doing(&self) -> String {
+        match self.state {
+            State::NeedsInput => "Waiting for your input".into(),
+            State::Stalled if self.status == "idle" => "Left idle for a day on uncommitted changes".into(),
+            State::Stalled => "Said it's working, but nothing happened for a while: may be stuck".into(),
+            State::Working => "Working".into(),
+            State::Idle => "Finished its turn, waiting for your next message".into(),
+            State::Done if self.status == FOLDER_GONE => "Ended: its worktree was removed".into(),
+            State::Done => "Session ended".into(),
+        }
+    }
+
+    /// A command that picks the conversation up again in a terminal.
+    pub fn resume_command(&self) -> String {
+        self.tool.resume_command(&self.cwd, &self.session_id)
     }
 
     /// Display title: the session name, else the folder.
@@ -231,6 +265,8 @@ mod tests {
             branch: Some("feature/ABC-12-thing".into()),
             dirty_files: Some(0),
             ahead: None,
+            pending: None,
+            last_message: None,
         }
     }
 
@@ -269,6 +305,16 @@ mod tests {
         a.name = Some("Local build testing FFMWHG-6304".into());
         assert_eq!(a.issue_key().as_deref(), Some("FFMWHG-6304"));
         assert_eq!(a.title(), "Local build testing FFMWHG-6304");
+    }
+
+    #[test]
+    fn only_a_waiting_agent_asks() {
+        let mut a = agent(State::Working, Duration::ZERO);
+        a.pending = Some("run `go test ./...`".into());
+        assert_eq!(a.ask(), None);
+        a.state = State::NeedsInput;
+        assert_eq!(a.ask().as_deref(), Some("Asks to run `go test ./...`"));
+        assert_eq!(a.doing(), "Waiting for your input");
     }
 
     #[test]

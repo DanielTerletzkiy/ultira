@@ -402,7 +402,8 @@ impl Hub {
                                     .text_size(px(13.))
                                     .text_color(c(TEXT_FAINT))
                                     .child(issue.key.clone())
-                                    .when(pinned, |el| el.child(ui::dot_pill("working on", theme::accent()).h(px(18.)).text_size(px(11.)))),
+                                    .when(pinned, |el| el.child(ui::dot_pill("working on", theme::accent()).h(px(18.)).text_size(px(11.))))
+                                    .children(self.ticket_agent_mark("tickets", &issue.key)),
                             ),
                     ),
             )

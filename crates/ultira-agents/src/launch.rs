@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::Tool;
+use crate::{Agent, Tool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -82,6 +82,13 @@ impl Tool {
         }
         cmd
     }
+
+    /// Shell command that continues session `id` in `folder` with the tool's CLI.
+    pub fn resume_command(self, folder: &Path, id: &str) -> String {
+        match self {
+            Tool::Claude => format!("cd {} && claude --resume {}", quote(&folder.to_string_lossy()), quote(id)),
+        }
+    }
 }
 
 /// Starts the agent. macOS only for now (deep links via `open`, terminals via AppleScript or CLI).
@@ -94,6 +101,11 @@ pub fn start(start: &Start, target: Target, terminal: Terminal) -> Result<Starte
         }
         Target::Cli => in_terminal(terminal, &start.folder, &start.tool.cli_command(start)),
     }
+}
+
+/// Continues an ended session in a new terminal window.
+pub fn resume(agent: &Agent, terminal: Terminal) -> Result<Started, String> {
+    in_terminal(terminal, &agent.cwd, &agent.resume_command())
 }
 
 fn in_terminal(terminal: Terminal, folder: &Path, cmd: &str) -> Result<Started, String> {
@@ -156,7 +168,7 @@ fn quote(text: &str) -> String {
 }
 
 /// Escapes text for an AppleScript string literal.
-fn applescript(text: &str) -> String {
+pub(crate) fn applescript(text: &str) -> String {
     text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
@@ -199,6 +211,11 @@ mod tests {
             Tool::Claude.cli_command(&sample()),
             "cd '/p/app.worktrees/ABC-1' && claude -n 'ABC-1 Don'\\''t panic' --append-system-prompt-file '/p/app.worktrees/ABC-1/.ultira/ticket.md' 'Read .ultira/ticket.md & go'"
         );
+    }
+
+    #[test]
+    fn resume_command_quotes_the_folder() {
+        assert_eq!(Tool::Claude.resume_command(Path::new("/p/it's"), "abc-1"), "cd '/p/it'\\''s' && claude --resume 'abc-1'");
     }
 
     #[test]

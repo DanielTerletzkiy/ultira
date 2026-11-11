@@ -85,7 +85,8 @@ app/socket). The whole command may also be quoted as one argument: `sbx drive NA
 | also | `USER`, `LOGNAME`, `SHELL=/bin/zsh`, `LANG`/`LC_ALL=en_US.UTF-8`, `TMPDIR=SBX/tmp/`, `TERM`, `GIT_CONFIG_NOSYSTEM=1`, `RUST_BACKTRACE=1` (`RUST_LOG` passes through) |
 
 `actions.log` lines are `<rfc3339>\t<kind>\t<detail>`. The app writes kinds like `browser`,
-`notification`, `ide`, `agent`, `clipboard`. Two more come from the sandbox's safety nets:
+`notification`, `ide`, `agent`, `clipboard`, `terminal-focus` (a terminal agent's tab brought to
+the front). Two more come from the sandbox's safety nets:
 
 - `exec`: `SBX/bin` holds stand-ins for `open`, `osascript`, `pbcopy`, `gh` (always "not logged
   in"), `claude` (also as `SBX/home/.local/bin/claude`, where Ultira looks for the CLI), `code`,
