@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{Build, BuildState, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
+use crate::{Build, BuildState, Check, Comment, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
 
 pub struct BitbucketServer {
     /// `https://bitbucket.example.com`, without trailing slash.
@@ -60,15 +60,15 @@ impl BitbucketServer {
             .ok_or_else(|| anyhow::anyhow!("unexpected response to create pull request"))
     }
 
+    /// `/rest/api/latest/projects/P/repos/r/pull-requests/N`.
+    fn pr_path(pr: &PullRequest) -> String {
+        let (project, repo) = pr.repo.split_once('/').unwrap_or_default();
+        format!("/rest/api/latest/projects/{}/repos/{}/pull-requests/{}", encode(project), encode(repo), pr.number)
+    }
+
     /// Adds reviewers' verdicts, open tasks and build status to `pr`.
     pub fn enrich(&self, pr: &mut PullRequest) -> Result<()> {
-        let (project, repo) = pr.repo.split_once('/').unwrap_or_default();
-        let v = self.get(&format!(
-            "/rest/api/latest/projects/{}/repos/{}/pull-requests/{}",
-            encode(project),
-            encode(repo),
-            pr.number
-        ))?;
+        let v = self.get(&Self::pr_path(pr))?;
         if let Some(full) = parse_pr(&v) {
             pr.reviewers = full.reviewers;
             pr.comments = full.comments.or(pr.comments);
@@ -78,17 +78,50 @@ impl BitbucketServer {
         if open + resolved > 0 {
             pr.tasks = Some(Tasks { open, total: open + resolved });
         }
-        if let Some(commit) = v["fromRef"]["latestCommit"].as_str() {
-            let stats = self.get(&format!("/rest/build-status/1.0/commits/stats/{commit}"))?;
-            let n = |k: &str| stats[k].as_u64().unwrap_or(0) as usize;
-            pr.build = Build::combine(
-                std::iter::repeat_n(BuildState::Passed, n("successful"))
-                    .chain(std::iter::repeat_n(BuildState::Failed, n("failed")))
-                    .chain(std::iter::repeat_n(BuildState::Running, n("inProgress")))
-                    .chain(std::iter::repeat_n(BuildState::Stopped, n("cancelled") + n("unknown"))),
-            );
+        pr.head = v["fromRef"]["latestCommit"].as_str().map(str::to_string);
+        if let Some(commit) = &pr.head {
+            let builds = self.get(&format!("/rest/build-status/1.0/commits/{commit}?limit=100"))?;
+            pr.checks = builds["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|b| Check {
+                    name: b["name"].as_str().or(b["key"].as_str()).unwrap_or("build").into(),
+                    state: match b["state"].as_str() {
+                        Some("SUCCESSFUL") => BuildState::Passed,
+                        Some("FAILED") => BuildState::Failed,
+                        Some("INPROGRESS") => BuildState::Running,
+                        _ => BuildState::Stopped,
+                    },
+                    url: b["url"].as_str().map(str::to_string),
+                })
+                .collect();
+            pr.build = Build::combine(pr.checks.iter().map(|c| c.state));
         }
         Ok(())
+    }
+
+    /// The latest comments, newest first, from the PR's activity.
+    pub fn comments(&self, pr: &PullRequest) -> Result<Vec<Comment>> {
+        let page = self.get(&format!("{}/activities?limit=50", Self::pr_path(pr)))?;
+        Ok(page["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["action"].as_str() == Some("COMMENTED"))
+            .map(|a| Comment {
+                author: a["comment"]["author"]["displayName"].as_str().unwrap_or_default().into(),
+                text: a["comment"]["text"].as_str().unwrap_or_default().into(),
+                created: a["comment"]["createdDate"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.to_rfc3339()).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// Merges at the version just read, so a PR that changed meanwhile isn't merged blind.
+    pub fn merge(&self, pr: &PullRequest) -> Result<()> {
+        let path = Self::pr_path(pr);
+        let version = self.get(&path)?["version"].as_i64().unwrap_or(0);
+        http::post(&self.agent, &format!("{}{path}/merge?version={version}", self.base), &self.auth, &serde_json::json!({})).map(|_| ())
     }
 
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {
@@ -159,11 +192,15 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
                     Some("NEEDS_WORK") => Review::ChangesRequested,
                     _ => Review::Pending,
                 },
+                commit: None,
             })
             .collect(),
         comments: v["properties"]["commentCount"].as_u64().map(|c| c as u32),
         tasks: None,
         build: None,
+        head: None,
+        checks: Vec::new(),
+        open_tasks: Vec::new(),
     })
 }
 

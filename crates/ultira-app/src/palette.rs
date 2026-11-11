@@ -267,7 +267,7 @@ impl Hub {
             .find(|&tab| self.prs_for(tab).pull_requests.iter().any(|p| p.identity() == id))
     }
 
-    /// The PR on its page: the tab that lists it, with the cursor on it.
+    /// The PR on its page: the tab that lists it, with the cursor on it and its preview open.
     fn show_pr(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.pr_tab(id) else {
             // Only another ticket's lookup has it: its page is the provider's, and you stay here.
@@ -284,6 +284,7 @@ impl Hub {
             self.clear_search(&search, window, cx);
         }
         self.pr_cursor = Some(id.to_string());
+        self.preview_pr(id.to_string(), cx);
     }
 
     /// What Cmd-Enter does with `target` ("Open in IntelliJ IDEA"), when it has a place on disk

@@ -112,6 +112,12 @@ pub struct Hub {
     pub(crate) shortcuts_open: bool,
     /// Keyboard cursor in the PR list (the PR's identity).
     pub(crate) pr_cursor: Option<String>,
+    /// The PR shown in the PR page's preview pane (its identity).
+    pub(crate) pr_preview: Option<String>,
+    /// Latest comments per PR identity, with the PR's update time they belong to.
+    pub(crate) pr_comments: HashMap<String, (String, crate::pulls::Comments)>,
+    pub(crate) pr_sort: crate::pulls::PrSort,
+    pub(crate) pr_hide_drafts: bool,
     /// A dialog, the cheat sheet or a dropdown is open (adds `Modal` to the key context).
     pub(crate) modal_open: bool,
     pub(crate) dialog_was_open: bool,
@@ -159,6 +165,12 @@ pub struct Hub {
     pub(crate) history: crate::nav::History,
     /// Notifications already shown (persisted), so nothing is announced twice.
     pub(crate) notified: crate::watch::Ledger,
+    /// What happened, for Home's Activity card (persisted, with what you've seen).
+    pub(crate) activity: crate::watch::Activity,
+    /// The commit each of your reviews was on (persisted).
+    pub(crate) reviewed: crate::watch::Reviewed,
+    /// Recent ticket comments that @mention you and that you haven't answered.
+    pub(crate) mentions: Vec<ultira_atlassian::Mention>,
     /// Your names on the PR providers (plus Jira's), to tell your own activity apart.
     pub(crate) my_names: Vec<String>,
     pub(crate) mcp_bridge: crate::mcp::Bridge,
@@ -259,6 +271,10 @@ impl Hub {
             focused_page: "",
             shortcuts_open: false,
             pr_cursor: None,
+            pr_preview: None,
+            pr_comments: HashMap::new(),
+            pr_sort: crate::pulls::PrSort::Updated,
+            pr_hide_drafts: false,
             modal_open: false,
             dialog_was_open: false,
             comment,
@@ -290,6 +306,9 @@ impl Hub {
             git_watch: None,
             history: Default::default(),
             notified: crate::watch::Ledger::load(),
+            activity: crate::watch::Activity::load(),
+            reviewed: crate::watch::Reviewed::load(),
+            mentions: Vec::new(),
             my_names: Vec::new(),
             mcp_bridge: crate::mcp::Bridge::Off,
             mcp_registration: None,

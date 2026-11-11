@@ -77,7 +77,10 @@ impl Hub {
             .flex_shrink_0()
             .child(ui::card_header("Pull requests", if looking && prs.is_empty() { String::new() } else { prs.len().to_string() }))
             .when(prs.is_empty(), |el| el.child(div().px_5().pb_4().child(ui::faint(if looking { "Looking for pull requests…" } else { "None linked yet" }))))
-            .children(prs.iter().enumerate().map(|(i, pr)| compact_pr(i, pr, &me)));
+            .children(prs.iter().enumerate().map(|(i, pr)| {
+                let target = pr.clone();
+                compact_pr(i, pr, &me).on_click(cx.listener(move |this, _, _, cx| this.open_pr(&target, cx)))
+            }));
 
         let agents = self.render_agents_panel("ticket-agent", self.agents_for_ticket(&s.key), true, cx);
         v_flex().w(px(380.)).flex_shrink_0().gap_5().child(details).child(branches).child(pulls).child(agents).into_any_element()
@@ -375,12 +378,12 @@ pub(crate) fn pr_icon(state: PrState) -> IconName {
     }
 }
 
-fn compact_pr(index: usize, pr: &PullRequest, me: &[String]) -> impl IntoElement {
-    let url = pr.url.clone();
+/// A PR on the ticket page; the caller decides what a click does.
+fn compact_pr(index: usize, pr: &PullRequest, me: &[String]) -> Stateful<Div> {
+    let (standing, hex) = crate::pulls::standing_pill(pr.standing());
     side_row(("side-pr", index))
         .items_start()
         .py_3()
-        .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
         .child(ui::icon_tile(pr_icon(pr.state), pr_hex(pr.state), 30.))
         .child(
             v_flex()
@@ -394,5 +397,5 @@ fn compact_pr(index: usize, pr: &PullRequest, me: &[String]) -> impl IntoElement
                 }).truncate())
                 .child(crate::pulls::pr_facts(pr, me, false).flex_wrap()),
         )
-        .child(ui::pill(pr.state.label().to_lowercase(), pr_hex(pr.state)))
+        .child(ui::pill(standing, hex))
 }

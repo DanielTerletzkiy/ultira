@@ -238,7 +238,9 @@ NAME` fires one now.
   'project'.`, unbounded queries refused).
 - **Bitbucket Cloud 2.0**: `user`, `workspaces/{ws}/pullrequests/{user}`, `repositories/{ws}`,
   `…/{repo}`, `…/pullrequests` (GET with BBQL `q`, repeated `state`, `sort`, `pagelen`/`page`, `next`
-  links back to the mock; POST to create), `…/pullrequests/{id}`, `/tasks`, `/statuses`. `fields=`
+  links back to the mock; POST to create), `…/pullrequests/{id}`, `/tasks`, `/statuses`, `/comments`
+  (a PR's `said` lines, then made-up ones up to its comment count; `sort=-created_on`), POST
+  `/approve` (as Sam, not on his own PRs) and `/merge` (a real merge, like the timeline's). `fields=`
   partial responses (`a.b`, `+x`, `-y`) like the real API.
 - **GitHub**: `user`, `search/issues` (`is:`, `author:`, `review-requested:`, `reviewed-by:`,
   `user:`/`org:`/`repo:`, `-qualifier`, quoted text), `repos/{o}/{r}`, `pulls` (GET/POST),
@@ -269,8 +271,8 @@ using it (`sbx start` warns when it is more than 6 hours old).
 - Notifications never show on screen: read them with `sbx log NAME` (kind `notification`).
 - The mock remembers everything in `SBX/state.json`; `sbx stop` + `sbx start` resumes (fired
   events stay fired, the stalled agent stays gone). `sbx new --force` starts over.
-- Ticket edits other than status and comments (assignee, fields), PR approve/merge/decline,
-  Bitbucket Data Center and Jira's own UI (`/browse/…`) aren't modeled; Ultira doesn't call them.
+- Ticket edits other than status and comments (assignee, fields), Bitbucket PR decline, GitHub
+  approve/merge, Bitbucket Data Center and Jira's own UI (`/browse/…`) aren't modeled.
 - Don't move a sandbox folder: worktrees and configs contain absolute paths.
 - To look at a sandbox's repos by hand, use `HOME=SBX/home GIT_OPTIONAL_LOCKS=0 git …` (as Ultira
   does): a plain `git status` rewrites `.git/index`, and Ultira takes the index time as the

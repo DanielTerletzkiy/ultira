@@ -21,6 +21,8 @@ const TICK: Duration = Duration::from_secs(5);
 /// scan and a full detail refresh run at most this often, whatever the interval.
 const FULL_EVERY: Duration = Duration::from_secs(5 * 60);
 const MAX_PER_CHECK: usize = 5;
+/// How far back a mention still needs an answer.
+const MENTION_DAYS: u32 = 7;
 pub(crate) const INTERVALS: &[(u64, &str)] = &[(30, "30 s"), (60, "1 min"), (180, "3 min"), (300, "5 min"), (600, "10 min"), (900, "15 min")];
 
 /// Where a notification leads; encoded in the notification tag so it survives the round trip.
@@ -41,7 +43,7 @@ impl Link {
         }
     }
 
-    fn parse(tag: &str) -> Option<Link> {
+    pub(crate) fn parse(tag: &str) -> Option<Link> {
         let mut parts = tag.splitn(3, '|');
         match (parts.next()?, parts.next()?, parts.next()) {
             ("ticket", key, None) => Some(Link::Ticket(key.to_string())),
@@ -85,6 +87,33 @@ fn notification(event: &Event) -> SystemNotification {
         Event::Merged(pr) => pr_note(pr, "Pull request merged".into()),
         Event::Declined(pr) => pr_note(pr, "Pull request declined".into()),
         Event::Comments { pr, new } => pr_note(pr, format!("{new} new comment{}", if *new == 1 { "" } else { "s" })),
+        Event::Mentioned { key, summary, by, .. } => SystemNotification {
+            tag: Link::Ticket(key.clone()).tag().into(),
+            title: format!("{by} mentioned you · {key}").into(),
+            body: summary.clone().into(),
+            actions: vec![action("open", "Open in Ultira"), action("jira", "Open in Jira")],
+        },
+    }
+}
+
+/// The Activity card's entry for an event noticed at `now` (a mention: when it was written).
+fn entry(event: &Event, now: chrono::DateTime<chrono::Utc>) -> watch::Entry {
+    let note = notification(event);
+    let ticket = match Link::parse(&note.tag) {
+        Some(Link::Ticket(key)) | Some(Link::Pr { ticket: Some(key), .. }) => Some(key),
+        _ => None,
+    };
+    watch::Entry {
+        key: event.key().unwrap_or_else(|| format!("{}|{}|{}", note.tag, note.title, now.timestamp())),
+        at: match event {
+            Event::Mentioned { at: Some(at), .. } => at.timestamp(),
+            _ => now.timestamp(),
+        },
+        title: note.title.to_string(),
+        body: note.body.to_string(),
+        tag: note.tag.to_string(),
+        ticket,
+        read: false,
     }
 }
 
@@ -172,6 +201,8 @@ impl Hub {
         let previous_reviewing: Vec<ultira_forge::PullRequest> = self.reviewing.pull_requests.clone();
         let mut me: Vec<String> = self.me.iter().map(|u| u.name.clone()).collect();
         me.extend(self.my_names.iter().cloned());
+        // Jira has no search for mentions: reading comments is the expensive part, so full checks only.
+        let mentions_of = self.me.clone().filter(|_| full);
         if full {
             self.last_full = Some(std::time::Instant::now());
         }
@@ -179,7 +210,8 @@ impl Hub {
             cx,
             move || {
                 // Unfiltered: a ticket handed to you in a quiet space is still news.
-                let assigned = jira.and_then(|j| j.search_all(IssueQuery::Assigned.jql(), 100).ok());
+                let assigned = jira.as_ref().and_then(|j| j.search_all(IssueQuery::Assigned.jql(), 100).ok());
+                let mentions = jira.as_ref().zip(mentions_of).and_then(|(j, me)| j.mentions(&me, MENTION_DAYS).ok());
                 let mut mine = forges.find(&Query::Mine, &repos);
                 let mut reviewing = forges.find_with(&Query::Reviewing, &repos, full);
                 if !full {
@@ -203,9 +235,9 @@ impl Hub {
                 if full || me.len() <= 1 {
                     me.extend(forges.my_names());
                 }
-                (assigned, mine, reviewing, me)
+                (assigned, mentions, mine, reviewing, me)
             },
-            move |this, (assigned, mut mine, mut reviewing, mut me), cx| {
+            move |this, (assigned, mentions, mut mine, mut reviewing, mut me), cx| {
                 // A failed lookup must not look like "everything disappeared" next time.
                 let assigned = match assigned {
                     Some(list) => list,
@@ -218,13 +250,35 @@ impl Hub {
                 me.sort();
                 me.dedup();
                 this.my_names = me.clone();
-                let snapshot = Snapshot::new(chrono::Utc::now(), &assigned, &mine.pull_requests, &reviewing.pull_requests, &me);
+                let now = chrono::Utc::now();
+                this.reviewed.observe(mine.pull_requests.iter().chain(&reviewing.pull_requests), &me, now);
+                if let Some(mentions) = mentions {
+                    // The first check only takes stock: mentions from before Ultira ran are listed, not announced.
+                    let events = mentions
+                        .iter()
+                        .map(|m| Event::Mentioned {
+                            key: m.key.clone(),
+                            summary: m.summary.clone(),
+                            by: m.author.clone(),
+                            comment: m.comment_id.clone(),
+                            at: watch::parse_time(&m.created),
+                        })
+                        .collect();
+                    let fresh = this.notified.take_new(events, now);
+                    this.activity.add(fresh.iter().map(|e| entry(e, now)).collect());
+                    if this.config.notifications && this.watch.is_some() {
+                        this.notify_events(fresh, cx);
+                    }
+                    this.mentions = mentions;
+                }
+                let snapshot = Snapshot::new(now, &assigned, &mine.pull_requests, &reviewing.pull_requests, &me);
                 // The snapshot above is the raw answer; the screen keeps what failed providers had.
                 mine.keep_failed_from(&this.mine);
                 reviewing.keep_failed_from(&this.reviewing);
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.overview_loaded = true;
+                this.refresh_preview(cx);
                 this.mark_synced(full);
                 this.recheck_logins(cx);
                 this.fetch_avatars(cx);
@@ -237,6 +291,7 @@ impl Hub {
                 if let Some(previous) = this.watch.replace(snapshot.clone()) {
                     // Record even with notifications off, so turning them on doesn't replay history.
                     let events = this.notified.take_new(watch::diff(&previous, &snapshot), snapshot.taken);
+                    this.activity.add(events.iter().map(|e| entry(e, snapshot.taken)).collect());
                     if this.config.notifications {
                         this.notify_events(events, cx);
                     }
@@ -260,7 +315,8 @@ impl Hub {
         }
     }
 
-    /// Deep links: tickets open in Ultira, PRs in the browser (or their ticket in Ultira).
+    /// Deep links: tickets and the PRs Ultira knows open in Ultira (a PR's ticket on request),
+    /// other PRs in the browser.
     fn on_notification(&mut self, response: SystemNotificationResponse, cx: &mut Context<Self>) {
         match (Link::parse(&response.tag), response.action_id.as_deref()) {
             (Some(Link::Ticket(key)), Some("jira")) => {
@@ -268,23 +324,36 @@ impl Hub {
                     crate::sandbox::open_url(cx, &jira.issue_url(&key));
                 }
             }
-            (Some(Link::Ticket(key)), _) | (Some(Link::Pr { ticket: Some(key), .. }), Some("ticket")) => {
+            (Some(Link::Pr { ticket: Some(key), .. }), Some("ticket")) => {
                 cx.activate(true);
                 self.open_ticket(key, cx);
             }
-            (Some(Link::Pr { url, .. }), _) => crate::sandbox::open_url(cx, &url),
-            (Some(Link::Agent(id)), _) => {
+            (Some(link), _) => {
                 cx.activate(true);
-                if let Some(agent) = self.agents.iter().find(|a| a.session_id == id).cloned() {
-                    self.open_agent(&agent, cx);
-                } else {
-                    self.set_view(View::Home, cx);
-                }
+                self.follow(link, cx);
             }
             (None, _) => {
                 cx.activate(true);
                 self.set_view(View::Home, cx);
             }
+        }
+    }
+
+    /// Goes where a notification or an Activity entry leads.
+    pub(crate) fn follow(&mut self, link: Link, cx: &mut Context<Self>) {
+        match link {
+            Link::Ticket(key) => self.open_ticket(key, cx),
+            Link::Pr { url, .. } => {
+                let known = self.known_prs().find(|p| p.url == url).cloned();
+                match known {
+                    Some(pr) => self.open_pr(&pr, cx),
+                    None => crate::sandbox::open_url(cx, &url),
+                }
+            }
+            Link::Agent(id) => match self.agents.iter().find(|a| a.session_id == id).cloned() {
+                Some(agent) => self.open_agent(&agent, cx),
+                None => self.set_view(View::Home, cx),
+            },
         }
     }
 }

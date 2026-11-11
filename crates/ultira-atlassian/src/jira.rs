@@ -102,6 +102,17 @@ pub struct Comment {
     pub body: Vec<Block>,
 }
 
+/// A comment that @mentions you.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mention {
+    pub key: String,
+    pub summary: String,
+    pub comment_id: String,
+    pub author: String,
+    /// ISO 8601 as sent by Jira.
+    pub created: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transition {
     pub id: String,
@@ -319,10 +330,51 @@ impl Jira {
         Ok(())
     }
 
+    /// Comments of the last `days` that mention you and that you haven't answered on the ticket
+    /// since, on tickets assigned to, reported or watched by you. Jira has no search for
+    /// mentions, so this reads those tickets' comments.
+    pub fn mentions(&self, me: &User, days: u32) -> Result<Vec<Mention>> {
+        let jql = format!("(assignee = currentUser() OR reporter = currentUser() OR watcher = currentUser()) AND updated >= -{days}d ORDER BY updated DESC");
+        let page = self.post("/rest/api/3/search/jql", &json!({ "jql": jql, "fields": ["summary", "comment"], "maxResults": 50 }))?;
+        Ok(mentions_in(&page, &me.account_id, chrono::Utc::now() - chrono::Duration::days(i64::from(days))))
+    }
+
     pub fn add_comment(&self, key: &str, text: &str) -> Result<()> {
         self.post(&format!("/rest/api/3/issue/{key}/comment"), &json!({ "body": ultira_adf::doc_from_text(text) }))?;
         Ok(())
     }
+}
+
+/// The mentions of `account_id` in a search page's comments since `since`, minus those followed
+/// by a comment of your own on the same ticket (you answered).
+fn mentions_in(page: &Value, account_id: &str, since: chrono::DateTime<chrono::Utc>) -> Vec<Mention> {
+    let time = |c: &Value| c["created"].as_str().and_then(|t| chrono::DateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f%#z").ok());
+    let mut out = Vec::new();
+    for issue in page["issues"].as_array().into_iter().flatten() {
+        let comments: Vec<&Value> = issue["fields"]["comment"]["comments"].as_array().into_iter().flatten().collect();
+        let mine = |c: &Value| c["author"]["accountId"].as_str() == Some(account_id);
+        let answered = comments.iter().filter(|c| mine(c)).filter_map(|c| time(c)).max();
+        for c in comments.iter().filter(|c| !mine(c)) {
+            let Some(at) = time(c) else { continue };
+            if at < since || answered.is_some_and(|a| a > at) || !mentions(&c["body"], account_id) {
+                continue;
+            }
+            out.push(Mention {
+                key: issue["key"].as_str().unwrap_or_default().into(),
+                summary: issue["fields"]["summary"].as_str().unwrap_or_default().into(),
+                comment_id: c["id"].as_str().unwrap_or_default().into(),
+                author: c["author"]["displayName"].as_str().unwrap_or_default().into(),
+                created: c["created"].as_str().unwrap_or_default().into(),
+            });
+        }
+    }
+    out
+}
+
+/// Whether an ADF node or any node inside it is a mention of `account_id`.
+fn mentions(node: &Value, account_id: &str) -> bool {
+    (node["type"].as_str() == Some("mention") && node["attrs"]["id"].as_str() == Some(account_id))
+        || node["content"].as_array().is_some_and(|nodes| nodes.iter().any(|n| mentions(n, account_id)))
 }
 
 fn space(p: &Value, archived: bool) -> Space {
@@ -485,6 +537,33 @@ mod tests {
         assert_eq!(keys(0), vec![("OLD".into(), None)]);
         assert_eq!(keys(365), vec![("OLD".into(), None)]);
         assert_eq!(keys(400), vec![("OLD".into(), None)]);
+    }
+
+    #[test]
+    fn finds_unanswered_mentions() {
+        let since = chrono::DateTime::parse_from_rfc3339("2026-11-03T00:00:00Z").unwrap().to_utc();
+        let comment = |id: &str, who: &str, at: &str, mention: Option<&str>| {
+            let mut content = vec![json!({ "type": "text", "text": "see " })];
+            content.extend(mention.map(|m| json!({ "type": "mention", "attrs": { "id": m, "text": "@Sam" } })));
+            json!({ "id": id, "author": { "accountId": who, "displayName": who }, "created": at,
+                    "body": { "type": "doc", "content": [{ "type": "paragraph", "content": content }] } })
+        };
+        let page = json!({ "issues": [
+            { "key": "PAY-311", "fields": { "summary": "Webhooks", "comment": { "comments": [
+                comment("1", "priya", "2026-11-09T10:00:00.000+0100", Some("sam")),
+                comment("2", "jonas", "2026-11-09T11:00:00.000+0100", Some("jonas")),
+            ] } } },
+            { "key": "SHOP-142", "fields": { "summary": "Coupons", "comment": { "comments": [
+                comment("3", "maria", "2026-11-08T10:00:00.000+0100", Some("sam")),
+                comment("4", "sam", "2026-11-08T12:00:00.000+0100", None),
+            ] } } },
+            { "key": "OPS-1", "fields": { "summary": "Old", "comment": { "comments": [
+                comment("5", "alex", "2026-10-01T10:00:00.000+0100", Some("sam")),
+            ] } } }
+        ]});
+        let found = mentions_in(&page, "sam", since);
+        assert_eq!(found.iter().map(|m| (m.key.as_str(), m.comment_id.as_str())).collect::<Vec<_>>(), [("PAY-311", "1")], "answered and old ones are left out");
+        assert_eq!(found[0].author, "priya");
     }
 
     #[test]

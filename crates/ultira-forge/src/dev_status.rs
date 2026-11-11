@@ -153,11 +153,15 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
                 name: r["name"].as_str().unwrap_or_default().into(),
                 avatar: r["avatar"].as_str().map(str::to_string),
                 review: if r["approved"].as_bool() == Some(true) { Review::Approved } else { Review::Pending },
+                commit: None,
             })
             .collect(),
         comments: v["commentCount"].as_u64().map(|c| c as u32),
         tasks: None,
         build: None,
+        head: None,
+        checks: Vec::new(),
+        open_tasks: Vec::new(),
     })
 }
 

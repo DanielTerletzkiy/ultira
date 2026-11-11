@@ -53,6 +53,8 @@ pub struct Reviewer {
     pub name: String,
     pub review: Review,
     pub avatar: Option<String>,
+    /// The commit the verdict was given on, when the provider says (GitHub).
+    pub commit: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +81,12 @@ pub struct PullRequest {
     pub tasks: Option<Tasks>,
     /// Combined CI result for the source commit.
     pub build: Option<Build>,
+    /// The source branch's latest commit.
+    pub head: Option<String>,
+    /// The checks `build` combines, by name (empty when the provider only gives counts).
+    pub checks: Vec<Check>,
+    /// What the open tasks ask for (Bitbucket only).
+    pub open_tasks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,6 +101,23 @@ pub enum BuildState {
     Failed,
     Running,
     Stopped,
+}
+
+/// One CI check on the source commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub state: BuildState,
+    pub url: Option<String>,
+}
+
+/// A comment on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub author: String,
+    pub text: String,
+    /// ISO 8601.
+    pub created: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +154,9 @@ impl PullRequest {
         self.reviewers = earlier.reviewers.clone();
         self.tasks = earlier.tasks;
         self.build = earlier.build;
+        self.checks = earlier.checks.clone();
+        self.open_tasks = earlier.open_tasks.clone();
+        self.head = self.head.take().or_else(|| earlier.head.clone());
         self.comments = earlier.comments.or(self.comments);
         self.details = earlier.details;
     }
@@ -140,6 +168,103 @@ impl PullRequest {
     pub fn changes_requested_by(&self) -> Vec<&str> {
         self.reviewers.iter().filter(|r| r.review == Review::ChangesRequested).map(|r| r.name.as_str()).collect()
     }
+
+    /// Where the PR stands, as one answer. Without details (build and tasks unknown) an approved
+    /// PR is never called ready: it waits for its build as far as Ultira knows.
+    pub fn standing(&self) -> Standing {
+        match self.state {
+            PrState::Draft => return Standing::Draft,
+            PrState::Merged => return Standing::Merged,
+            PrState::Declined => return Standing::Declined,
+            PrState::Open => {}
+        }
+        let failed = self.build.is_some_and(|b| b.state == BuildState::Failed);
+        let tasks_open = self.tasks.is_some_and(|t| t.open > 0);
+        if failed || tasks_open || self.reviewers.iter().any(|r| r.review == Review::ChangesRequested) {
+            Standing::Blocked
+        } else if self.approvers().is_empty() {
+            Standing::WaitingForReview
+        } else if !self.details || self.build.is_some_and(|b| b.state == BuildState::Running) {
+            Standing::WaitingForBuild
+        } else {
+            Standing::Ready
+        }
+    }
+
+    /// Your own verdict on the PR; `me` are your names on the providers.
+    pub fn my_review(&self, me: &[String]) -> Option<&Reviewer> {
+        self.reviewers.iter().find(|r| me.iter().any(|m| m.eq_ignore_ascii_case(&r.name)))
+    }
+
+    /// Where a PR you were asked to review stands for you. `reviewed`: the commit your verdict
+    /// was on as Ultira recorded it, for providers that don't say.
+    pub fn queue(&self, me: &[String], reviewed: Option<&str>) -> Queue {
+        if self.state == PrState::Draft {
+            return Queue::Draft;
+        }
+        let Some(mine) = self.my_review(me).filter(|r| r.review != Review::Pending) else { return Queue::NeedsYou };
+        let reviewed = mine.commit.as_deref().or(reviewed);
+        let moved = matches!((reviewed, self.head.as_deref()), (Some(was), Some(now)) if !same_commit(was, now));
+        match mine.review {
+            _ if moved => Queue::Updated,
+            Review::ChangesRequested => Queue::WaitingOnAuthor,
+            _ => Queue::YouApproved,
+        }
+    }
+}
+
+/// Where an open PR stands: what happens next, one answer per PR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Standing {
+    /// Changes requested, a failed build or open tasks.
+    Blocked,
+    /// Approved, nothing blocks it and its build passed (or it has none).
+    Ready,
+    /// Approved and unblocked; the build is still running.
+    WaitingForBuild,
+    /// Nobody approved it yet.
+    WaitingForReview,
+    Draft,
+    Merged,
+    Declined,
+}
+
+/// Where a PR you were asked to review stands for you, in the order the review list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Queue {
+    /// You haven't reviewed it yet.
+    NeedsYou,
+    /// You reviewed it and commits came in since.
+    Updated,
+    /// You requested changes and the author hasn't pushed since.
+    WaitingOnAuthor,
+    /// You approved it and nothing changed since.
+    YouApproved,
+    Draft,
+}
+
+impl Queue {
+    pub const ALL: [Queue; 5] = [Queue::NeedsYou, Queue::Updated, Queue::WaitingOnAuthor, Queue::YouApproved, Queue::Draft];
+
+    /// It's your turn: what Home, the rail and Needs you count.
+    pub fn needs_you(self) -> bool {
+        matches!(self, Queue::NeedsYou | Queue::Updated)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Queue::NeedsYou => "Needs you",
+            Queue::Updated => "Updated since your review",
+            Queue::WaitingOnAuthor => "Waiting on author",
+            Queue::YouApproved => "You approved",
+            Queue::Draft => "Drafts",
+        }
+    }
+}
+
+/// Short (Bitbucket) and full (GitHub) hashes of one commit compare equal.
+fn same_commit(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
 }
 
 impl PullRequest {
@@ -217,10 +342,13 @@ impl PullRequest {
         if self.repo.is_empty() {
             self.repo = other.repo;
         }
+        self.head = self.head.take().or(other.head);
         if !self.details && (other.details || self.reviewers.is_empty()) {
             self.reviewers = other.reviewers;
             self.tasks = other.tasks;
             self.build = other.build;
+            self.checks = other.checks;
+            self.open_tasks = other.open_tasks;
             self.comments = other.comments.or(self.comments);
             self.details = other.details;
         }
@@ -335,6 +463,37 @@ impl Forges {
             Provider::GitHub => self.github.as_ref().map(|c| c.create(repo, pr)),
         }
         .unwrap_or_else(|| anyhow::bail!("{} is not connected — connect it in Settings", repo.provider.label()))
+    }
+
+    /// The PR's latest comments, newest first (not part of [`Forges::enrich`]: one more request
+    /// per PR, asked for when a PR is looked at).
+    pub fn comments(&self, pr: &PullRequest) -> anyhow::Result<Vec<Comment>> {
+        match pr.provider {
+            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.comments(pr)),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.comments(pr)),
+            Provider::GitHub => self.github.as_ref().map(|c| c.comments(pr)),
+        }
+        .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
+    }
+
+    /// Approves the PR as you.
+    pub fn approve(&self, pr: &PullRequest) -> anyhow::Result<()> {
+        match pr.provider {
+            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.approve(pr)),
+            Provider::BitbucketServer => Some(Err(anyhow::anyhow!("approving on Bitbucket Data Center isn't supported yet: approve it there"))),
+            Provider::GitHub => self.github.as_ref().map(|c| c.approve(pr)),
+        }
+        .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
+    }
+
+    /// Merges the PR with the repository's default strategy.
+    pub fn merge(&self, pr: &PullRequest) -> anyhow::Result<()> {
+        match pr.provider {
+            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.merge(pr)),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.merge(pr)),
+            Provider::GitHub => self.github.as_ref().map(|c| c.merge(pr)),
+        }
+        .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
     }
 
     /// Fills in reviewers' verdicts, tasks and build status for up to 60 PRs, in parallel.
@@ -545,6 +704,9 @@ mod tests {
             comments: None,
             tasks: None,
             build: None,
+            head: None,
+            checks: Vec::new(),
+            open_tasks: Vec::new(),
         }
     }
 
@@ -614,6 +776,51 @@ mod tests {
         found.sort();
         assert_eq!(found.pull_requests.len(), 2);
         assert_eq!(found.pull_requests[0].state, PrState::Open);
+    }
+
+    #[test]
+    fn one_standing_per_pr() {
+        let mut p = pr("https://x/1", PrState::Open, "");
+        p.details = true;
+        p.reviewers = vec![reviewer("Alex", Review::Approved), reviewer("Maria", Review::Pending)];
+        assert_eq!(p.standing(), Standing::Ready, "one approval, nothing blocks");
+        p.build = Some(Build { state: BuildState::Running, passed: 1, total: 2 });
+        assert_eq!(p.standing(), Standing::WaitingForBuild);
+        p.tasks = Some(Tasks { open: 1, total: 2 });
+        assert_eq!(p.standing(), Standing::Blocked, "approved but a task is open");
+        p.tasks = None;
+        p.reviewers[1].review = Review::ChangesRequested;
+        assert_eq!(p.standing(), Standing::Blocked, "approved and changes requested");
+        p.reviewers.clear();
+        p.build = None;
+        assert_eq!(p.standing(), Standing::WaitingForReview);
+        p.state = PrState::Draft;
+        p.build = Some(Build { state: BuildState::Failed, passed: 0, total: 1 });
+        assert_eq!(p.standing(), Standing::Draft, "a draft is a draft first");
+    }
+
+    #[test]
+    fn your_review_queue() {
+        let me = ["sam rivera".to_string()];
+        let mut p = pr("https://x/1", PrState::Open, "");
+        p.head = Some("abc123def456".into());
+        p.reviewers = vec![reviewer("Sam Rivera", Review::Pending), reviewer("Alex", Review::Approved)];
+        assert_eq!(p.queue(&me, None), Queue::NeedsYou);
+        p.reviewers[0].review = Review::Approved;
+        assert_eq!(p.queue(&me, Some("abc123def456")), Queue::YouApproved);
+        assert_eq!(p.queue(&me, None), Queue::YouApproved, "no record: assume nothing moved");
+        assert_eq!(p.queue(&me, Some("0000aaaa1111")), Queue::Updated, "commits since your approval");
+        p.reviewers[0].review = Review::ChangesRequested;
+        assert_eq!(p.queue(&me, Some("abc123def456")), Queue::WaitingOnAuthor);
+        p.reviewers[0].commit = Some("abc123def4567890".into());
+        assert_eq!(p.queue(&me, Some("0000aaaa1111")), Queue::WaitingOnAuthor, "the provider's commit wins, full hash vs short");
+        assert!(Queue::Updated.needs_you() && !Queue::WaitingOnAuthor.needs_you());
+        p.state = PrState::Draft;
+        assert_eq!(p.queue(&me, None), Queue::Draft);
+    }
+
+    fn reviewer(name: &str, review: Review) -> Reviewer {
+        Reviewer { name: name.into(), review, avatar: None, commit: None }
     }
 
     #[test]

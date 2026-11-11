@@ -603,6 +603,18 @@ pub fn agent_worktree(repo: &Path, branch: &str, base: Option<&str>) -> Result<O
     checkout_branch(repo, branch, Switching::Never, base)
 }
 
+/// A checkout of someone else's pushed `branch` to review it: fetched from `origin` first, a new
+/// local branch tracks it, and it opens wherever it is checked out already, else in a new
+/// worktree. Like [`agent_worktree`] it never switches the main checkout: your own work stays put.
+pub fn review_worktree(repo: &Path, branch: &str) -> Result<Opened> {
+    let tracking = format!("refs/remotes/origin/{branch}");
+    git_within(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:{tracking}")], Duration::from_secs(30))?;
+    if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_err() {
+        git(repo, &["branch", "--quiet", "--track", branch, &format!("origin/{branch}")])?;
+    }
+    checkout_branch(repo, branch, Switching::Never, None)
+}
+
 /// Adds `pattern` to the repository's local ignore list (`info/exclude`, shared by all
 /// worktrees, never committed) unless it's already there.
 pub fn exclude(repo: &Path, pattern: &str) -> Result<()> {
@@ -826,6 +838,28 @@ mod tests {
         exclude(&repo, ".ultira/").unwrap();
         let text = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
         assert_eq!(text.lines().filter(|l| *l == ".ultira/").count(), 1);
+    }
+
+    #[test]
+    fn review_worktree_tracks_the_pushed_branch() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["clone", "-q", "--bare", repo.to_str().unwrap(), origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        let other = tmp.path().join("other");
+        sh(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        sh(&other, &["switch", "-q", "-c", "PAY-305-tz"]);
+        commit(&other, "PAY-305 local dates");
+        sh(&other, &["push", "-q", "origin", "PAY-305-tz"]);
+
+        let opened = review_worktree(&repo, "PAY-305-tz").unwrap();
+        assert!(matches!(opened.checkout, Checkout::NewWorktree(..)), "{opened:?}");
+        assert_eq!(opened.created, None, "the pushed branch, not a new one from main");
+        assert_eq!(head_branch(&repo).as_deref(), Some("main"), "main checkout untouched");
+        assert_eq!(upstream(&repo, "PAY-305-tz").as_deref(), Some("origin/PAY-305-tz"));
+        let log = git(opened.checkout.path(), &["log", "-1", "--format=%s"]).unwrap();
+        assert_eq!(log.trim(), "PAY-305 local dates");
+        assert!(matches!(review_worktree(&repo, "PAY-305-tz").unwrap().checkout, Checkout::AlreadyThere(p) if p == opened.checkout.path()));
     }
 
     #[test]

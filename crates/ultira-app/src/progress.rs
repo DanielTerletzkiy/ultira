@@ -165,10 +165,13 @@ mod tests {
             url: "https://bitbucket.org/acme/payments-api/pull-requests/217".into(),
             updated: String::new(),
             details: true,
-            reviewers: vec![Reviewer { name: "Priya Natarajan".into(), review: Review::Pending, avatar: None }],
+            reviewers: vec![Reviewer { name: "Priya Natarajan".into(), review: Review::Pending, avatar: None, commit: None }],
             comments: None,
             tasks: None,
             build: None,
+            head: None,
+            checks: Vec::new(),
+            open_tasks: Vec::new(),
         }
     }
 

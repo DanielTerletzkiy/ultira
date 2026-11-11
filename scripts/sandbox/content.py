@@ -577,7 +577,8 @@ def pull_requests(t):
     P = []
 
     def pr(repo, id, title, author, state, source, created, updated, reviewers=(), description="", draft=False, comments=0, tasks=(), statuses=(),
-           destination=None, closed_by=None, reason="", participants=()):
+           destination=None, closed_by=None, reason="", participants=(), said=()):
+        """said: (who, text) of the first comments, oldest first; the mock makes up the rest of `comments`."""
         P.append({
             "repo": repo, "id": id, "title": title, "author": author, "state": state, "draft": draft,
             "source": source, "destination": destination or REPOS[repo]["default"], "created": created, "updated": updated,
@@ -585,7 +586,7 @@ def pull_requests(t):
             "participants": list(participants), "description": description, "comment_count": comments,
             "tasks": [{"state": s, "content": c} for s, c in tasks],
             "statuses": [{"key": k, "name": n, "state": s} for k, n, s in statuses],
-            "closed_by": closed_by, "reason": reason,
+            "closed_by": closed_by, "reason": reason, "said": [list(c) for c in said],
         })
 
     # web-shop
@@ -614,6 +615,12 @@ def pull_requests(t):
        reviewers=[("alex", "approved", t(2, "10:40")), ("maria", None, None)], comments=6,
        tasks=[("RESOLVED", "Rename useCoupon to useCouponCode"), ("UNRESOLVED", "Add a test for expired coupons")],
        statuses=[("build", "Pipeline #2271 · build", "SUCCESSFUL"), ("lint", "Pipeline #2271 · lint", "SUCCESSFUL"), ("e2e", "Pipeline #2271 · e2e", "SUCCESSFUL")],
+       said=[("alex", "Nice and small. Can we call it `useCouponCode`? `useCoupon` reads like it applies one."),
+             ("sam", "Renamed."),
+             ("maria", "What happens with an expired code? I only see the happy path in the tests."),
+             ("sam", "Good point, adding a test for expired coupons."),
+             ("alex", "Approved, the rest is fine for a first version behind the flag."),
+             ("maria", "I'll do a pass on staging this afternoon.")],
        description="Coupon field in the order summary step, server-side validation (SHOP-143) and the discount line (SHOP-144, in progress).\n\nBehind `checkout_v2`.")
     pr("web-shop", 88, "chore(deps): bump axios from 1.7.2 to 1.7.9", "bot", "OPEN", "deps/axios-1.7.9", t(2, "06:00"), t(2, "06:12"),
        reviewers=[("sam", None, None), ("alex", None, None)],
@@ -633,11 +640,19 @@ def pull_requests(t):
     pr("payments-api", 214, "PAY-305 Use the merchant's timezone in payout CSVs", "priya", "OPEN", "PAY-305-payout-csv-timezone", t(6, "09:45"), t(2, "11:20"),
        reviewers=[("sam", "changes_requested", t(2, "11:20")), ("jonas", None, None)], comments=5,
        statuses=[("unit", "Pipeline #1019 · unit tests", "SUCCESSFUL"), ("integration", "Pipeline #1019 · integration tests", "FAILED")],
+       said=[("priya", "Merchants in Berlin saw payouts on the wrong day around midnight. This keeps `payout_date` local and adds `payout_date_utc`."),
+             ("jonas", "Do the finance exports read `payout_date`? They expect UTC today."),
+             ("priya", "They do. I'll point them at the new column in the same release."),
+             ("sam", "The DST switch on the last Sunday of October moves a payout into the next day for Berlin merchants. Please add a test for it."),
+             ("priya", "The integration tests fail on the DST case now, looking into it.")],
        description="`payout_date` in the merchant's timezone, plus a new `payout_date_utc` column.")
     pr("payments-api", 216, "PAY-318 Honour idempotency keys on partial refunds", "sam", "OPEN", "PAY-318-idempotent-partial-refunds", t(3, "11:30"), t(2, "16:45"),
        reviewers=[("priya", "approved", t(2, "16:45")), ("jonas", None, None)], comments=3,
        tasks=[("RESOLVED", "Add a migration for the unique index")],
        statuses=[("unit", "Pipeline #1022 · unit tests", "SUCCESSFUL"), ("integration", "Pipeline #1022 · integration tests", "SUCCESSFUL")],
+       said=[("priya", "The unique index needs a migration, otherwise prod keeps the duplicates."),
+             ("sam", "Added the migration."),
+             ("priya", "Approved, thanks! Let's get Jonas to look at the migration too.")],
        description="Stores the idempotency key per refund (unique index on payment_id + key) and returns the existing refund on a retry.\n\nFixes PAY-318.")
     pr("payments-api", 217, "PAY-311 Retry failed webhooks with exponential backoff", "sam", "OPEN", "feature/PAY-311-retry-webhooks", t(2, "18:35"), t(2, "18:40"),
        draft=True, reviewers=[("priya", None, None), ("jonas", None, None)], comments=1,

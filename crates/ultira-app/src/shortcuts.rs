@@ -44,6 +44,11 @@ actions!(
         TabMine,
         TabTicket,
         NextFilter,
+        TogglePreview,
+        CheckOutPr,
+        CopyBranch,
+        ApprovePr,
+        MergePr,
         Quit,
     ]
 );
@@ -112,6 +117,12 @@ fn table() -> Vec<Shortcut> {
         s!("2", "2", TabMine, Scope::Pages(&["pulls"]), "Opened by you"),
         s!("3", "3", TabTicket, Scope::Pages(&["pulls"]), "Linked to the pinned (or open) ticket"),
         s!("f", "F", NextFilter, Scope::Pages(&["pulls"]), "Next quick filter"),
+        s!("space", "Space", TogglePreview, Scope::Pages(&["pulls"]), "Preview the selected pull request (or close it)"),
+        s!("o", "O", OpenInBrowser, Scope::Pages(&["pulls"]), "Open it in Bitbucket or GitHub"),
+        s!("c", "C", CheckOutPr, Scope::Pages(&["pulls"]), "Check its branch out in a worktree and open the IDE"),
+        s!("y", "Y", CopyBranch, Scope::Pages(&["pulls"]), "Copy its branch name"),
+        s!("a", "A", ApprovePr, Scope::Pages(&["pulls"]), "Approve it"),
+        s!("m", "M", MergePr, Scope::Pages(&["pulls"]), "Merge it when it's ready (asks first)"),
         s!("w", "W", PinTicket, Scope::Pages(&["home", "tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
         s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),
         s!("a", "A", StartAgent, Scope::Pages(&["ticket"]), "Start an agent on this ticket"),
@@ -234,8 +245,9 @@ impl Hub {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| {
-                if let Some(issue) = this.current_issue() {
-                    crate::sandbox::open_url(cx, &issue.url);
+                let url = if this.view == View::PullRequests { this.pr_target().map(|pr| pr.url) } else { this.current_issue().map(|i| i.url.clone()) };
+                if let Some(url) = url {
+                    crate::sandbox::open_url(cx, &url);
                 }
             }))
             .on_action(cx.listener(|this, _: &StartAgent, window, cx| this.open_agent_dialog(window, cx)))
@@ -258,6 +270,18 @@ impl Hub {
                 this.pr_filter = this.pr_filter.next();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+            .on_action(cx.listener(|this, _: &CheckOutPr, _, cx| this.on_pr_target(Hub::checkout_pr, cx)))
+            .on_action(cx.listener(|this, _: &CopyBranch, _, cx| this.on_pr_target(Hub::copy_branch, cx)))
+            .on_action(cx.listener(|this, _: &ApprovePr, _, cx| this.on_pr_target(Hub::approve_pr, cx)))
+            .on_action(cx.listener(|this, _: &MergePr, _, cx| this.on_pr_target(Hub::merge_pr, cx)))
+    }
+
+    /// Runs a PR action on the previewed PR, else the one under the cursor.
+    fn on_pr_target(&mut self, run: fn(&mut Hub, &ultira_forge::PullRequest, &mut Context<Hub>), cx: &mut Context<Self>) {
+        if let Some(pr) = self.pr_target() {
+            run(self, &pr, cx);
+        }
     }
 
     /// Switches view, always to its list (Back returns to the page you were on).
@@ -322,6 +346,8 @@ impl Hub {
             self.clear_search(&input, window, cx);
         } else if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
+        } else if self.pr_preview.is_some() && self.view == View::PullRequests {
+            self.pr_preview = None;
         } else if self.ticket_open && self.view == View::Tickets {
             self.ticket_open = false;
         } else if self.project_open && self.view == View::Projects {
@@ -417,10 +443,10 @@ impl Hub {
                     self.open_project(index, cx);
                 }
             }
+            // The preview pane; O opens the provider's page.
             View::PullRequests => {
-                let cursor = self.pr_cursor.clone();
-                if let Some(url) = cursor.and_then(|c| self.shown_prs(cx).into_iter().find(|p| p.identity() == c).map(|p| p.url.clone())) {
-                    crate::sandbox::open_url(cx, &url);
+                if let Some(id) = self.pr_cursor.clone().filter(|c| self.shown_prs(cx).iter().any(|p| &p.identity() == c)) {
+                    self.preview_pr(id, cx);
                 }
             }
             // Like a click on the row.

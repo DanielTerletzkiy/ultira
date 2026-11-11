@@ -7,11 +7,13 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use ultira_atlassian::{IssueQuery, IssueSummary, StatusCategory};
+use ultira_forge::PullRequest;
 
 use crate::hub::{Hub, View};
 use crate::nav;
 use crate::pulls::PrTab;
 use crate::theme::{self, APP, BORDER, CARD, GREEN, MAIN, SIDEBAR, TEXT, TEXT_FAINT, TEXT_MUTED, c};
+use crate::tickets::ago;
 use crate::ui::{self, TooltipText};
 
 impl Hub {
@@ -23,7 +25,7 @@ impl Hub {
         let tickets = (doing > 0).then(|| (doing.to_string(), format!("Tickets · {doing} in progress")));
         let prs = match (self.review_count(), crate::pulls::unavailable(&self.reviewing)) {
             (None, Some(note)) => Some(("—".to_string(), format!("Pull requests · {note}"))),
-            (Some(n), note) if n > 0 => Some((n.to_string(), format!("Pull requests · {n} waiting for your review{}", note.map(|n| format!(" · {n}")).unwrap_or_default()))),
+            (Some(n), note) if n > 0 => Some((n.to_string(), format!("Pull requests · {n} need{} your review{}", if n == 1 { "s" } else { "" }, note.map(|n| format!(" · {n}")).unwrap_or_default()))),
             _ => None,
         };
         let waiting = self.agents_needing_you().len();
@@ -122,7 +124,7 @@ impl Hub {
             View::PullRequests => {
                 out.push(ui::section_label("Filters").into_any_element());
                 let mut tabs = vec![
-                    (PrTab::Reviewing, IconName::Eye, "Waiting for review".to_string(), self.overview_known(&self.reviewing).then_some(self.reviewing.pull_requests.len())),
+                    (PrTab::Reviewing, IconName::Eye, "Needs your review".to_string(), self.review_count()),
                     (PrTab::Mine, IconName::User, "Opened by me".to_string(), self.overview_known(&self.mine).then_some(self.mine.pull_requests.len())),
                 ];
                 if let Some(key) = self.pr_ticket() {
@@ -156,15 +158,32 @@ impl Hub {
             View::Home | View::Projects => {}
         }
 
-        // Needs you, on every screen, grouped by why. One row per ticket: the pinned one has its
-        // card below, and a ticket whose agent waits shows up as that agent.
+        // Needs you, on every screen, grouped by why. What belongs here: agents waiting for you,
+        // reviews that are your turn, your own PRs blocked on you (changes requested, a failed
+        // build), unanswered @mentions and new assignments you haven't opened. One row per
+        // ticket: a ticket whose agent waits shows up as that agent.
         let agents: Vec<ultira_agents::Agent> = self.agents_needing_you().into_iter().cloned().collect();
-        let seen: Vec<String> = self.context.iter().map(|c| c.key.clone()).chain(agents.iter().filter_map(|a| a.issue_key())).collect();
-        let doing: Vec<IssueSummary> =
-            self.assigned_by_status().into_iter().filter(|i| i.status.category == StatusCategory::InProgress && !seen.contains(&i.key)).cloned().collect();
+        let agent_keys: Vec<String> = agents.iter().filter_map(|a| a.issue_key()).collect();
+        let waiting_agent = |pr: &&PullRequest| pr_key(pr).is_some_and(|k| agent_keys.contains(&k));
+        let reviews: Vec<PullRequest> = self.needing_review().into_iter().filter(|pr| !waiting_agent(pr)).cloned().collect();
+        let blocked: Vec<PullRequest> = self.blocked_mine().into_iter().filter(|pr| !waiting_agent(pr)).cloned().collect();
+        let unread = |prefix: &str| -> Vec<&crate::watch::Entry> { self.activity.entries.iter().filter(|e| !e.read && e.key.starts_with(prefix)).collect() };
+        let mut mentions: Vec<(String, String)> = Vec::new();
+        for m in &self.mentions {
+            let key = format!("mention|{}|{}", m.key, m.comment_id);
+            if unread("mention|").iter().any(|e| e.key == key) && !agent_keys.contains(&m.key) && !mentions.iter().any(|(k, _)| *k == m.key) {
+                mentions.push((m.key.clone(), format!("{} mentioned you {} · {}", m.author, ago(&m.created), m.summary)));
+            }
+        }
+        let fresh: Vec<IssueSummary> = self
+            .assigned
+            .iter()
+            .filter(|i| unread("assigned|").iter().any(|e| e.ticket.as_deref() == Some(i.key.as_str())))
+            .filter(|i| !agent_keys.contains(&i.key) && !mentions.iter().any(|(k, _)| *k == i.key))
+            .cloned()
+            .collect();
         let reviews_trouble = crate::pulls::unavailable(&self.reviewing);
-        let review_count = self.review_count().unwrap_or(0);
-        if agents.is_empty() && doing.is_empty() && review_count == 0 && reviews_trouble.is_none() {
+        if agents.is_empty() && reviews.is_empty() && blocked.is_empty() && mentions.is_empty() && fresh.is_empty() && reviews_trouble.is_none() {
             return out;
         }
         out.push(ui::section_label("Needs you").into_any_element());
@@ -188,13 +207,14 @@ impl Hub {
             );
         }
 
-        if review_count > 0 || reviews_trouble.is_some() {
+        if !reviews.is_empty() || reviews_trouble.is_some() {
             out.push(
-                needs_header("needs-reviews-header", "Reviews", self.overview_count(&self.reviewing))
+                needs_header("needs-reviews-header", "Reviews", self.review_count_label())
                     .cursor_pointer()
                     .hover(|el| el.text_color(c(TEXT)))
-                    .tooltip_text("All pull requests waiting for your review")
+                    .tooltip_text("Pull requests waiting for your review: not reviewed yet, or changed since you did")
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.pr_filter = crate::pulls::PrFilter::All;
                         this.set_pr_tab(PrTab::Reviewing, cx);
                         this.go_to(View::PullRequests, cx);
                     }))
@@ -204,37 +224,44 @@ impl Hub {
         if let Some(note) = reviews_trouble {
             out.push(div().flex_shrink_0().px_3().pb_1().child(ui::faint(note)).into_any_element());
         }
-        for pr in self.reviewing.pull_requests.iter().take(3) {
-            let url = pr.url.clone();
-            let key = ultira_git::issue_key(&pr.title).or_else(|| pr.source_branch.as_deref().and_then(ultira_git::issue_key));
-            let text = if key.is_some() { with_key(key, pr.title.clone()) } else { format!("#{} {}", pr.number, pr.title) };
+        for pr in reviews.into_iter().take(3) {
+            let why = match self.queue_of(&pr) {
+                ultira_forge::Queue::Updated => format!("New commits since your review · {} #{}", pr.repo, pr.number),
+                _ => format!("{} asks for your review · {} #{}", pr.author, pr.repo, pr.number),
+            };
+            out.push(pr_needs_row("needs-review", IconName::Eye, theme::AMBER, &pr, why, cx));
+        }
+
+        if !blocked.is_empty() {
+            out.push(needs_header("needs-blocked-header", "Your PRs blocked", blocked.len().to_string()).into_any_element());
+        }
+        let me = self.me_names();
+        for pr in blocked.into_iter().take(3) {
+            let why = format!("{} · {} #{}", crate::pulls::standing_note(&pr, &me), pr.repo, pr.number);
+            out.push(pr_needs_row("needs-blocked", IconName::CircleX, theme::RED, &pr, why, cx));
+        }
+
+        if !mentions.is_empty() {
+            out.push(needs_header("needs-mentions-header", "Mentions", mentions.len().to_string()).into_any_element());
+        }
+        for (key, why) in mentions.into_iter().take(3) {
+            let summary = self.assigned.iter().chain(&self.issues).find(|i| i.key == key).map(|i| i.summary.clone());
+            let text = with_key(Some(key.clone()), summary.unwrap_or_default());
             out.push(
-                needs_row(SharedString::from(format!("needs-review-{}", pr.identity())), IconName::Eye, theme::AMBER, text, format!("{} asks for your review · {} #{}", pr.author, pr.repo, pr.number))
-                    .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
+                needs_row(SharedString::from(format!("needs-mention-{key}")), IconName::AtSign, theme::BLUE, text, why)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
                     .into_any_element(),
             );
         }
 
-        if !doing.is_empty() {
-            out.push(
-                needs_header("needs-doing-header", "In progress", doing.len().to_string())
-                    .cursor_pointer()
-                    .hover(|el| el.text_color(c(TEXT)))
-                    .tooltip_text("All tickets assigned to you")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.query != IssueQuery::Assigned {
-                            this.set_query(IssueQuery::Assigned, cx);
-                        }
-                        this.go_to(View::Tickets, cx);
-                    }))
-                    .into_any_element(),
-            );
+        if !fresh.is_empty() {
+            out.push(needs_header("needs-new-header", "New for you", fresh.len().to_string()).into_any_element());
         }
-        for issue in doing.into_iter().take(3) {
+        for issue in fresh.into_iter().take(3) {
             let why = format!("Assigned to you · {} · {}", issue.status.name, issue.priority.as_deref().unwrap_or("no priority"));
             let key = issue.key.clone();
             out.push(
-                needs_row(SharedString::from(format!("needs-doing-{key}")), IconName::CircleDot, theme::BLUE, format!("{} {}", issue.key, issue.summary), why)
+                needs_row(SharedString::from(format!("needs-new-{key}")), IconName::CircleDot, theme::BLUE, format!("{} {}", issue.key, issue.summary), why)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
                     .into_any_element(),
             );
@@ -422,6 +449,21 @@ fn needs_row(id: impl Into<ElementId>, icon: IconName, hex: u32, text: String, w
         .tooltip_text(why)
         .child(Icon::new(icon).xsmall().text_color(c(hex)))
         .child(div().flex_1().truncate().child(text))
+}
+
+/// A Needs-you row for a PR, led by its ticket key (else its number); opens its preview.
+fn pr_needs_row(id: &str, icon: IconName, hex: u32, pr: &PullRequest, why: String, cx: &mut Context<Hub>) -> AnyElement {
+    let key = pr_key(pr);
+    let text = if key.is_some() { with_key(key, pr.title.clone()) } else { format!("#{} {}", pr.number, pr.title) };
+    let target = pr.clone();
+    needs_row(SharedString::from(format!("{id}-{}", pr.identity())), icon, hex, text, why)
+        .on_click(cx.listener(move |this, _, _, cx| this.open_pr(&target, cx)))
+        .into_any_element()
+}
+
+/// The ticket a PR is for, by its title or branch.
+fn pr_key(pr: &PullRequest) -> Option<String> {
+    ultira_git::issue_key(&pr.title).or_else(|| pr.source_branch.as_deref().and_then(ultira_git::issue_key))
 }
 
 /// `text` led by the ticket key, unless it names it already.

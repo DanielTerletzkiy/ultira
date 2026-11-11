@@ -205,10 +205,13 @@ fn demo_prs(key: &str) -> ultira_forge::Found {
         target_branch: Some("main".into()),
         url: format!("https://bitbucket.org/{repo}/pull-requests/{n}"),
         updated: updated.into(),
-        reviewers: reviewers.into_iter().map(|(name, review)| Reviewer { name: name.into(), review, avatar: None }).collect(),
+        reviewers: reviewers.into_iter().map(|(name, review)| Reviewer { name: name.into(), review, avatar: None, commit: None }).collect(),
         comments: Some(n as u32 % 5),
         tasks: None,
         build: None,
+        head: None,
+        checks: Vec::new(),
+        open_tasks: Vec::new(),
     };
     let mut found = ultira_forge::Found::default();
     found.merge([
@@ -248,10 +251,13 @@ fn demo_reviews() -> ultira_forge::Found {
         target_branch: Some("main".into()),
         url: format!("https://bitbucket.org/{repo}/pull-requests/{n}"),
         updated: updated.into(),
-        reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending, avatar: None }],
+        reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending, avatar: None, commit: None }],
         comments: Some(2),
         tasks: None,
         build: None,
+        head: None,
+        checks: Vec::new(),
+        open_tasks: Vec::new(),
     };
     let mut found = ultira_forge::Found::default();
     found.merge([

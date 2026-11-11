@@ -269,6 +269,8 @@ impl Hub {
     pub(crate) fn open_ticket(&mut self, key: String, cx: &mut Context<Self>) {
         self.view = View::Tickets;
         self.ticket_open = true;
+        // Seen: its mentions and the assignment leave Needs you.
+        self.activity.mark_read(|e| e.ticket.as_deref() == Some(key.as_str()));
         if self.selected_issue.as_deref() != Some(key.as_str()) || self.current_issue().is_none() {
             self.select_issue(key, cx);
         }

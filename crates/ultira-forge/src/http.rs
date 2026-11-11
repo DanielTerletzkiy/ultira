@@ -71,6 +71,16 @@ pub fn post(agent: &ureq::Agent, url: &str, auth: &str, body: &Value) -> Result<
     read(response)
 }
 
+pub fn put(agent: &ureq::Agent, url: &str, auth: &str, body: &Value) -> Result<Value> {
+    let response = agent
+        .put(sandboxed(url).as_ref())
+        .header("Authorization", auth)
+        .header("Accept", "application/json")
+        .header("User-Agent", "ultira")
+        .send_json(body)?;
+    read(response)
+}
+
 /// Raw bytes (images), with optional auth. Fails on non-2xx.
 pub fn get_bytes(agent: &ureq::Agent, url: &str, auth: Option<&str>) -> Result<Vec<u8>> {
     let mut request = agent.get(sandboxed(url).as_ref()).header("User-Agent", "ultira");

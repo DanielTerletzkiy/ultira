@@ -7,17 +7,17 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{Build, BuildState, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
+use crate::{Build, BuildState, Check, Comment, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
 
 const API: &str = "https://api.bitbucket.org/2.0";
 const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,values.author.links.avatar.href,\
-values.source.branch.name,values.destination.branch.name,values.destination.repository.full_name,\
+values.source.branch.name,values.source.commit.hash,values.destination.branch.name,values.destination.repository.full_name,\
 values.links.html.href,values.updated_on,values.comment_count,values.participants.role,\
 values.participants.approved,values.participants.state,values.participants.user.display_name,\
 values.participants.user.links.avatar.href";
 
 /// The same fields for a single pull request (no `values.` prefix).
-const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,author.links.avatar.href,source.branch.name,destination.branch.name,\
+const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,author.links.avatar.href,source.branch.name,source.commit.hash,destination.branch.name,\
 destination.repository.full_name,links.html.href,updated_on,comment_count,participants.role,participants.approved,\
 participants.state,participants.user.display_name,participants.user.links.avatar.href";
 
@@ -100,29 +100,66 @@ impl BitbucketCloud {
 
     /// Adds reviewers' verdicts, open tasks and build status to `pr`.
     pub fn enrich(&self, pr: &mut PullRequest) -> Result<()> {
-        let base = format!("{API}/repositories/{}/pullrequests/{}", pr.repo, pr.number);
+        let base = pr_api(pr);
         if let Some(full) = parse_pr(&self.get(&format!("{base}?fields={DETAIL_FIELDS}"))?) {
             pr.reviewers = full.reviewers;
             pr.comments = full.comments.or(pr.comments);
             pr.source_branch = full.source_branch.or(pr.source_branch.take());
             pr.target_branch = full.target_branch.or(pr.target_branch.take());
+            pr.head = full.head.or(pr.head.take());
         }
-        let tasks = self.get(&format!("{base}/tasks?pagelen=100&fields=values.state"))?;
-        let states: Vec<&str> = tasks["values"].as_array().into_iter().flatten().filter_map(|t| t["state"].as_str()).collect();
-        if !states.is_empty() {
-            let open = states.iter().filter(|s| **s == "UNRESOLVED").count() as u32;
-            pr.tasks = Some(Tasks { open, total: states.len() as u32 });
+        let tasks = self.get(&format!("{base}/tasks?pagelen=100&fields=values.state,values.content.raw"))?;
+        let tasks: Vec<&Value> = tasks["values"].as_array().into_iter().flatten().collect();
+        if !tasks.is_empty() {
+            let open: Vec<String> = tasks.iter().filter(|t| t["state"].as_str() == Some("UNRESOLVED")).map(|t| t["content"]["raw"].as_str().unwrap_or_default().to_string()).collect();
+            pr.tasks = Some(Tasks { open: open.len() as u32, total: tasks.len() as u32 });
+            pr.open_tasks = open;
         }
-        let statuses = self.get(&format!("{base}/statuses?pagelen=50&fields=values.state"))?;
-        pr.build = Build::combine(statuses["values"].as_array().into_iter().flatten().filter_map(|s| {
-            Some(match s["state"].as_str()? {
-                "SUCCESSFUL" => BuildState::Passed,
-                "FAILED" => BuildState::Failed,
-                "INPROGRESS" => BuildState::Running,
-                _ => BuildState::Stopped,
+        let statuses = self.get(&format!("{base}/statuses?pagelen=50&fields=values.state,values.name,values.key,values.url"))?;
+        pr.checks = statuses["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                let state = match s["state"].as_str()? {
+                    "SUCCESSFUL" => BuildState::Passed,
+                    "FAILED" => BuildState::Failed,
+                    "INPROGRESS" => BuildState::Running,
+                    _ => BuildState::Stopped,
+                };
+                let name = s["name"].as_str().or(s["key"].as_str()).unwrap_or("build").to_string();
+                Some(Check { name, state, url: s["url"].as_str().map(str::to_string) })
             })
-        }));
+            .collect();
+        pr.build = Build::combine(pr.checks.iter().map(|c| c.state));
         Ok(())
+    }
+
+    /// The latest comments, newest first; deleted ones are left out.
+    pub fn comments(&self, pr: &PullRequest) -> Result<Vec<Comment>> {
+        let page = self.get(&format!(
+            "{}/comments?pagelen=20&sort=-created_on&fields=values.user.display_name,values.content.raw,values.created_on,values.deleted",
+            pr_api(pr)
+        ))?;
+        Ok(page["values"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| !c["deleted"].as_bool().unwrap_or(false))
+            .map(|c| Comment {
+                author: c["user"]["display_name"].as_str().unwrap_or_default().into(),
+                text: c["content"]["raw"].as_str().unwrap_or_default().into(),
+                created: c["created_on"].as_str().unwrap_or_default().into(),
+            })
+            .collect())
+    }
+
+    pub fn approve(&self, pr: &PullRequest) -> Result<()> {
+        http::post(&self.agent, &format!("{}/approve", pr_api(pr)), &self.auth, &serde_json::json!({})).map(|_| ())
+    }
+
+    pub fn merge(&self, pr: &PullRequest) -> Result<()> {
+        http::post(&self.agent, &format!("{}/merge", pr_api(pr)), &self.auth, &serde_json::json!({})).map(|_| ())
     }
 
     /// Follows `next` links (capped) so long lists aren't cut at one page.
@@ -153,6 +190,10 @@ impl BitbucketCloud {
             Err(err) => Err(err),
         }
     }
+}
+
+fn pr_api(pr: &PullRequest) -> String {
+    format!("{API}/repositories/{}/pullrequests/{}", pr.repo, pr.number)
 }
 
 fn parse_page(page: &Value) -> Vec<PullRequest> {
@@ -192,11 +233,15 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
                     (_, Some("changes_requested")) => Review::ChangesRequested,
                     _ => Review::Pending,
                 },
+                commit: None,
             })
             .collect(),
         comments: v["comment_count"].as_u64().map(|c| c as u32),
         tasks: None,
         build: None,
+        head: v["source"]["commit"]["hash"].as_str().map(str::to_string),
+        checks: Vec::new(),
+        open_tasks: Vec::new(),
     })
 }
 
@@ -226,7 +271,7 @@ mod tests {
         let page = serde_json::json!({ "values": [{
             "id": 100, "title": "FFMTF-2070 restrict iptables", "state": "OPEN", "draft": false,
             "author": { "display_name": "Daniel Terletzkiy" },
-            "source": { "branch": { "name": "FFMTF-2070-go-live" } },
+            "source": { "branch": { "name": "FFMTF-2070-go-live" }, "commit": { "hash": "4f1c2a9b7e3d" } },
             "destination": { "branch": { "name": "main" }, "repository": { "full_name": "check24/fvk-infrastructure" } },
             "links": { "html": { "href": "https://bitbucket.org/check24/fvk-infrastructure/pull-requests/100" } },
             "updated_on": "2026-11-09T10:00:00.000000+00:00", "comment_count": 3,
@@ -241,6 +286,7 @@ mod tests {
         let pr = &prs[0];
         assert_eq!((pr.number, pr.state, pr.repo.as_str()), (100, PrState::Open, "check24/fvk-infrastructure"));
         assert_eq!(pr.source_branch.as_deref(), Some("FFMTF-2070-go-live"));
+        assert_eq!(pr.head.as_deref(), Some("4f1c2a9b7e3d"));
         assert_eq!(pr.reviewers.iter().map(|r| r.review).collect::<Vec<_>>(), [Review::Approved, Review::ChangesRequested]);
         assert!(pr.mentions("FFMTF-2070"));
         assert_eq!(prs[1].state, PrState::Declined);

@@ -1230,7 +1230,7 @@ class Mock:
             if rest == "/pullrequests" and method == "POST":
                 pr = self.bb_create(repo, body if isinstance(body, dict) else {})
                 return 201, self.bb_pr_json(pr), {"Location": f"{BB_API}/repositories/{ws}/{repo}/pullrequests/{pr['id']}"}
-            m = re.fullmatch(r"/pullrequests/(\d+)(/tasks|/statuses|/comments|/activity)?", rest)
+            m = re.fullmatch(r"/pullrequests/(\d+)(/tasks|/statuses|/comments|/activity|/approve|/merge)?", rest)
             if m:
                 pr = self.state["prs"].get(f"{repo}#{m.group(1)}")
                 if not pr:
@@ -1242,6 +1242,25 @@ class Mock:
                     return 200, self.project(self.paginate([self.bb_task_json(pr, n, t) for n, t in enumerate(pr["tasks"], 1)], query, base, path, raw_query, 10, cap=100), fields), {}
                 if sub == "/statuses":
                     return 200, self.project(self.paginate([self.bb_status_json(pr, s) for s in pr["statuses"]], query, base, path, raw_query, 10, cap=100), fields), {}
+                if sub == "/comments":
+                    comments = self.bb_comments(pr)
+                    if (query.get("sort") or [""])[0] == "-created_on":
+                        comments.reverse()
+                    return 200, self.project(self.paginate(comments, query, base, path, raw_query, 10, cap=100), fields), {}
+                if sub == "/approve" and method == "POST":
+                    if pr["state"] != "OPEN":
+                        raise bb_error(400, "You can't approve a pull request that isn't open.")
+                    if pr["author"] == self.me:
+                        raise bb_error(400, "You can't approve your own pull request.")
+                    self.apply_op({"op": "pr_review", "repo": repo, "id": pr["id"], "user": self.me, "state": "approved"})
+                    return 200, {"type": "participant", "user": self.bb_user(self.me), "role": "REVIEWER", "approved": True, "state": "approved"}, {}
+                if sub == "/merge" and method == "POST":
+                    if pr["state"] != "OPEN" or pr.get("draft"):
+                        raise bb_error(400, "This pull request can't be merged: it is a draft or not open.")
+                    self.apply_op({"op": "pr_merge", "repo": repo, "id": pr["id"], "by": self.me})
+                    return 200, self.bb_pr_json(pr), {}
+                if method != "GET":
+                    raise bb_error(405, "Method not allowed")
                 return 200, self.project(self.paginate([], query, base, path, raw_query, 10), fields), {}
         raise bb_error(404, "Resource not found", detail="There is no API hosted at this URL.\n\nFor information about our API's, please refer to the documentation at: https://developer.atlassian.com/bitbucket/api/2/reference/")
 
@@ -1316,6 +1335,25 @@ class Mock:
                       "diffstat": {"href": f"{api}/diffstat"}, "comments": {"href": f"{api}/comments"}, "activity": {"href": f"{api}/activity"},
                       "merge": {"href": f"{api}/merge"}, "decline": {"href": f"{api}/decline"}, "statuses": {"href": f"{api}/statuses"}},
         }
+
+    def bb_comments(self, pr):
+        """`comment_count` comments, oldest first: the PR's own `said`, then filler from its
+        reviewers and author, spread between its creation and last update."""
+        filler = ["Looks good to me.", "Small nit inline, otherwise fine.", "Can you add a test for this?", "Done, thanks for the review.",
+                  "Rebased on main.", "Works on staging."]
+        people = [r["user"] for r in pr["reviewers"]] + [pr["author"]]
+        said = [tuple(c) for c in pr.get("said") or []]
+        count = pr["comment_count"]
+        start, end = parse(pr["created"]), parse(pr["updated"])
+        out = []
+        for n in range(count):
+            who, text = said[n] if n < len(said) else (people[n % len(people)], filler[n % len(filler)])
+            at = start + (end - start) * (n + 1) / (count + 1)
+            out.append({"id": pr["id"] * 1000 + n + 1, "type": "pullrequest_comment", "created_on": bitbucket_time(at), "updated_on": bitbucket_time(at),
+                        "content": {"type": "rendered", "raw": text, "markup": "markdown", "html": f"<p>{text}</p>"},
+                        "user": self.bb_user(who), "deleted": False, "pending": False,
+                        "links": {"html": {"href": f"https://bitbucket.org/acme/{pr['repo']}/pull-requests/{pr['id']}#comment-{pr['id'] * 1000 + n + 1}"}}})
+        return out
 
     def bb_task_json(self, pr, n, t):
         created = parse(pr["created"])

@@ -13,13 +13,17 @@
 //!   remembers keys already notified, across restarts, so the same appearance is never announced
 //!   twice while a genuinely new one (re-assigned later, review re-requested) still is. Detail
 //!   changes need no ledger: they only fire on a transition between two checks.
+//!
+//! What was announced also goes to the [`Activity`] log (Home's Activity card), and [`Reviewed`]
+//! remembers which commit each of your reviews was on.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Utc};
 use ultira_atlassian::IssueSummary;
-use ultira_forge::{BuildState, PrState, PullRequest};
+use serde_json::{Value, json};
+use ultira_forge::{BuildState, PrState, PullRequest, Review};
 
 /// Clock skew and API lag between "updated" stamps and our check times.
 const SLACK: Duration = Duration::minutes(10);
@@ -117,6 +121,8 @@ pub enum Event {
     Merged(PrSnapshot),
     Declined(PrSnapshot),
     Comments { pr: PrSnapshot, new: u32 },
+    /// Someone @mentioned you in a ticket comment you haven't answered.
+    Mentioned { key: String, summary: String, by: String, comment: String, at: Option<DateTime<Utc>> },
 }
 
 impl Event {
@@ -129,6 +135,7 @@ impl Event {
         match self {
             Event::Assigned { key, updated, .. } => Some(format!("assigned|{key}|{}", at(*updated))),
             Event::ReviewRequested(pr) => Some(format!("review|{}|{}", pr.id, at(pr.updated))),
+            Event::Mentioned { key, comment, .. } => Some(format!("mention|{key}|{comment}")),
             _ => None,
         }
     }
@@ -206,13 +213,8 @@ pub struct Ledger {
 
 impl Ledger {
     pub fn load() -> Self {
-        let path = dirs::data_dir().map(|d| d.join("ultira/notified.json"));
-        let seen = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, i64>>(&bytes).ok())
-            .unwrap_or_default();
-        Ledger { path, seen }
+        let (path, seen) = load("notified.json");
+        Ledger { path, seen: serde_json::from_value(seen).unwrap_or_default() }
     }
 
     /// Drops appearances already notified and records the new ones; transitions pass through.
@@ -232,13 +234,162 @@ impl Ledger {
     }
 
     fn save(&self) {
-        let Some(path) = &self.path else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        save(self.path.as_ref(), &json!(self.seen));
+    }
+}
+
+/// `name` in Ultira's data folder, and what it holds (`null` when missing or unreadable).
+fn load(name: &str) -> (Option<PathBuf>, Value) {
+    let path = dirs::data_dir().map(|d| d.join("ultira").join(name));
+    let value = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    (path, value)
+}
+
+fn save(path: Option<&PathBuf>, value: &Value) {
+    let Some(path) = path else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        let _ = std::fs::write(path, bytes);
+    }
+}
+
+/// The commit each of your reviews was on, for providers that don't say (Bitbucket): taken
+/// when Ultira first sees the verdict, kept while the verdict stands, so commits pushed after it
+/// show the PR as updated since your review. A verdict seen for the first time is assumed to be
+/// on the current commit: the best there is to know.
+#[derive(Debug, Default)]
+pub struct Reviewed {
+    path: Option<PathBuf>,
+    /// PR identity → (verdict, commit, when noted).
+    verdicts: BTreeMap<String, (String, String, i64)>,
+}
+
+impl Reviewed {
+    pub fn load() -> Self {
+        let (path, verdicts) = load("reviewed.json");
+        Reviewed { path, verdicts: serde_json::from_value(verdicts).unwrap_or_default() }
+    }
+
+    /// Notes your new verdicts on `prs` (`me`: your names) and forgets withdrawn ones.
+    pub fn observe<'a>(&mut self, prs: impl Iterator<Item = &'a PullRequest>, me: &[String], now: DateTime<Utc>) {
+        let mut changed = false;
+        for pr in prs {
+            let (Some(head), Some(mine)) = (&pr.head, pr.my_review(me)) else { continue };
+            let verdict = match mine.review {
+                Review::Approved => "approved",
+                Review::ChangesRequested => "changes",
+                Review::Pending => {
+                    changed |= self.verdicts.remove(&pr.identity()).is_some();
+                    continue;
+                }
+            };
+            if self.verdicts.get(&pr.identity()).is_none_or(|(was, ..)| was != verdict) {
+                self.verdicts.insert(pr.identity(), (verdict.to_string(), head.clone(), now.timestamp()));
+                changed = true;
+            }
         }
-        if let Ok(bytes) = serde_json::to_vec(&self.seen) {
-            let _ = std::fs::write(path, bytes);
+        if changed {
+            let cutoff = (now - Duration::days(LEDGER_DAYS)).timestamp();
+            self.verdicts.retain(|_, (.., at)| *at >= cutoff);
+            save(self.path.as_ref(), &json!(self.verdicts));
         }
+    }
+
+    /// The commit your standing verdict on `pr` was on.
+    pub fn commit(&self, pr: &PullRequest) -> Option<&str> {
+        self.verdicts.get(&pr.identity()).map(|(_, commit, _)| commit.as_str())
+    }
+}
+
+/// One thing that happened, as Home's Activity card lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// [`Event::key`] for appearances, else made unique by its time.
+    pub key: String,
+    pub at: i64,
+    pub title: String,
+    pub body: String,
+    /// Where it leads (a `notify::Link` tag).
+    pub tag: String,
+    /// The ticket it is about, so opening the ticket marks it read.
+    pub ticket: Option<String>,
+    pub read: bool,
+}
+
+/// Everything announced (or that would have been, with notifications off), newest first and
+/// persisted, with what you have looked at.
+#[derive(Debug, Default)]
+pub struct Activity {
+    path: Option<PathBuf>,
+    pub entries: Vec<Entry>,
+}
+
+/// Entries kept; older ones fall off.
+const ACTIVITY_KEPT: usize = 200;
+
+impl Activity {
+    pub fn load() -> Self {
+        let (path, value) = load("activity.json");
+        let entries = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                Some(Entry {
+                    key: e["key"].as_str()?.into(),
+                    at: e["at"].as_i64()?,
+                    title: e["title"].as_str()?.into(),
+                    body: e["body"].as_str().unwrap_or_default().into(),
+                    tag: e["tag"].as_str().unwrap_or_default().into(),
+                    ticket: e["ticket"].as_str().map(str::to_string),
+                    read: e["read"].as_bool().unwrap_or(true),
+                })
+            })
+            .collect();
+        Activity { path, entries }
+    }
+
+    /// Adds entries not logged yet (by key), newest first.
+    pub fn add(&mut self, new: Vec<Entry>) {
+        let mut added = false;
+        for entry in new {
+            if !self.entries.iter().any(|e| e.key == entry.key) {
+                self.entries.push(entry);
+                added = true;
+            }
+        }
+        if added {
+            self.entries.sort_by_key(|e| std::cmp::Reverse(e.at));
+            self.entries.truncate(ACTIVITY_KEPT);
+            self.save();
+        }
+    }
+
+    pub fn unread(&self) -> usize {
+        self.entries.iter().filter(|e| !e.read).count()
+    }
+
+    /// Marks the entries `which` selects as read.
+    pub fn mark_read(&mut self, which: impl Fn(&Entry) -> bool) {
+        let mut changed = false;
+        for entry in self.entries.iter_mut().filter(|e| !e.read && which(e)) {
+            entry.read = true;
+            changed = true;
+        }
+        if changed {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let entries: Vec<Value> = self
+            .entries
+            .iter()
+            .map(|e| json!({ "key": e.key, "at": e.at, "title": e.title, "body": e.body, "tag": e.tag, "ticket": e.ticket, "read": e.read }))
+            .collect();
+        save(self.path.as_ref(), &Value::Array(entries));
     }
 }
 
@@ -396,10 +547,13 @@ mod tests {
             target_branch: None,
             url: "https://x/1".into(),
             updated: "2026-11-10T11:59:00Z".into(),
-            reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending, avatar: None }],
+            reviewers: vec![Reviewer { name: "Daniel Terletzkiy".into(), review: Review::Pending, avatar: None, commit: None }],
             comments: Some(0),
             tasks: None,
             build: None,
+            head: None,
+            checks: Vec::new(),
+            open_tasks: Vec::new(),
         };
         let mut approved = base.clone();
         approved.reviewers[0].review = Review::Approved;
@@ -408,6 +562,65 @@ mod tests {
         assert!(before.prs.values().all(|p| p.review_requested));
         assert!(after.prs.values().all(|p| !p.review_requested), "already reviewed by me");
         assert!(diff(&before, &after).is_empty(), "my own approval isn't announced");
+    }
+
+    #[test]
+    fn a_verdict_keeps_the_commit_it_was_first_seen_on() {
+        use ultira_forge::{Provider, Reviewer};
+        let me = vec!["Sam Rivera".to_string()];
+        let mut pr = PullRequest {
+            provider: Provider::BitbucketCloud,
+            details: true,
+            repo: "acme/api".into(),
+            number: 214,
+            title: "PAY-305".into(),
+            state: PrState::Open,
+            author: "Priya".into(),
+            author_avatar: None,
+            source_branch: None,
+            target_branch: None,
+            url: "https://bitbucket.org/acme/api/pull-requests/214".into(),
+            updated: String::new(),
+            reviewers: vec![Reviewer { name: "Sam Rivera".into(), review: Review::ChangesRequested, avatar: None, commit: None }],
+            comments: None,
+            tasks: None,
+            build: None,
+            head: Some("aaa111".into()),
+            checks: Vec::new(),
+            open_tasks: Vec::new(),
+        };
+        let mut reviewed = Reviewed::default();
+        reviewed.observe([&pr].into_iter(), &me, t(0));
+        assert_eq!(reviewed.commit(&pr), Some("aaa111"));
+        pr.head = Some("bbb222".into());
+        reviewed.observe([&pr].into_iter(), &me, t(0));
+        assert_eq!(reviewed.commit(&pr), Some("aaa111"), "a push doesn't move your verdict");
+        assert_eq!(pr.queue(&me, reviewed.commit(&pr)), ultira_forge::Queue::Updated);
+        pr.reviewers[0].review = Review::Approved;
+        reviewed.observe([&pr].into_iter(), &me, t(0));
+        assert_eq!(reviewed.commit(&pr), Some("bbb222"), "a new verdict is on the new commit");
+        pr.reviewers[0].review = Review::Pending;
+        reviewed.observe([&pr].into_iter(), &me, t(0));
+        assert_eq!(reviewed.commit(&pr), None);
+    }
+
+    #[test]
+    fn activity_logs_each_entry_once_newest_first() {
+        let entry = |key: &str, at: i64, ticket: Option<&str>| Entry {
+            key: key.into(),
+            at,
+            title: key.into(),
+            body: String::new(),
+            tag: String::new(),
+            ticket: ticket.map(str::to_string),
+            read: false,
+        };
+        let mut activity = Activity::default();
+        activity.add(vec![entry("a", 1, Some("ABC-1")), entry("b", 2, None)]);
+        activity.add(vec![entry("a", 1, Some("ABC-1"))]);
+        assert_eq!(activity.entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        activity.mark_read(|e| e.ticket.as_deref() == Some("ABC-1"));
+        assert_eq!(activity.unread(), 1);
     }
 
     #[test]

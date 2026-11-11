@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{Build, BuildState, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
+use crate::{Build, BuildState, Check, Comment, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
 
 const API: &str = "https://api.github.com";
 
@@ -67,6 +67,9 @@ impl GitHub {
             comments: Some(0),
             tasks: None,
             build: None,
+            head: None,
+            checks: Vec::new(),
+            open_tasks: Vec::new(),
         })
     }
 
@@ -90,31 +93,68 @@ impl GitHub {
                 "CHANGES_REQUESTED" => Review::ChangesRequested,
                 _ => continue,
             };
+            let commit = r["commit_id"].as_str().map(str::to_string);
             verdicts.retain(|v| v.name != name);
-            verdicts.push(Reviewer { name: name.into(), review, avatar });
+            verdicts.push(Reviewer { name: name.into(), review, avatar, commit });
         }
         for r in v["requested_reviewers"].as_array().into_iter().flatten() {
             if let Some(name) = r["login"].as_str()
                 && !verdicts.iter().any(|v| v.name == name)
             {
                 let avatar = r["avatar_url"].as_str().map(str::to_string);
-                verdicts.push(Reviewer { name: name.into(), review: Review::Pending, avatar });
+                verdicts.push(Reviewer { name: name.into(), review: Review::Pending, avatar, commit: None });
             }
         }
         pr.reviewers = verdicts;
 
-        if let Some(sha) = v["head"]["sha"].as_str() {
+        pr.head = v["head"]["sha"].as_str().map(str::to_string);
+        if let Some(sha) = &pr.head {
             let checks = http::get(&self.agent, &format!("{API}/repos/{}/commits/{sha}/check-runs?per_page=100", pr.repo), &self.auth)?;
-            pr.build = Build::combine(checks["check_runs"].as_array().into_iter().flatten().map(|c| {
-                match (c["status"].as_str(), c["conclusion"].as_str()) {
-                    (Some("completed"), Some("success" | "neutral" | "skipped")) => BuildState::Passed,
-                    (Some("completed"), Some("cancelled")) => BuildState::Stopped,
-                    (Some("completed"), _) => BuildState::Failed,
-                    _ => BuildState::Running,
-                }
-            }));
+            pr.checks = checks["check_runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|c| Check {
+                    name: c["name"].as_str().unwrap_or("check").into(),
+                    state: match (c["status"].as_str(), c["conclusion"].as_str()) {
+                        (Some("completed"), Some("success" | "neutral" | "skipped")) => BuildState::Passed,
+                        (Some("completed"), Some("cancelled")) => BuildState::Stopped,
+                        (Some("completed"), _) => BuildState::Failed,
+                        _ => BuildState::Running,
+                    },
+                    url: c["html_url"].as_str().map(str::to_string),
+                })
+                .collect();
+            pr.build = Build::combine(pr.checks.iter().map(|c| c.state));
         }
         Ok(())
+    }
+
+    /// The latest conversation comments (not those on diff lines), newest first.
+    pub fn comments(&self, pr: &PullRequest) -> Result<Vec<Comment>> {
+        let list = http::get(&self.agent, &format!("{API}/repos/{}/issues/{}/comments?per_page=100", pr.repo, pr.number), &self.auth)?;
+        let mut comments: Vec<Comment> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| Comment {
+                author: c["user"]["login"].as_str().unwrap_or_default().into(),
+                text: c["body"].as_str().unwrap_or_default().into(),
+                created: c["created_at"].as_str().unwrap_or_default().into(),
+            })
+            .collect();
+        comments.reverse();
+        Ok(comments)
+    }
+
+    pub fn approve(&self, pr: &PullRequest) -> Result<()> {
+        let url = format!("{API}/repos/{}/pulls/{}/reviews", pr.repo, pr.number);
+        http::post(&self.agent, &url, &self.auth, &serde_json::json!({ "event": "APPROVE" })).map(|_| ())
+    }
+
+    pub fn merge(&self, pr: &PullRequest) -> Result<()> {
+        let url = format!("{API}/repos/{}/pulls/{}/merge", pr.repo, pr.number);
+        http::put(&self.agent, &url, &self.auth, &serde_json::json!({})).map(|_| ())
     }
 
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {
@@ -172,6 +212,9 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
         comments: None,
         tasks: None,
         build: None,
+        head: None,
+        checks: Vec::new(),
+        open_tasks: Vec::new(),
     })
 }
 

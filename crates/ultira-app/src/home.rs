@@ -7,11 +7,11 @@ use gpui_kit::component::{Icon, Selectable, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::{IssueSummary, StatusCategory};
-use ultira_forge::{Found, Review};
+use ultira_forge::{Found, PullRequest};
 
 use crate::hub::{Hub, View};
 use crate::progress::Next;
-use crate::pulls::{PrTab, pr_row, unavailable};
+use crate::pulls::{PrTab, pr_row, standing_summary, unavailable};
 use crate::settings::SettingsSection;
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, GREEN, TEXT, TEXT_FAINT, TEXT_MUTED, c};
@@ -19,6 +19,8 @@ use crate::tickets::{ago, type_hex, type_icon};
 use crate::ui::{self, TooltipText};
 
 pub(crate) const HOME_ROWS: usize = 7;
+/// Entries the Activity card shows.
+const ACTIVITY_ROWS: usize = 8;
 
 /// What pinning does, wherever it is offered.
 pub(crate) const PIN_HINT: &str = "Home and the sidebar then track its branch, push, pull request and merge. Jira isn't changed.";
@@ -47,9 +49,8 @@ impl Hub {
     pub(crate) fn render_home_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let doing = self.assigned.iter().filter(|i| i.status.category == StatusCategory::InProgress).count();
         let review = self.review_count();
-        let mine_open = self.mine.pull_requests.iter().filter(|p| p.state.is_open()).count();
-        let approved = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::Approved)).count();
-        let changes = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::ChangesRequested)).count();
+        let mine_open: Vec<&PullRequest> = self.mine.pull_requests.iter().filter(|p| p.state.is_open()).collect();
+        let blocked = self.blocked_mine().len();
         let setup = self.render_setup(cx);
 
         let mut parts = Vec::new();
@@ -58,8 +59,8 @@ impl Hub {
             None if !self.reviewing.errors.is_empty() => parts.push("can't see your reviews right now".to_string()),
             _ => {}
         }
-        if changes > 0 {
-            parts.push(format!("changes requested on {changes} of yours"));
+        if blocked > 0 {
+            parts.push(format!("{blocked} of yours blocked"));
         }
         if let Some(ctx) = &self.context {
             parts.push(format!("working on {}", ctx.key));
@@ -95,24 +96,42 @@ impl Hub {
             None if !self.overview_known(found) => caption("loading…".into()),
             None => caption(known),
         };
+        // The PR cards open their list on the PR page.
+        let open_list = |card: Div, id: &'static str, tip: &'static str, tab: PrTab| {
+            card.id(id).cursor_pointer().hover(|el| el.bg(c(theme::HOVER))).tooltip_text(tip).on_click(cx.listener(move |this, _, _, cx| {
+                this.pr_filter = crate::pulls::PrFilter::All;
+                this.set_pr_tab(tab, cx);
+                this.go_to(View::PullRequests, cx);
+            }))
+        };
         let stats = h_flex()
             .flex_shrink_0()
             .gap_4()
-            .child(ui::stat_card(
-                IconName::Eye,
-                "Needs your review",
-                self.overview_count(&self.reviewing),
-                pr_caption(&self.reviewing, match (review, self.reviews_age()) {
-                    (_, Some(age)) => format!("Updated {age}"),
-                    (Some(0), None) => "nothing waiting".into(),
-                    _ => "pull requests".into(),
-                }),
+            .child(open_list(
+                ui::stat_card(
+                    IconName::Eye,
+                    "Needs your review",
+                    self.review_count_label(),
+                    pr_caption(&self.reviewing, match (review, self.reviews_age()) {
+                        (_, Some(age)) => format!("Updated {age}"),
+                        (Some(0), None) => "nothing waiting".into(),
+                        _ => "pull requests".into(),
+                    }),
+                ),
+                "home-stat-review",
+                "Show the pull requests waiting for your review",
+                PrTab::Reviewing,
             ))
-            .child(ui::stat_card(
-                IconName::GitPullRequest,
-                "Your open PRs",
-                if self.overview_known(&self.mine) { mine_open.to_string() } else { "—".into() },
-                pr_caption(&self.mine, format!("{approved} approved · {changes} {} changes", if changes == 1 { "needs" } else { "need" })),
+            .child(open_list(
+                ui::stat_card(
+                    IconName::GitPullRequest,
+                    "Your open PRs",
+                    if self.overview_known(&self.mine) { mine_open.len().to_string() } else { "—".into() },
+                    pr_caption(&self.mine, standing_summary(mine_open.iter().copied())),
+                ),
+                "home-stat-mine",
+                "Show your open pull requests",
+                PrTab::Mine,
             ))
             .child(match self.jira {
                 Some(_) => ui::stat_card(IconName::CircleDot, "Tickets in progress", doing.to_string(), caption(format!("of {} assigned to you", self.assigned.len()))),
@@ -129,7 +148,7 @@ impl Hub {
                         .flex_shrink_0()
                         .items_start()
                         .gap_5()
-                        .child(v_flex().flex_1().min_w_0().gap_5().child(self.render_home_tickets(cx)))
+                        .child(v_flex().flex_1().min_w_0().gap_5().child(self.render_home_tickets(cx)).child(self.render_activity(cx)))
                         .child(
                             v_flex()
                                 .w(px(460.))
@@ -335,6 +354,11 @@ impl Hub {
         let tab = if self.pr_tab == PrTab::Mine { PrTab::Mine } else { PrTab::Reviewing };
         let found = self.prs_for(tab);
         let me = self.me_names();
+        // Only what is your turn, like the count says; the rest is on the PR page.
+        let rows: Vec<PullRequest> = match tab {
+            PrTab::Reviewing => self.needing_review().into_iter().cloned().collect(),
+            _ => found.pull_requests.clone(),
+        };
         let seg = |id: &'static str, label: String, value: PrTab| {
             ui::segment(id, label, tab == value).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
         };
@@ -343,7 +367,7 @@ impl Hub {
                 ui::card_header("Pull requests", "")
                     .child(
                         ui::segmented()
-                            .child(seg("home-review", format!("Review · {}", self.overview_count(&self.reviewing)), PrTab::Reviewing))
+                            .child(seg("home-review", format!("Review · {}", self.review_count_label()), PrTab::Reviewing))
                             .child(seg("home-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine)),
                     ),
             )
@@ -358,6 +382,8 @@ impl Hub {
                             })),
                         ),
                     )
+                } else if rows.is_empty() && !found.pull_requests.is_empty() {
+                    el.child(ui::empty(IconName::GitPullRequest, "Nothing needs you", "You reviewed the rest: they wait on their authors."))
                 } else if found.pull_requests.is_empty() {
                     // Never "Inbox zero" before the first answer or while a provider fails.
                     el.child(match (self.overview_loading || !self.overview_loaded, found.errors.is_empty(), tab) {
@@ -368,10 +394,13 @@ impl Hub {
                         (false, true, _) => ui::empty(IconName::GitPullRequest, "All clear", "You have no open pull requests."),
                     })
                 } else {
-                    el.children(found.pull_requests.iter().take(HOME_ROWS).enumerate().map(|(i, pr)| pr_row(1000 + i, pr, false, &me)))
+                    el.children(rows.iter().take(HOME_ROWS).enumerate().map(|(i, pr)| {
+                        let target = pr.clone();
+                        pr_row(1000 + i, pr, false, &me).on_click(cx.listener(move |this, _, _, cx| this.open_pr(&target, cx)))
+                    }))
                 }
             })
-            .when(found.pull_requests.len() > HOME_ROWS, |el| {
+            .when(found.pull_requests.len() > rows.len().min(HOME_ROWS), |el| {
                 el.child(
                     h_flex()
                         .id("home-all-prs")
@@ -387,6 +416,54 @@ impl Hub {
                         .child(format!("View all {}", found.pull_requests.len())),
                 )
             })
+    }
+
+    /// What happened lately (what notifications announced, or would have), newest first; a dot
+    /// marks what you haven't looked at. Opening a ticket or previewing a PR marks its entries read.
+    fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let unread = self.activity.unread();
+        let entries: Vec<crate::watch::Entry> = self.activity.entries.iter().take(ACTIVITY_ROWS).cloned().collect();
+        ui::card()
+            .child(
+                ui::card_header("Activity", if unread > 0 { format!("{unread} new") } else { String::new() }).when(unread > 0, |el| {
+                    el.child(ui::outline_button("activity-read", None, "Mark all read").h(px(28.)).text_size(px(13.)).on_click(cx.listener(|this, _, _, cx| {
+                        this.activity.mark_read(|_| true);
+                        cx.notify();
+                    })))
+                }),
+            )
+            .when(entries.is_empty(), |el| {
+                el.child(div().px_5().pb_4().child(ui::faint("Nothing yet. New tickets, review requests, approvals, builds, comments and mentions show up here as they happen.")))
+            })
+            .children(entries.into_iter().enumerate().map(|(i, entry)| {
+                let at = chrono::DateTime::from_timestamp(entry.at, 0).map(|t| ago(&t.to_rfc3339())).unwrap_or_default();
+                let (key, tag) = (entry.key.clone(), entry.tag.clone());
+                h_flex()
+                    .id(("activity", i))
+                    .px_5()
+                    .py_2()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(c(theme::BORDER_SUBTLE))
+                    .cursor_pointer()
+                    .hover(|el| el.bg(c(theme::HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.activity.mark_read(|e| e.key == key);
+                        if let Some(link) = crate::notify::Link::parse(&tag) {
+                            this.follow(link, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().w(px(8.)).flex_shrink_0().when(!entry.read, |el| el.child(ui::dot(theme::accent(), 8.))))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(14.)).when(!entry.read, |el| el.font_medium()).text_color(c(if entry.read { TEXT_MUTED } else { TEXT })).truncate().child(entry.title))
+                            .child(ui::faint(entry.body.replace('\n', " · ")).truncate()),
+                    )
+                    .child(div().flex_shrink_0().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(at))
+            }))
     }
 
     /// The pinned ticket's journey: branch → push → pull request → merge, with its branches and PRs.

@@ -7,19 +7,28 @@ use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::{load_secret, secret};
-use ultira_forge::{BitbucketCloud, BitbucketServer, Forges, Found, GitHub, PrState, Provider, PullRequest, Query, RepoRef, Review, dev_status};
+use ultira_forge::{BitbucketCloud, BitbucketServer, BuildState, Forges, Found, GitHub, PrState, Provider, PullRequest, Query, Queue, RepoRef, Review, Standing, dev_status};
 
 use crate::details::{pr_hex, pr_icon};
 use crate::hub::{Hub, View};
+use crate::projects::short_home;
+use crate::scan;
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED, c};
 use crate::tickets::ago;
+use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
 
+/// Comments the preview pane lists, newest first.
+const PREVIEW_COMMENTS: usize = 5;
+
+/// A PR's latest comments, or why they couldn't be fetched; `None` while they load.
+pub(crate) type Comments = Option<Result<Vec<ultira_forge::Comment>, String>>;
 
 /// Every PR for a ticket: a search of repos with a branch for it, your own PRs for it in any
 /// state (merged ones lose their branch), and Jira's development panel; with details.
@@ -45,17 +54,15 @@ pub(crate) fn find_ticket_prs(jira: Option<&ultira_atlassian::Jira>, forges: &Fo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrFilter {
     All,
-    /// You're a reviewer and haven't approved yet.
-    NotApprovedByMe,
-    Approved,
+    Ready,
+    Blocked,
     ChangesRequested,
     BuildFailing,
     OpenTasks,
 }
 
 impl PrFilter {
-    const ALL: [PrFilter; 6] =
-        [PrFilter::All, PrFilter::NotApprovedByMe, PrFilter::Approved, PrFilter::ChangesRequested, PrFilter::BuildFailing, PrFilter::OpenTasks];
+    const ALL: [PrFilter; 6] = [PrFilter::All, PrFilter::Ready, PrFilter::Blocked, PrFilter::ChangesRequested, PrFilter::BuildFailing, PrFilter::OpenTasks];
 
     /// The next chip (F on the PR page).
     pub(crate) fn next(self) -> Self {
@@ -66,24 +73,35 @@ impl PrFilter {
     fn label(self) -> &'static str {
         match self {
             PrFilter::All => "All",
-            PrFilter::NotApprovedByMe => "Not approved by me",
-            PrFilter::Approved => "Approved",
+            PrFilter::Ready => "Ready to merge",
+            PrFilter::Blocked => "Blocked",
             PrFilter::ChangesRequested => "Changes requested",
             PrFilter::BuildFailing => "Build failing",
             PrFilter::OpenTasks => "Open tasks",
         }
     }
 
-    fn matches(self, pr: &PullRequest, me: Option<&str>) -> bool {
+    fn matches(self, pr: &PullRequest) -> bool {
         match self {
             PrFilter::All => true,
-            PrFilter::NotApprovedByMe => me.is_some_and(|me| pr.reviewers.iter().any(|r| r.name == me && r.review != Review::Approved)),
-            PrFilter::Approved => pr.reviewers.iter().any(|r| r.review == Review::Approved),
+            PrFilter::Ready => pr.standing() == Standing::Ready,
+            PrFilter::Blocked => pr.standing() == Standing::Blocked,
             PrFilter::ChangesRequested => pr.reviewers.iter().any(|r| r.review == Review::ChangesRequested),
-            PrFilter::BuildFailing => pr.build.is_some_and(|b| b.state == ultira_forge::BuildState::Failed),
+            PrFilter::BuildFailing => pr.build.is_some_and(|b| b.state == BuildState::Failed),
             PrFilter::OpenTasks => pr.tasks.is_some_and(|t| t.open > 0),
         }
     }
+}
+
+/// PR list order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrSort {
+    /// Most recently updated first.
+    Updated,
+    /// Least recently updated first: what has waited longest.
+    WaitingLongest,
+    /// Most pressing first (blocked, then ready, then waiting), then by the ticket's priority.
+    Priority,
 }
 
 /// Free-text match on title, repository, branches, author and `#number`.
@@ -284,9 +302,55 @@ impl Hub {
         self.overview_loaded && (found.errors.is_empty() || found.carried)
     }
 
-    /// How many PRs wait for your review, when that is known.
+    /// Where a PR you were asked to review stands for you.
+    pub(crate) fn queue_of(&self, pr: &PullRequest) -> Queue {
+        pr.queue(&self.me_names(), self.reviewed.commit(pr))
+    }
+
+    /// The review requests by queue (Needs you first), most recently updated first within each.
+    pub(crate) fn review_queue(&self) -> Vec<(Queue, &PullRequest)> {
+        let mut prs: Vec<(Queue, &PullRequest)> = self.reviewing.pull_requests.iter().map(|pr| (self.queue_of(pr), pr)).collect();
+        prs.sort_by(|(qa, a), (qb, b)| qa.cmp(qb).then_with(|| b.updated.cmp(&a.updated)));
+        prs
+    }
+
+    /// Review requests that are your turn: not reviewed yet, or commits came in since you did.
+    pub(crate) fn needing_review(&self) -> Vec<&PullRequest> {
+        self.review_queue().into_iter().filter(|(q, _)| q.needs_you()).map(|(_, pr)| pr).collect()
+    }
+
+    /// How many PRs need your review, when that is known. Home, the rail, the sidebar and the PR
+    /// page all count this, never the raw review requests.
     pub(crate) fn review_count(&self) -> Option<usize> {
-        self.overview_known(&self.reviewing).then_some(self.reviewing.pull_requests.len())
+        self.overview_known(&self.reviewing).then(|| self.needing_review().len())
+    }
+
+    /// "4" (or "—" while unknown): [`Hub::review_count`] for labels.
+    pub(crate) fn review_count_label(&self) -> String {
+        self.review_count().map_or("—".into(), |n| n.to_string())
+    }
+
+    /// Your open PRs something blocks that only you can fix: changes requested or a failed build.
+    pub(crate) fn blocked_mine(&self) -> Vec<&PullRequest> {
+        self.mine
+            .pull_requests
+            .iter()
+            .filter(|pr| pr.state == PrState::Open && (!pr.changes_requested_by().is_empty() || pr.build.is_some_and(|b| b.state == BuildState::Failed)))
+            .collect()
+    }
+
+    /// A PR Ultira knows, by identity; the overview lists' copies are the freshest.
+    pub(crate) fn pr_by_id(&self, id: &str) -> Option<&PullRequest> {
+        [&self.reviewing, &self.mine].into_iter().chain(self.ticket_prs.values()).flat_map(|f| f.pull_requests.iter()).find(|pr| pr.identity() == id)
+    }
+
+    /// The Jira priority of the PR's ticket, when Ultira has the ticket (lower is more urgent).
+    fn ticket_priority(&self, pr: &PullRequest) -> u8 {
+        let key = ultira_git::issue_key(&pr.title).or_else(|| pr.source_branch.as_deref().and_then(ultira_git::issue_key));
+        let priority = key.and_then(|key| {
+            self.assigned.iter().chain(&self.issues).chain(self.issue.iter().map(|i| &i.summary)).find(|i| i.key == key).and_then(|i| i.priority.clone())
+        });
+        crate::tickets::priority_rank(priority.as_deref())
     }
 
     /// An overview list's size for a label, "—" while it isn't known.
@@ -353,8 +417,11 @@ impl Hub {
                 reviewing.keep_failed_from(&this.reviewing);
                 this.mine = mine;
                 this.reviewing = reviewing;
+                let me = this.me_names();
+                this.reviewed.observe(this.mine.pull_requests.iter().chain(&this.reviewing.pull_requests), &me, chrono::Utc::now());
                 this.overview_loading = false;
                 this.overview_loaded = true;
+                this.refresh_preview(cx);
                 this.mark_synced(true);
                 this.recheck_logins(cx);
                 this.fetch_avatars(cx);
@@ -418,44 +485,234 @@ impl Hub {
     fn texted_prs(&self, cx: &App) -> Vec<PullRequest> {
         let q = self.pr_search.read(cx).value().trim().to_lowercase();
         let found = self.prs_for(self.pr_tab);
-        found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &q)).cloned().collect()
+        found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &q) && !(self.pr_hide_drafts && pr.state == PrState::Draft)).cloned().collect()
     }
 
-    /// Chips offered on this tab ("Not approved by me" only where you review).
-    fn pr_filters(&self) -> Vec<PrFilter> {
-        PrFilter::ALL.into_iter().filter(|f| *f != PrFilter::NotApprovedByMe || (self.pr_tab == PrTab::Reviewing && self.me.is_some())).collect()
-    }
-
-    fn active_pr_filter(&self) -> PrFilter {
-        if self.pr_filters().contains(&self.pr_filter) { self.pr_filter } else { PrFilter::All }
-    }
-
-    /// Exactly the rows the PR list shows, in order (also what the keyboard cursor walks).
+    /// Exactly the rows the PR list shows, in order (also what the keyboard cursor walks): the
+    /// review requests grouped by where they stand for you, each group in the chosen order.
     pub(crate) fn shown_prs(&self, cx: &App) -> Vec<PullRequest> {
-        let me = self.me.as_ref().map(|u| u.name.as_str());
-        let filter = self.active_pr_filter();
-        self.texted_prs(cx).into_iter().filter(|pr| filter.matches(pr, me)).collect()
+        let mut prs: Vec<PullRequest> = self.texted_prs(cx).into_iter().filter(|pr| self.pr_filter.matches(pr)).collect();
+        match self.pr_sort {
+            PrSort::Updated => prs.sort_by(|a, b| b.updated.cmp(&a.updated)),
+            PrSort::WaitingLongest => prs.sort_by(|a, b| a.updated.cmp(&b.updated)),
+            PrSort::Priority => prs.sort_by_key(|pr| (pr.standing(), self.ticket_priority(pr), pr.updated.clone())),
+        }
+        if self.pr_tab == PrTab::Reviewing {
+            let me = self.me_names();
+            prs.sort_by_key(|pr| pr.queue(&me, self.reviewed.commit(pr)));
+        }
+        prs
+    }
+
+    /// Shows `tab` with `filter` (a stat card's click).
+    fn show_prs(&mut self, tab: PrTab, filter: PrFilter, cx: &mut Context<Self>) {
+        self.pr_filter = filter;
+        self.set_pr_tab(tab, cx);
+        self.set_view(View::PullRequests, cx);
+    }
+
+    /// Opens the PR page on `pr`, previewed, on the tab that lists it.
+    pub(crate) fn open_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        let id = pr.identity();
+        let listed = |found: &Found| found.pull_requests.iter().any(|p| p.identity() == id);
+        self.pr_tab = if listed(&self.reviewing) {
+            PrTab::Reviewing
+        } else if listed(&self.mine) {
+            PrTab::Mine
+        } else {
+            PrTab::Ticket
+        };
+        self.pr_filter = PrFilter::All;
+        self.set_view(View::PullRequests, cx);
+        self.pr_cursor = Some(id.clone());
+        self.preview_pr(id, cx);
+    }
+
+    /// Shows the PR in the preview pane and fetches its latest comments.
+    pub(crate) fn preview_pr(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(pr) = self.pr_by_id(&id).cloned() else { return };
+        self.pr_preview = Some(id);
+        self.activity.mark_read(|e| e.tag.ends_with(&pr.url));
+        self.load_comments(pr, cx);
+        cx.notify();
+    }
+
+    /// Fetches the PR's comments unless those of its current version are there.
+    fn load_comments(&mut self, pr: PullRequest, cx: &mut Context<Self>) {
+        let id = pr.identity();
+        if self.pr_comments.get(&id).is_some_and(|(updated, c)| *updated == pr.updated && matches!(c, Some(Ok(_)))) {
+            return;
+        }
+        // The older comments stay until the new ones are in.
+        let loading = self.pr_comments.get(&id).and_then(|(_, c)| c.clone()).filter(|c| c.is_ok());
+        self.pr_comments.insert(id.clone(), (pr.updated.clone(), loading));
+        let forges = self.forges.clone();
+        let updated = pr.updated.clone();
+        self.background(cx, move || forges.comments(&pr).map_err(|e| format!("{e:#}")), move |this, comments, _| {
+            this.pr_comments.insert(id, (updated, Some(comments)));
+        });
+    }
+
+    /// After a refresh: the previewed PR may have changed, and with it its comments.
+    pub(crate) fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        if let Some(pr) = self.pr_preview.as_deref().and_then(|id| self.pr_by_id(id)).cloned() {
+            self.load_comments(pr, cx);
+        }
+    }
+
+    /// Space on the PR page: previews the row under the cursor, or closes its preview.
+    pub(crate) fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        match self.pr_cursor.clone() {
+            Some(id) if self.pr_preview.as_ref() != Some(&id) => self.preview_pr(id, cx),
+            _ => {
+                self.pr_preview = None;
+                cx.notify();
+            }
+        }
+    }
+
+    /// What a PR action applies to: the previewed PR, else the one under the cursor.
+    pub(crate) fn pr_target(&self) -> Option<PullRequest> {
+        self.pr_preview.as_deref().or(self.pr_cursor.as_deref()).and_then(|id| self.pr_by_id(id)).cloned()
+    }
+
+    /// The local clone of the PR's repository.
+    fn pr_project(&self, pr: &PullRequest) -> Option<usize> {
+        (0..self.projects.len()).find(|&i| self.pr_in_project(pr, i))
+    }
+
+    /// Checks the PR's branch out next to your own work (a worktree, the main checkout stays as it
+    /// is) and opens it in the project's IDE.
+    pub(crate) fn checkout_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        let (Some(index), Some(branch)) = (self.pr_project(pr), pr.source_branch.clone()) else {
+            self.toast(ToastKind::Failed, format!("Can't check out #{}: {}", pr.number, checkout_blocker(pr)), None);
+            return;
+        };
+        let project = &self.projects[index];
+        let (repo, ide) = (project.path.clone(), project.preferred.as_ref().map(|(id, _)| id.clone()));
+        let catalog = self.catalog.clone();
+        let busy = format!("Checking out {branch}…");
+        self.set_message(busy.clone());
+        self.background(
+            cx,
+            move || (ultira_git::review_worktree(&repo, &branch).map_err(|e| format!("{e:#}")), scan::project(&catalog, &repo), branch),
+            move |this, (result, refreshed, branch), cx| {
+                this.settle_message(&busy);
+                this.put_project(refreshed);
+                this.apply_filter(cx);
+                match result {
+                    Ok(opened) => {
+                        let path = opened.checkout.path().to_path_buf();
+                        let place = match &opened.checkout {
+                            ultira_git::Checkout::NewWorktree(..) => format!("new worktree {}", short_home(&path)),
+                            _ => format!("already checked out in {}", short_home(&path)),
+                        };
+                        let open = ToastAction::new("Reveal", move |_, cx| crate::sandbox::reveal(cx, &path));
+                        match ide.and_then(|ide| this.launch_ide(&ide, opened.checkout.path())) {
+                            Some(Ok(ide)) => this.toast(ToastKind::Done, format!("{branch}: {place} · opening in {ide}"), Some(open)),
+                            Some(Err(err)) => this.toast(ToastKind::Failed, format!("{branch}: {place}. {err}"), Some(open)),
+                            None => this.toast(ToastKind::Done, format!("{branch}: {place}"), Some(open)),
+                        }
+                    }
+                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't check out {branch}: {err}"), None),
+                }
+            },
+        );
+    }
+
+    pub(crate) fn copy_branch(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        match &pr.source_branch {
+            Some(branch) => {
+                crate::sandbox::copy(cx, branch.clone());
+                self.toast(ToastKind::Info, format!("Copied {branch}"), None);
+            }
+            None => self.toast(ToastKind::Failed, format!("{} didn't say which branch #{} is from", pr.provider.label(), pr.number), None),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn approve_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        if let Err(why) = self.can_approve(pr) {
+            self.toast(ToastKind::Failed, format!("Can't approve #{}: {why}", pr.number), None);
+            return;
+        }
+        let forges = self.forges.clone();
+        let target = pr.clone();
+        let label = format!("#{} {}", pr.number, pr.title);
+        self.background(cx, move || forges.approve(&target).map_err(|e| write_hint(&e, target.provider)), move |this, result, cx| {
+            match result {
+                Ok(()) => this.toast(ToastKind::Done, format!("Approved {label}"), None),
+                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't approve {label}: {err}"), None),
+            }
+            this.load_pr_overview(cx);
+        });
+    }
+
+    /// Why you can't approve `pr` from here, if you can't.
+    fn can_approve(&self, pr: &PullRequest) -> Result<(), &'static str> {
+        let me = self.me_names();
+        if !pr.state.is_open() {
+            Err("it isn't open")
+        } else if me.iter().any(|m| m.eq_ignore_ascii_case(&pr.author)) {
+            Err("it's your own")
+        } else if pr.my_review(&me).is_some_and(|r| r.review == Review::Approved) {
+            Err("you approved it already")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Merging can't be undone: it asks first, in a toast.
+    pub(crate) fn merge_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        if pr.standing() != Standing::Ready {
+            self.toast(ToastKind::Failed, format!("#{} isn't ready to merge: {}", pr.number, standing_note(pr, &self.me_names())), None);
+            cx.notify();
+            return;
+        }
+        let target = pr.clone();
+        let into = pr.target_branch.as_deref().map(|t| format!(" into {t}")).unwrap_or_default();
+        let ask = format!("Merge #{} {}{into}? This can't be undone.", pr.number, pr.title);
+        self.toast(ToastKind::Info, ask, Some(ToastAction::new("Merge", move |this, cx| this.merge_now(target.clone(), cx))));
+        cx.notify();
+    }
+
+    fn merge_now(&mut self, pr: PullRequest, cx: &mut Context<Self>) {
+        let forges = self.forges.clone();
+        let label = format!("#{} {}", pr.number, pr.title);
+        let busy = format!("Merging {label}…");
+        self.set_message(busy.clone());
+        self.background(cx, move || forges.merge(&pr).map_err(|e| write_hint(&e, pr.provider)), move |this, result, cx| {
+            this.settle_message(&busy);
+            match result {
+                Ok(()) => this.toast(ToastKind::Done, format!("Merged {label}"), None),
+                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
+            }
+            this.load_pr_overview(cx);
+            this.load_prs(cx);
+        });
     }
 
     pub(crate) fn render_prs_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let ticket = self.pr_ticket();
         let tab = self.pr_tab;
         let found = self.prs_for(tab);
+        let me = self.me_names();
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
-        let merged_mine = self.mine.pull_requests.iter().filter(|p| p.state == PrState::Merged).count();
-        let approved = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::Approved)).count();
-        let changes = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::ChangesRequested)).count();
+        let open_mine: Vec<&PullRequest> = self.mine.pull_requests.iter().filter(|p| p.state.is_open()).collect();
+        let ready = open_mine.iter().filter(|p| p.standing() == Standing::Ready).count();
+        let blocked = open_mine.iter().filter(|p| p.standing() == Standing::Blocked).count();
         // Counts of your PRs are no answer while that list isn't known.
         let mine_stat = |n: usize| if self.overview_known(&self.mine) { n.to_string() } else { "—".into() };
 
-        let seg = |id: &'static str, label: String, value: PrTab, tip: &'static str, key: &'static str| {
+        let seg = |id: &'static str, label: String, value: PrTab, tip: String, key: &'static str| {
             ui::segment(id, label, tab == value).tooltip_key(tip, key).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
         };
+        let asked = self.overview_count(&self.reviewing);
         let mut segmented = ui::segmented()
-            .child(seg("prs-reviewing", format!("Review · {}", self.overview_count(&self.reviewing)), PrTab::Reviewing, "Waiting for your review", "1"))
-            .child(seg("prs-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine, "Opened by you", "2"));
+            .child(seg("prs-reviewing", format!("Review · {}", self.review_count_label()), PrTab::Reviewing, format!("Need your review · {asked} asked for it in all"), "1"))
+            .child(seg("prs-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine, "Opened by you".into(), "2"));
         if let Some(key) = &ticket {
-            segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket, "Linked to this ticket", "3"));
+            segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket, "Linked to this ticket".into(), "3"));
         }
         let header = page_header("Pull requests", self.provider_summary())
             .child(segmented)
@@ -464,46 +721,73 @@ impl Hub {
                 this.load_prs(cx);
             })));
 
+        // Each card shows its list: they look clickable, so they are.
+        let filter = self.pr_filter;
+        let stat = |id: &'static str, card: Div, tip: &'static str, shows: (PrTab, PrFilter)| {
+            card.id(id)
+                .cursor_pointer()
+                .hover(|el| el.bg(c(theme::HOVER)))
+                .when((tab, filter) == shows, |el| el.border_color(theme::tint(theme::accent(), 0.6)))
+                .tooltip_text(tip)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_prs(shows.0, shows.1, cx)))
+        };
         let stats = h_flex()
             .flex_shrink_0()
+            .items_stretch()
             .gap_4()
-            .child(ui::stat_card(
-                IconName::Eye,
-                "Waiting for you",
-                self.overview_count(&self.reviewing),
-                match unavailable(&self.reviewing) {
-                    Some(note) => caption(note).text_color(c(theme::AMBER)),
-                    None => caption(self.reviews_age().map_or("review requested".into(), |age| format!("Updated {age}"))),
-                },
+            .child(stat(
+                "stat-review",
+                ui::stat_card(
+                    IconName::Eye,
+                    "Needs your review",
+                    self.review_count_label(),
+                    match unavailable(&self.reviewing) {
+                        Some(note) => caption(note).text_color(c(theme::AMBER)),
+                        None => caption(format!("of {asked} asking you{}", self.reviews_age().map(|age| format!(" · updated {age}")).unwrap_or_default())),
+                    },
+                ),
+                "Show the pull requests waiting for your review",
+                (PrTab::Reviewing, PrFilter::All),
             ))
-            .child(ui::stat_card(
-                IconName::GitPullRequest,
-                "Opened by you",
-                self.overview_count(&self.mine),
-                match unavailable(&self.mine) {
-                    Some(note) => caption(note).text_color(c(theme::AMBER)),
-                    None => caption(format!("{merged_mine} merged recently")),
-                },
+            .child(stat(
+                "stat-mine",
+                ui::stat_card(
+                    IconName::GitPullRequest,
+                    "Opened by you",
+                    self.overview_count(&self.mine),
+                    match unavailable(&self.mine) {
+                        Some(note) => caption(note).text_color(c(theme::AMBER)),
+                        None => caption(standing_summary(open_mine.iter().copied())),
+                    },
+                ),
+                "Show your open pull requests",
+                (PrTab::Mine, PrFilter::All),
             ))
-            .child(ui::stat_card(IconName::CircleCheck, "Approved", mine_stat(approved), caption("of your open PRs".into())))
-            .child(ui::stat_card(IconName::MessageSquareWarning, "Changes requested", mine_stat(changes), caption("need another look".into())));
+            .child(stat(
+                "stat-ready",
+                ui::stat_card(IconName::CircleCheck, "Ready to merge", mine_stat(ready), caption("of yours: approved, nothing blocks".into())),
+                "Show your pull requests that are ready to merge",
+                (PrTab::Mine, PrFilter::Ready),
+            ))
+            .child(stat(
+                "stat-blocked",
+                ui::stat_card(IconName::CircleX, "Blocked", mine_stat(blocked), caption("of yours: changes, builds or tasks".into())),
+                "Show your blocked pull requests",
+                (PrTab::Mine, PrFilter::Blocked),
+            ));
 
         let title = match tab {
-            PrTab::Reviewing => "Waiting for your review".to_string(),
+            PrTab::Reviewing => "Asking for your review".to_string(),
             PrTab::Mine => "Opened by you".to_string(),
             PrTab::Ticket => format!("Linked to {}", ticket.clone().unwrap_or_default()),
         };
-        let me = self.me.as_ref().map(|u| u.name.as_str());
         let texted = self.texted_prs(cx);
-        let filters = self.pr_filters();
-        let filter = self.active_pr_filter();
         let shown = self.shown_prs(cx);
         let cursor = self.pr_cursor.clone();
-        let chips = h_flex().px_5().pb_3().gap_2().flex_wrap().children(filters.iter().map(|&f| {
-            let n = texted.iter().filter(|pr| f.matches(pr, me)).count();
-            let active = f == filter;
+        let preview = self.pr_preview.as_deref().and_then(|id| self.pr_by_id(id));
+        let chip = |id: SharedString, active: bool| {
             h_flex()
-                .id(SharedString::from(format!("pr-filter-{}", f.label())))
+                .id(id)
                 .h(px(28.))
                 .px_3()
                 .gap_1p5()
@@ -518,13 +802,54 @@ impl Hub {
                         el.border_color(c(theme::BORDER)).text_color(c(TEXT_MUTED)).hover(|h| h.bg(c(theme::HOVER)))
                     }
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.pr_filter = f;
-                    cx.notify();
-                }))
-                .child(f.label())
-                .child(div().opacity(0.7).child(n.to_string()))
-        }));
+        };
+        let drafts = found.pull_requests.iter().filter(|p| p.state == PrState::Draft).count();
+        let sort = |id: &'static str, label: &'static str, value: PrSort| {
+            ui::segment(id, label, self.pr_sort == value).on_click(cx.listener(move |this, _, _, cx| {
+                this.pr_sort = value;
+                cx.notify();
+            }))
+        };
+        let chips = h_flex()
+            .px_5()
+            .pb_3()
+            .gap_2()
+            .flex_wrap()
+            .children(PrFilter::ALL.iter().map(|&f| {
+                let n = texted.iter().filter(|pr| f.matches(pr)).count();
+                chip(SharedString::from(format!("pr-filter-{}", f.label())), f == filter)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pr_filter = f;
+                        cx.notify();
+                    }))
+                    .child(f.label())
+                    .child(div().opacity(0.7).child(n.to_string()))
+            }))
+            .when(drafts > 0, |el| {
+                el.child(
+                    chip("pr-hide-drafts".into(), self.pr_hide_drafts)
+                        .tooltip_text(if self.pr_hide_drafts { "Show drafts again" } else { "Leave drafts out of the list" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pr_hide_drafts = !this.pr_hide_drafts;
+                            cx.notify();
+                        }))
+                        .child(Icon::new(if self.pr_hide_drafts { IconName::EyeOff } else { IconName::Eye }).xsmall())
+                        .child("Hide drafts")
+                        .child(div().opacity(0.7).child(drafts.to_string())),
+                )
+            })
+            .child(
+                h_flex()
+                    .ml_auto()
+                    .gap_2()
+                    .child(ui::faint("Sort"))
+                    .child(
+                        ui::segmented()
+                            .child(sort("pr-sort-updated", "Updated", PrSort::Updated))
+                            .child(sort("pr-sort-waiting", "Waiting longest", PrSort::WaitingLongest))
+                            .child(sort("pr-sort-priority", "Priority", PrSort::Priority)),
+                    ),
+            );
         let list = if self.forges.is_empty() && self.forges_checked && tab != PrTab::Ticket && found.pull_requests.is_empty() {
             ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see the pull requests you opened and the ones waiting for your review.")
                 .child(ui::primary_button("connect-provider", None, "Connect a provider").mt_2().on_click(cx.listener(|this, _, _, cx| {
@@ -549,8 +874,13 @@ impl Hub {
         } else if shown.is_empty() {
             // Name exactly what hides the rows, and offer to undo that.
             let query = self.pr_search.read(cx).value().trim().to_string();
-            if texted.is_empty() {
+            if texted.is_empty() && !query.is_empty() {
                 ui::no_matches(format!("No pull request here matches “{query}”."), self.clear_search_button("prs-clear-search", cx))
+            } else if texted.is_empty() {
+                ui::no_matches("Only drafts here, and drafts are hidden.", ui::outline_button("show-drafts", None, "Show drafts").on_click(cx.listener(|this, _, _, cx| {
+                    this.pr_hide_drafts = false;
+                    cx.notify();
+                })))
             } else {
                 let matching = if query.is_empty() { String::new() } else { format!(" of the {} matching “{query}”", texted.len()) };
                 ui::no_matches(
@@ -563,8 +893,29 @@ impl Hub {
             }
             .into_any_element()
         } else {
-            let me = self.me_names();
-            v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true, &me).when(cursor.as_deref() == Some(pr.identity().as_str()), |el| el.bg(c(theme::SELECTED))))).into_any_element()
+            let queues: Vec<Option<Queue>> = shown.iter().map(|pr| (tab == PrTab::Reviewing).then(|| self.queue_of(pr))).collect();
+            let mut rows = Vec::new();
+            if tab == PrTab::Reviewing && filter == PrFilter::All && !queues.iter().flatten().any(|q| q.needs_you()) {
+                rows.push(div().px_5().pb_3().child(ui::faint("Nothing needs your review right now.")).into_any_element());
+            }
+            for (i, pr) in shown.iter().enumerate() {
+                if let Some(queue) = queues[i].filter(|q| i == 0 || queues[i - 1] != Some(*q)) {
+                    rows.push(queue_header(queue, queues.iter().filter(|q| **q == Some(queue)).count()).into_any_element());
+                }
+                let id = pr.identity();
+                let (selected, previewed) = (cursor.as_deref() == Some(id.as_str()), preview.is_some_and(|p| p.identity() == id));
+                rows.push(
+                    pr_row(i, pr, preview.is_none(), &me)
+                        .when(selected || previewed, |el| el.bg(c(theme::SELECTED)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.pr_cursor = Some(id.clone());
+                            this.preview_pr(id.clone(), cx);
+                        }))
+                        .context_menu(self.pr_menu(pr, cx))
+                        .into_any_element(),
+                );
+            }
+            v_flex().children(rows).into_any_element()
         };
         let count = if found.pull_requests.is_empty() && tab != PrTab::Ticket && !self.overview_known(&found) {
             "—".to_string()
@@ -574,9 +925,10 @@ impl Hub {
             format!("{} of {}", shown.len(), found.pull_requests.len())
         };
         let table = ui::card()
-            .flex_shrink_0()
+            .flex_1()
+            .min_w_0()
             .child(ui::card_header(title, count).child(
-                div().w(px(280.)).child(Input::new(&self.pr_search)
+                div().w(px(if preview.is_some() { 200. } else { 280. })).child(Input::new(&self.pr_search)
                     .small()
                     .prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_MUTED)))
                     .when(self.pr_search.read(cx).value().is_empty(), |i| i.suffix(ui::kbd("/")))
@@ -585,8 +937,210 @@ impl Hub {
             .child(chips)
             .when(!found.errors.is_empty(), |el| el.child(ui::warning_banner(&found.errors, found.carried)))
             .child(list);
+        let preview = preview.map(|pr| self.render_pr_preview(pr, cx));
 
-        v_flex().size_full().child(header).child(page_body("prs-page").child(stats).child(table)).into_any_element()
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(page_body("prs-page").child(stats).child(h_flex().flex_shrink_0().items_start().gap_5().child(table).children(preview)))
+            .into_any_element()
+    }
+
+    /// The preview pane: why the PR stands where it does (reviewers, builds, tasks, the latest
+    /// comments) and what to do about it, without leaving Ultira.
+    fn render_pr_preview(&self, pr: &PullRequest, cx: &mut Context<Self>) -> AnyElement {
+        let me = self.me_names();
+        let (label, hex) = standing_pill(pr.standing());
+        let section = |title: String| div().px_5().pt_4().pb_1().child(ui::th(&title));
+        let target = pr.clone();
+        let act = |button: Stateful<Div>, run: fn(&mut Hub, &PullRequest, &mut Context<Hub>), cx: &mut Context<Hub>| {
+            let pr = target.clone();
+            button.on_click(cx.listener(move |this, _, _, cx| run(this, &pr, cx)))
+        };
+        let branches = match (&pr.source_branch, &pr.target_branch) {
+            (Some(s), Some(t)) => format!("{s} → {t}"),
+            (Some(s), None) => s.clone(),
+            _ => String::new(),
+        };
+        let note = (pr.standing() == Standing::Blocked).then(|| standing_note(pr, &me));
+        let checks: Vec<AnyElement> = if pr.checks.is_empty() {
+            let text = match pr.build {
+                Some(b) => format!("{} of {} passed", b.passed, b.total),
+                None if pr.details => "No builds reported".into(),
+                None => "Not loaded yet".into(),
+            };
+            vec![div().px_5().py_1().child(ui::faint(text)).into_any_element()]
+        } else {
+            let mut checks = pr.checks.clone();
+            checks.sort_by_key(|c| c.state != BuildState::Failed);
+            checks
+                .into_iter()
+                .enumerate()
+                .map(|(i, check)| {
+                    let (icon, hex) = build_icon(check.state);
+                    let url = check.url.clone();
+                    h_flex()
+                        .id(("preview-check", i))
+                        .px_5()
+                        .py_1()
+                        .gap_2()
+                        .text_size(px(14.))
+                        .child(Icon::new(icon).small().text_color(c(hex)))
+                        .child(div().flex_1().min_w_0().truncate().child(check.name))
+                        .when_some(url, |el, url| {
+                            el.cursor_pointer()
+                                .hover(|el| el.bg(c(theme::HOVER)))
+                                .tooltip_text("Open the build log")
+                                .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
+                                .child(Icon::new(IconName::ExternalLink).xsmall().text_color(c(TEXT_FAINT)))
+                        })
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let comments: AnyElement = match self.pr_comments.get(&pr.identity()).map(|(_, c)| c) {
+            None | Some(None) => div().px_5().py_1().child(ui::faint("Loading comments…")).into_any_element(),
+            Some(Some(Err(err))) => div().px_5().py_1().text_size(px(13.)).text_color(c(RED)).child(format!("Couldn't load the comments: {err}")).into_any_element(),
+            Some(Some(Ok(list))) if list.is_empty() => div().px_5().py_1().child(ui::faint("No comments yet")).into_any_element(),
+            Some(Some(Ok(list))) => v_flex()
+                .children(list.iter().take(PREVIEW_COMMENTS).map(|comment| {
+                    v_flex()
+                        .px_5()
+                        .py_2()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(ui::avatar(&comment.author, 20.))
+                                .child(div().text_size(px(13.)).font_medium().child(comment.author.clone()))
+                                .child(ui::faint(ago(&comment.created))),
+                        )
+                        .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).line_clamp(3).child(comment.text.clone()))
+                }))
+                .into_any_element(),
+        };
+        let total = pr.comments.map(|n| format!(" · {n}")).unwrap_or_default();
+
+        ui::card()
+            .id("pr-preview")
+            .w(px(380.))
+            .flex_shrink_0()
+            .pb_4()
+            .child(
+                h_flex()
+                    .px_5()
+                    .pt_4()
+                    .gap_2()
+                    .child(ui::pill(label, hex))
+                    .child(div().flex_1().min_w_0().truncate().child(ui::faint(format!("#{} · {}", pr.number, pr.repo))))
+                    .child(ui::ghost_icon("close-preview", IconName::X).tooltip_key("Close", "Space").on_click(cx.listener(|this, _, _, cx| {
+                        this.pr_preview = None;
+                        cx.notify();
+                    }))),
+            )
+            .child(div().px_5().pt_2().text_size(px(16.)).font_semibold().child(pr.title.clone()))
+            .when(!branches.is_empty(), |el| el.child(div().px_5().pt_1().child(ui::faint(branches).truncate())))
+            .child(
+                h_flex()
+                    .px_5()
+                    .pt_2()
+                    .gap_2()
+                    .child(ui::avatar_img(&pr.author, pr.author_avatar.as_deref(), 20.))
+                    .child(ui::faint(format!("{} · updated {}", pr.author, ago(&pr.updated)))),
+            )
+            .when_some(note, |el, note| el.child(div().px_5().pt_3().text_size(px(14.)).font_medium().text_color(c(RED)).child(note)))
+            .child(
+                h_flex()
+                    .px_5()
+                    .pt_3()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(act(ui::outline_button("preview-checkout", Some(IconName::GitBranch), "Check out"), Hub::checkout_pr, cx).tooltip_key(
+                        match self.pr_project(pr) {
+                            Some(i) => format!("Check the branch out in a worktree next to {} and open it in the IDE", self.projects[i].name),
+                            None => checkout_blocker(pr),
+                        },
+                        "C",
+                    ))
+                    .child(act(ui::outline_button("preview-copy", Some(IconName::Copy), "Copy branch"), Hub::copy_branch, cx).tooltip_key("Copy the branch name", "Y"))
+                    .when(self.can_approve(pr).is_ok(), |el| {
+                        el.child(act(ui::outline_button("preview-approve", Some(IconName::CircleCheck), "Approve"), Hub::approve_pr, cx).tooltip_key("Approve as you", "A"))
+                    })
+                    .when(pr.standing() == Standing::Ready, |el| {
+                        el.child(act(ui::accent_button("preview-merge", Some(IconName::GitMerge), "Merge"), Hub::merge_pr, cx).tooltip_key("Merge it (asks first)", "M"))
+                    })
+                    .child(act(ui::outline_button("preview-open", Some(IconName::ExternalLink), format!("Open in {}", pr.provider.label())), |_, pr, cx| {
+                        crate::sandbox::open_url(cx, &pr.url)
+                    }, cx).tooltip_key("Open it in the browser", "O")),
+            )
+            .child(section(format!("Reviewers · {}", pr.reviewers.len())))
+            .when(pr.reviewers.is_empty(), |el| el.child(div().px_5().py_1().child(ui::faint(if pr.details { "Nobody asked yet" } else { "Not loaded yet" }))))
+            .children(pr.reviewers.iter().map(|r| {
+                let you = me.iter().any(|m| m.eq_ignore_ascii_case(&r.name));
+                let (verdict, hex) = verdict_label(r.review);
+                h_flex()
+                    .px_5()
+                    .py_1()
+                    .gap_2()
+                    .text_size(px(14.))
+                    .child(ui::avatar_img(&r.name, r.avatar.as_deref(), 22.))
+                    .child(div().flex_1().min_w_0().truncate().child(if you { format!("{} (you)", r.name) } else { r.name.clone() }))
+                    .child(div().text_size(px(13.)).text_color(c(hex)).child(verdict))
+            }))
+            .child(section("Builds".into()))
+            .children(checks)
+            .when_some(pr.tasks.filter(|t| t.total > 0), |el, tasks| {
+                el.child(section(format!("Tasks · {} of {} open", tasks.open, tasks.total))).children(pr.open_tasks.iter().map(|task| {
+                    h_flex()
+                        .px_5()
+                        .py_1()
+                        .gap_2()
+                        .items_start()
+                        .text_size(px(14.))
+                        .child(Icon::new(IconName::Square).xsmall().mt(px(3.)).text_color(c(theme::AMBER)))
+                        .child(div().flex_1().min_w_0().child(task.clone()))
+                }))
+            })
+            .child(section(format!("Latest comments{total}")))
+            .child(comments)
+            .into_any_element()
+    }
+
+    /// A PR row's right-click menu: what the preview pane offers, without opening it.
+    fn pr_menu(&self, pr: &PullRequest, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let hub = cx.entity().downgrade();
+        let pr = pr.clone();
+        let checkout = match (self.pr_project(&pr), &pr.source_branch) {
+            (Some(_), Some(_)) => Ok(()),
+            _ => Err(checkout_blocker(&pr)),
+        };
+        let branch = pr.source_branch.as_ref().map(|_| ()).ok_or_else(|| "branch unknown".to_string());
+        let approve = self.can_approve(&pr).map_err(str::to_string);
+        let merge = if pr.standing() == Standing::Ready { Ok(()) } else { Err(standing_note(&pr, &self.me_names()).to_lowercase()) };
+        let open = format!("Open in {}", pr.provider.label());
+        move |menu, _, _| {
+            let item = |label: &str, icon: IconName, run: fn(&mut Hub, &PullRequest, &mut Context<Hub>)| {
+                let (hub, pr) = (hub.clone(), pr.clone());
+                PopupMenuItem::new(label.to_string()).icon(icon).on_click(move |_, _, cx| {
+                    hub.update(cx, |this, cx| run(this, &pr, cx)).ok();
+                })
+            };
+            let maybe = |allowed: &Result<(), String>, label: &str, icon: IconName, run: fn(&mut Hub, &PullRequest, &mut Context<Hub>)| match allowed {
+                Ok(()) => item(label, icon, run),
+                Err(why) => PopupMenuItem::new(format!("{label} ({why})")).icon(icon).disabled(true),
+            };
+            menu.item(item("Preview", IconName::PanelRight, |this, pr, cx| {
+                this.pr_cursor = Some(pr.identity());
+                this.preview_pr(pr.identity(), cx);
+            }))
+            .item(item(&open, IconName::ExternalLink, |_, pr, cx| crate::sandbox::open_url(cx, &pr.url)))
+            .separator()
+            .item(maybe(&checkout, "Check out in a worktree", IconName::GitBranch, Hub::checkout_pr))
+            .item(maybe(&branch, "Copy branch name", IconName::Copy, Hub::copy_branch))
+            .separator()
+            .item(maybe(&approve, "Approve", IconName::CircleCheck, Hub::approve_pr))
+            .item(maybe(&merge, "Merge", IconName::GitMerge, Hub::merge_pr))
+        }
     }
 
     /// The PR lists are being fetched on request (background checks don't count).
@@ -602,11 +1156,9 @@ impl Hub {
     }
 }
 
-/// A PR row: state tile, title + details, reviewers, comments, state pill. `me`: your names,
-/// so your own reviews read "you".
+/// A PR row: state tile, title + details, reviewers, where it stands. `me`: your names, so your
+/// own reviews read "you". The caller decides what a click does.
 pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) -> Stateful<Div> {
-    let url = pr.url.clone();
-    let hex = pr_hex(pr.state);
     let branches = match (&pr.source_branch, &pr.target_branch) {
         (Some(s), Some(t)) if wide => Some(format!("{s} → {t}")),
         _ => None,
@@ -616,12 +1168,11 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) 
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
+    let (standing, hex) = standing_pill(pr.standing());
     ui::table_row(("pr", index), false)
         .py_2()
-        .tooltip_text(format!("Open in {}", pr.provider.label()))
-        .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
-        .child(ui::icon_tile(pr_icon(pr.state), hex, 34.))
-        .child(ui::avatar_img(&pr.author, pr.author_avatar.as_deref(), 26.))
+        .child(ui::icon_tile(pr_icon(pr.state), pr_hex(pr.state), 34.))
+        .child(div().id(("pr-author", index)).child(ui::avatar_img(&pr.author, pr.author_avatar.as_deref(), 26.)).tooltip_text(format!("{} – author", pr.author)))
         .child(
             v_flex()
                 .flex_1()
@@ -632,16 +1183,143 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) 
                 .child(pr_facts(pr, me, !wide)),
         )
         .when(wide, |el| {
-            el.child(h_flex().gap_1().children(pr.reviewers.iter().take(5).map(|r| {
+            el.child(h_flex().gap_1().children(pr.reviewers.iter().take(5).enumerate().map(|(i, r)| {
                 let ring = match r.review {
                     Review::Approved => c(GREEN),
                     Review::ChangesRequested => c(RED),
                     Review::Pending => c(theme::CARD),
                 };
-                ui::avatar_img(&r.name, r.avatar.as_deref(), 26.).border_2().border_color(ring)
+                let you = if me.iter().any(|m| m.eq_ignore_ascii_case(&r.name)) { " (you)" } else { "" };
+                div()
+                    .id(SharedString::from(format!("pr-reviewer-{index}-{i}")))
+                    .child(ui::avatar_img(&r.name, r.avatar.as_deref(), 26.).border_2().border_color(ring))
+                    .tooltip_text(format!("{}{you} – {}", r.name, verdict_label(r.review).0.to_lowercase()))
             })))
         })
-        .child(ui::pill(pr.state.label().to_lowercase(), hex))
+        .child(ui::pill(standing, hex))
+}
+
+/// The heading of one review-queue group, with how many it holds.
+fn queue_header(queue: Queue, n: usize) -> Stateful<Div> {
+    let why = match queue {
+        Queue::NeedsYou => "Asking for your review; you haven't reviewed them yet",
+        Queue::Updated => "You reviewed them, and commits came in since",
+        Queue::WaitingOnAuthor => "You requested changes; the author hasn't pushed since",
+        Queue::YouApproved => "You approved them, and nothing changed since",
+        Queue::Draft => "Not ready for review yet",
+    };
+    h_flex()
+        .id(SharedString::from(format!("queue-{queue:?}")))
+        .px_5()
+        .pt_3()
+        .pb_1()
+        .gap_2()
+        .border_t_1()
+        .border_color(c(theme::BORDER_SUBTLE))
+        .text_size(px(12.))
+        .font_medium()
+        .text_color(c(if queue.needs_you() { theme::accent() } else { TEXT_FAINT }))
+        .tooltip_text(why)
+        .child(queue.label().to_uppercase())
+        .child(div().text_color(c(TEXT_FAINT)).child(n.to_string()))
+}
+
+/// The PR's one primary badge.
+pub(crate) fn standing_pill(standing: Standing) -> (&'static str, u32) {
+    match standing {
+        Standing::Ready => ("Ready to merge", GREEN),
+        Standing::Blocked => ("Blocked", RED),
+        Standing::WaitingForBuild => ("Waiting for build", theme::AMBER),
+        Standing::WaitingForReview => ("Waiting for review", theme::BLUE),
+        Standing::Draft => ("Draft", TEXT_MUTED),
+        Standing::Merged => ("Merged", theme::VIOLET),
+        Standing::Declined => ("Declined", RED),
+    }
+}
+
+/// What blocks the PR, most pressing first: "changes requested by Maria", "build failed",
+/// "1 task open". First names keep it short; your own verdict reads "you".
+fn blockers(pr: &PullRequest, me: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let by: Vec<String> = pr
+        .changes_requested_by()
+        .into_iter()
+        .map(|name| if me.iter().any(|m| m.eq_ignore_ascii_case(name)) { "you".to_string() } else { name.split_whitespace().next().unwrap_or(name).to_string() })
+        .collect();
+    if !by.is_empty() {
+        out.push(format!("changes requested by {}", by.join(", ")));
+    }
+    if pr.build.is_some_and(|b| b.state == BuildState::Failed) {
+        out.push("build failed".into());
+    }
+    if let Some(t) = pr.tasks.filter(|t| t.open > 0) {
+        out.push(format!("{} open", ui::count(t.open as usize, "task")));
+    }
+    out
+}
+
+/// Where the PR stands, in one line: "Blocked: changes requested by Maria · 1 task open".
+pub(crate) fn standing_note(pr: &PullRequest, me: &[String]) -> String {
+    match pr.standing() {
+        Standing::Blocked => format!("Blocked: {}", blockers(pr, me).join(" · ")),
+        Standing::WaitingForBuild => "Approved, waiting for the build".into(),
+        standing => standing_pill(standing).0.into(),
+    }
+}
+
+/// "1 ready · 2 blocked · 1 waiting": open PRs by where they stand.
+pub(crate) fn standing_summary<'a>(prs: impl Iterator<Item = &'a PullRequest>) -> String {
+    let (mut ready, mut blocked, mut waiting, mut drafts) = (0, 0, 0, 0);
+    for pr in prs {
+        match pr.standing() {
+            Standing::Ready => ready += 1,
+            Standing::Blocked => blocked += 1,
+            Standing::WaitingForBuild | Standing::WaitingForReview => waiting += 1,
+            Standing::Draft => drafts += 1,
+            Standing::Merged | Standing::Declined => {}
+        }
+    }
+    let draft = if drafts == 1 { "draft" } else { "drafts" };
+    let parts: Vec<String> = [(ready, "ready"), (blocked, "blocked"), (waiting, "waiting"), (drafts, draft)]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    if parts.is_empty() { "none open".into() } else { parts.join(" · ") }
+}
+
+fn verdict_label(review: Review) -> (&'static str, u32) {
+    match review {
+        Review::Approved => ("Approved", GREEN),
+        Review::ChangesRequested => ("Changes requested", RED),
+        Review::Pending => ("Not reviewed yet", TEXT_MUTED),
+    }
+}
+
+fn build_icon(state: BuildState) -> (IconName, u32) {
+    match state {
+        BuildState::Passed => (IconName::CircleCheck, GREEN),
+        BuildState::Failed => (IconName::CircleX, RED),
+        BuildState::Running => (IconName::LoaderCircle, theme::AMBER),
+        BuildState::Stopped => (IconName::CircleSlash, TEXT_MUTED),
+    }
+}
+
+/// Why the PR can't be checked out here.
+fn checkout_blocker(pr: &PullRequest) -> String {
+    match pr.source_branch {
+        None => format!("{} didn't say which branch it is from", pr.provider.label()),
+        Some(_) => format!("{} isn't cloned in your projects folders", pr.repo),
+    }
+}
+
+/// A refused write usually means the token may only read: say which scope it needs.
+fn write_hint(err: &anyhow::Error, provider: Provider) -> String {
+    let text = format!("{err:#}");
+    match provider {
+        Provider::BitbucketCloud if text.contains("(403)") => format!("{text}. The API token needs the write:pullrequest scope (Settings › Bitbucket Cloud)"),
+        _ => text,
+    }
 }
 
 /// "Bitbucket Cloud unavailable · retrying" while a provider of `found` doesn't answer.
@@ -691,18 +1369,21 @@ fn verdict(names: Vec<&str>, me: &[String], by: &str, only_you: &str) -> String 
     format!("{by} {}", names.join(", "))
 }
 
-/// Review verdicts, tasks, build and comments of a PR, most pressing first: a failed build or
-/// requested changes come before approvals and passing builds.
+/// Review verdicts, tasks, build and comments of a PR, most pressing first. What blocks it is
+/// one headline ("Blocked: changes requested by Maria · 1 task open"), before approvals and
+/// passing builds.
 fn facts(pr: &PullRequest, me: &[String]) -> Vec<Fact> {
-    use ultira_forge::BuildState;
     let fact = |rank: u8, icon, hex, full: String, short: String| (rank, Fact { icon, hex, full, short });
+    let blocked = pr.standing() == Standing::Blocked;
     let approvers = pr.approvers();
-    let blockers = pr.changes_requested_by();
-    let pending = pr.reviewers.len() - approvers.len() - blockers.len();
+    let changes = pr.changes_requested_by();
+    let pending = pr.reviewers.len() - approvers.len() - changes.len();
     let mut facts = Vec::new();
-    if !blockers.is_empty() {
-        let n = blockers.len().to_string();
-        facts.push(fact(1, IconName::CircleX, RED, verdict(blockers, me, "Changes requested by", "You requested changes"), n));
+    if blocked {
+        facts.push(fact(0, IconName::CircleX, RED, standing_note(pr, me), String::new()));
+    } else if !changes.is_empty() {
+        let n = changes.len().to_string();
+        facts.push(fact(1, IconName::CircleX, RED, verdict(changes, me, "Changes requested by", "You requested changes"), n));
     }
     if !approvers.is_empty() {
         let n = approvers.len().to_string();
@@ -713,13 +1394,13 @@ fn facts(pr: &PullRequest, me: &[String]) -> Vec<Fact> {
     }
     if let Some(t) = pr.tasks {
         let short = format!("{}/{}", t.total - t.open, t.total);
-        facts.push(if t.open == 0 {
-            fact(7, IconName::ListChecks, GREEN, format!("{} done", ui::count(t.total as usize, "task")), short)
-        } else {
-            fact(2, IconName::ListTodo, theme::AMBER, format!("{} of {} open", t.open, ui::count(t.total as usize, "task")), short)
-        });
+        if t.open == 0 {
+            facts.push(fact(7, IconName::ListChecks, GREEN, format!("{} done", ui::count(t.total as usize, "task")), short));
+        } else if !blocked {
+            facts.push(fact(2, IconName::ListTodo, theme::AMBER, format!("{} of {} open", t.open, ui::count(t.total as usize, "task")), short));
+        }
     }
-    if let Some(b) = pr.build {
+    if let Some(b) = pr.build.filter(|b| !(blocked && b.state == BuildState::Failed)) {
         let short = format!("{}/{}", b.passed, b.total);
         facts.push(match b.state {
             BuildState::Failed => fact(0, IconName::CircleX, RED, format!("Build failed {short}"), short),
@@ -754,7 +1435,7 @@ pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], compact: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::facts;
+    use super::{facts, standing_summary};
     use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Review, Reviewer, Tasks};
 
     fn pr() -> PullRequest {
@@ -772,12 +1453,15 @@ mod tests {
             updated: String::new(),
             details: true,
             reviewers: vec![
-                Reviewer { name: "Sam Rivera".into(), review: Review::Approved, avatar: None },
-                Reviewer { name: "Maria Lopez".into(), review: Review::Pending, avatar: None },
+                Reviewer { name: "Sam Rivera".into(), review: Review::Approved, avatar: None, commit: None },
+                Reviewer { name: "Maria Lopez".into(), review: Review::Pending, avatar: None, commit: None },
             ],
             comments: Some(3),
             tasks: Some(Tasks { open: 1, total: 1 }),
             build: Some(Build { state: BuildState::Failed, passed: 1, total: 3 }),
+            head: None,
+            checks: Vec::new(),
+            open_tasks: Vec::new(),
         }
     }
 
@@ -787,7 +1471,21 @@ mod tests {
 
     #[test]
     fn the_most_pressing_fact_comes_first() {
-        assert_eq!(texts(&pr()), ["Build failed 1/3", "1 of 1 task open", "1 review pending", "You approved", "3 comments"]);
+        assert_eq!(texts(&pr()), ["Blocked: build failed · 1 task open", "1 review pending", "You approved", "3 comments"]);
+    }
+
+    #[test]
+    fn blocked_names_who_and_what() {
+        let mut pr = pr();
+        pr.build = Some(Build { state: BuildState::Passed, passed: 3, total: 3 });
+        pr.reviewers[1].review = Review::ChangesRequested;
+        assert_eq!(texts(&pr)[0], "Blocked: changes requested by Maria · 1 task open");
+        pr.tasks = Some(Tasks { open: 0, total: 1 });
+        pr.reviewers[1].review = Review::Pending;
+        assert_eq!(texts(&pr)[..2], ["1 review pending", "You approved"], "nothing blocks: no headline");
+        let mut draft = pr.clone();
+        draft.state = PrState::Draft;
+        assert_eq!(standing_summary([&pr, &pr, &draft].into_iter()), "2 ready · 1 draft");
     }
 
     #[test]
@@ -796,6 +1494,6 @@ mod tests {
         pr.reviewers[1].review = Review::Approved;
         assert!(texts(&pr).contains(&"Approved by you, Maria L.".to_string()));
         pr.reviewers[0].review = Review::ChangesRequested;
-        assert!(texts(&pr).contains(&"You requested changes".to_string()));
+        assert_eq!(texts(&pr)[0], "Blocked: changes requested by you · build failed · 1 task open");
     }
 }
