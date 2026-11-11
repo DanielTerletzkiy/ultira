@@ -134,8 +134,8 @@ pub(crate) struct AgentsPage {
 
 /// What an agent's checkout holds that isn't on the server.
 struct Changes {
-    /// `git status --short` lines.
-    files: Vec<String>,
+    /// `git status --short` lines; `None` when git can't read the checkout (its folder is gone).
+    files: Option<Vec<String>>,
     /// Unpushed commits, `"a1b2c3d subject"`.
     commits: Vec<String>,
 }
@@ -388,9 +388,11 @@ impl Hub {
         cx.notify();
     }
 
-    /// Dismissed sessions whose work is still in the project's checkouts.
+    /// Dismissed sessions whose work is still in the project's checkouts. One that came back
+    /// (resumed, or busy again) is listed with the agents instead.
     pub(crate) fn left_behind(&self, index: usize) -> Vec<&Agent> {
-        self.agent_tracking.left_behind.iter().filter(|a| self.dismissed(a) && self.agent_project(a) == Some(index)).collect()
+        let back = |a: &Agent| self.shown_agents().any(|b| b.session_id == a.session_id);
+        self.agent_tracking.left_behind.iter().filter(|a| !back(a) && self.agent_project(a) == Some(index)).collect()
     }
 
     fn dismissed(&self, agent: &Agent) -> bool {
@@ -519,7 +521,7 @@ impl Hub {
         self.agents_page.changes = Some((id.clone(), None));
         self.background(
             cx,
-            move || Changes { files: ultira_git::changed_files(&cwd).unwrap_or_default(), commits: ultira_git::unpushed_commits(&cwd) },
+            move || Changes { files: ultira_git::changed_files(&cwd), commits: ultira_git::unpushed_commits(&cwd) },
             move |this, changes, _| {
                 if let Some((open, slot)) = this.agents_page.changes.as_mut()
                     && *open == id
@@ -656,26 +658,32 @@ impl Hub {
         };
         let body = match changes {
             None => v_flex().child(ui::faint("Reading the checkout…")),
-            Some(ch) if ch.files.is_empty() && ch.commits.is_empty() => v_flex().child(ui::faint("Nothing uncommitted or unpushed: it's all on the server.")),
-            Some(ch) => v_flex()
+            // Not "nothing left": what git can't read may still hold work.
+            Some(Changes { files: None, .. }) => v_flex().child(ui::faint(if agent.cwd.exists() { "Couldn't read the checkout with git." } else { "Its folder is gone: nothing left to show." })),
+            Some(Changes { files: Some(files), commits }) if files.is_empty() && commits.is_empty() => {
+                v_flex().child(ui::faint("Nothing uncommitted or unpushed: it's all on the server."))
+            }
+            Some(Changes { files: Some(files), commits }) => v_flex()
                 .gap_1()
-                .when(!ch.files.is_empty(), |el| {
-                    el.child(ui::faint(ui::count(ch.files.len(), "uncommitted file")))
-                        .children(ch.files.iter().take(SHOWN).map(|f| {
+                .when(!files.is_empty(), |el| {
+                    el.child(ui::faint(ui::count(files.len(), "uncommitted file")))
+                        .children(files.iter().take(SHOWN).map(|f| {
                             let (what, path) = file_change(f);
                             line(what.into(), path.to_string())
                         }))
-                        .when(ch.files.len() > SHOWN, |el| el.child(ui::faint(format!("+{} more", ch.files.len() - SHOWN))))
+                        .when(files.len() > SHOWN, |el| el.child(ui::faint(format!("+{} more", files.len() - SHOWN))))
                 })
-                .when(!ch.commits.is_empty(), |el| {
-                    el.child(div().pt_1().child(ui::faint(ui::count(ch.commits.len(), "unpushed commit"))))
-                        .children(ch.commits.iter().take(SHOWN).map(|commit| {
+                .when(!commits.is_empty(), |el| {
+                    el.child(div().pt_1().child(ui::faint(ui::count(commits.len(), "unpushed commit"))))
+                        .children(commits.iter().take(SHOWN).map(|commit| {
                             let (sha, subject) = commit.split_once(' ').unwrap_or((commit, ""));
                             line(sha.to_string().into(), subject.to_string())
                         }))
+                        .when(commits.len() > SHOWN, |el| el.child(ui::faint(format!("+{} more", commits.len() - SHOWN))))
                 }),
         };
-        let ide = self.agent_project(agent).and_then(|i| self.projects[i].preferred.as_ref()).map(|p| p.0.clone()).unwrap_or_default();
+        // Without a known IDE `open_in` does nothing: no button then.
+        let ide = self.agent_project(agent).and_then(|i| self.projects[i].preferred.as_ref()).map(|p| p.0.clone()).filter(|_| agent.cwd.exists());
         let cwd = agent.cwd.clone();
         Some(
             v_flex()
@@ -685,7 +693,7 @@ impl Hub {
                 .pb_3()
                 .gap_2()
                 .child(body)
-                .when(agent.cwd.exists(), |el| {
+                .when_some(ide, |el, ide| {
                     el.child(h_flex().child(
                         ui::outline_button(SharedString::from(format!("agent-ide-{}", agent.session_id)), Some(IconName::FolderOpen), "Open in IDE")
                             .h(px(28.))
@@ -1095,7 +1103,7 @@ pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
         branch: Some(branch.into()),
         dirty_files: Some(if state == State::Done { 3 } else { 0 }),
         ahead: Some(0),
-        pending: (state == State::NeedsInput).then(|| "run `cargo test -p shipper`".into()),
+        pending: (state == State::NeedsInput).then(|| "to run `cargo test -p shipper`".into()),
         last_message: Some("Found where the log lines get dropped. Checking how it is tested.".into()),
     };
     vec![

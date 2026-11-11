@@ -166,24 +166,27 @@ fn last_line(text: &str) -> Option<String> {
     (!line.is_empty()).then(|| clip(line, 200))
 }
 
-/// A tool call as the rest of "Asks to …".
+/// A tool call as the rest of "Asks …": "to run `go test`", or the question it puts to you.
 fn tool_call(part: &Value) -> String {
     let name = part["name"].as_str().unwrap_or("a tool");
     let input = &part["input"];
     let file = || input["file_path"].as_str().or(input["notebook_path"].as_str()).map(|p| Path::new(p).file_name().map_or(p.to_string(), |n| n.to_string_lossy().into_owned()));
     match name {
         "Bash" => match input["command"].as_str().and_then(|c| c.lines().next()) {
-            Some(command) => format!("run `{}`", clip(command, 80)),
-            None => "run a command".into(),
+            Some(command) => format!("to run `{}`", clip(command, 80)),
+            None => "to run a command".into(),
         },
-        "Edit" | "MultiEdit" | "NotebookEdit" => format!("edit {}", file().unwrap_or_else(|| "a file".into())),
-        "Write" => format!("write {}", file().unwrap_or_else(|| "a file".into())),
-        "Read" => format!("read {}", file().unwrap_or_else(|| "a file".into())),
-        "WebFetch" => format!("fetch {}", input["url"].as_str().map_or("a page".into(), |u| clip(u, 80))),
-        "WebSearch" => format!("search the web for “{}”", input["query"].as_str().map_or(String::new(), |q| clip(q, 60))),
+        "Edit" | "MultiEdit" | "NotebookEdit" => format!("to edit {}", file().unwrap_or_else(|| "a file".into())),
+        "Write" => format!("to write {}", file().unwrap_or_else(|| "a file".into())),
+        "Read" => format!("to read {}", file().unwrap_or_else(|| "a file".into())),
+        "WebFetch" => format!("to fetch {}", input["url"].as_str().map_or("a page".into(), |u| clip(u, 80))),
+        "WebSearch" => format!("to search the web for “{}”", input["query"].as_str().map_or(String::new(), |q| clip(q, 60))),
+        // The two ways a session waits on you without a permission prompt.
+        "ExitPlanMode" => "to go ahead with its plan".into(),
+        "AskUserQuestion" => input["questions"][0]["question"].as_str().map_or("a question".into(), |q| format!("“{}”", clip(q, 120))),
         other => match other.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")) {
-            Some((server, tool)) => format!("use {tool} ({server})"),
-            None => format!("use {other}"),
+            Some((server, tool)) => format!("to use {tool} ({server})"),
+            None => format!("to use {other}"),
         },
     }
 }
@@ -253,14 +256,17 @@ mod tests {
 
         let waiting = format!("{half}{}{}{result}{}", said("Reading it."), tool("Read", serde_json::json!({ "file_path": "/p/a.go" })), said("Done.\n\n- Shall I run the tests?\n```"))
             + &tool("Bash", serde_json::json!({ "command": "go test -race ./...\necho done" }));
-        assert_eq!(tail(&waiting), Tail { said: Some("Shall I run the tests?".into()), pending: Some("run `go test -race ./...`".into()) });
+        assert_eq!(tail(&waiting), Tail { said: Some("Shall I run the tests?".into()), pending: Some("to run `go test -race ./...`".into()) });
 
         let answered = format!("{waiting}{result}");
         assert_eq!(tail(&answered).pending, None);
         // A tool call with nothing after it but text means it ran.
         assert_eq!(tail(&(tool("Edit", serde_json::json!({ "file_path": "/p/src/x.rs" })) + &said("Edited."))).pending, None);
-        assert_eq!(tail(&tool("Edit", serde_json::json!({ "file_path": "/p/src/x.rs" }))).pending.as_deref(), Some("edit x.rs"));
-        assert_eq!(tail(&tool("mcp__ultira__get_ticket", serde_json::json!({}))).pending.as_deref(), Some("use get_ticket (ultira)"));
+        assert_eq!(tail(&tool("Edit", serde_json::json!({ "file_path": "/p/src/x.rs" }))).pending.as_deref(), Some("to edit x.rs"));
+        assert_eq!(tail(&tool("mcp__ultira__get_ticket", serde_json::json!({}))).pending.as_deref(), Some("to use get_ticket (ultira)"));
+        let question = serde_json::json!({ "questions": [{ "question": "Which queue should retries go to?", "options": [] }] });
+        assert_eq!(tail(&tool("AskUserQuestion", question)).pending.as_deref(), Some("“Which queue should retries go to?”"));
+        assert_eq!(tail(&tool("ExitPlanMode", serde_json::json!({ "plan": "…" }))).pending.as_deref(), Some("to go ahead with its plan"));
         // A subagent's lines don't count.
         let sidechain = line(serde_json::json!({ "type": "assistant", "isSidechain": true, "message": { "content": [{ "type": "text", "text": "sub" }] } }));
         assert_eq!(tail(&(said("Main.") + &sidechain)).said.as_deref(), Some("Main."));

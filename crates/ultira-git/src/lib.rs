@@ -130,10 +130,13 @@ pub fn changed_files(path: &Path) -> Option<Vec<String>> {
     Some(out.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
 }
 
-/// Commits on HEAD not pushed to its upstream, newest first (`"a1b2c3d Fix the cap"`); empty
-/// without an upstream.
+/// Commits on HEAD not pushed to its upstream, newest first (`"a1b2c3d Fix the cap"`). Without
+/// an upstream (a branch never pushed, a detached HEAD): those no remote branch has.
 pub fn unpushed_commits(path: &Path) -> Vec<String> {
-    git(path, &["log", "--format=%h %s", "@{upstream}..HEAD"]).map(|out| out.lines().map(str::to_string).collect()).unwrap_or_default()
+    git(path, &["log", "--format=%h %s", "@{upstream}..HEAD"])
+        .or_else(|_| git(path, &["log", "--format=%h %s", "HEAD", "--not", "--remotes"]))
+        .map(|out| out.lines().map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// Whether `path` is inside a linked worktree (not a repository's main checkout).
@@ -792,6 +795,10 @@ mod tests {
         assert_eq!(changed_files(&repo).unwrap(), Vec::<String>::new());
         std::fs::write(repo.join("notes.md"), "x").unwrap();
         assert_eq!(changed_files(&repo).unwrap(), ["?? notes.md"]);
+        // Never pushed: everything no remote branch has.
+        sh(&repo, &["switch", "-q", "-c", "ABC-2"]);
+        commit(&repo, "three");
+        assert_eq!(unpushed_commits(&repo).iter().map(|c| c.split_once(' ').unwrap().1).collect::<Vec<_>>(), ["three", "two", "one"]);
     }
 
     #[test]

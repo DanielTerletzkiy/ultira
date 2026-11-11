@@ -91,7 +91,8 @@ pub struct Agent {
     pub dirty_files: Option<usize>,
     /// Commits not pushed to the upstream (`None` without upstream).
     pub ahead: Option<u32>,
-    /// A tool call still waiting for its result, as "run `go test ./...`" (from the transcript).
+    /// A tool call still waiting for its result, as the rest of "Asks …": "to run `go test ./...`"
+    /// or the question it puts to you (from the transcript).
     pub pending: Option<String>,
     /// The last thing the agent wrote, one line.
     pub last_message: Option<String>,
@@ -113,7 +114,7 @@ impl Agent {
 
     /// What a waiting agent asks for, when its transcript says: "Asks to run `go test ./...`".
     pub fn ask(&self) -> Option<String> {
-        self.pending.as_ref().filter(|_| self.state == State::NeedsInput).map(|p| format!("Asks to {p}"))
+        self.pending.as_ref().filter(|_| self.state == State::NeedsInput).map(|p| format!("Asks {p}"))
     }
 
     /// The state in plain words, for tooltips: the one place the tool's own statuses
@@ -310,7 +311,7 @@ mod tests {
     #[test]
     fn only_a_waiting_agent_asks() {
         let mut a = agent(State::Working, Duration::ZERO);
-        a.pending = Some("run `go test ./...`".into());
+        a.pending = Some("to run `go test ./...`".into());
         assert_eq!(a.ask(), None);
         a.state = State::NeedsInput;
         assert_eq!(a.ask().as_deref(), Some("Asks to run `go test ./...`"));
