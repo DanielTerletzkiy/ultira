@@ -11,6 +11,8 @@ use crate::theme::{self, AMBER, BORDER, CARD, HOVER, SELECTED, SURFACE, TEXT, TE
 /// Plain-text tooltip on any interactive element; `\n` breaks lines.
 pub trait TooltipText {
     fn tooltip_text(self, text: impl Into<SharedString>) -> Self;
+    /// The tooltip plus the element's shortcut, so keys are learned where the mouse already is.
+    fn tooltip_key(self, text: impl Into<SharedString>, keys: &'static str) -> Self;
 }
 
 impl TooltipText for Stateful<Div> {
@@ -20,6 +22,14 @@ impl TooltipText for Stateful<Div> {
             let text = text.clone();
             // Tooltips are laid out without a width limit, so long text never wraps on its own.
             gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(px(360.)).child(text.clone())).build(window, cx)
+        })
+    }
+
+    fn tooltip_key(self, text: impl Into<SharedString>, keys: &'static str) -> Self {
+        let text: SharedString = text.into();
+        self.tooltip(move |window, cx| {
+            let text = text.clone();
+            gpui_kit::component::tooltip::Tooltip::element(move |_, _| h_flex().gap_2().child(text.clone()).child(kbd(keys))).build(window, cx)
         })
     }
 }
@@ -341,6 +351,11 @@ pub fn empty(icon: IconName, title: impl Into<SharedString>, text: impl Into<Sha
         .child(icon_tile(icon, TEXT_MUTED, 48.))
         .child(div().pt_2().text_size(px(16.)).font_semibold().child(title.into()))
         .child(div().text_size(px(14.)).text_color(c(TEXT_MUTED)).text_center().max_w(px(380.)).child(text.into()))
+}
+
+/// "No matches" for a list whose search left nothing; `clear` is its Clear search button.
+pub fn no_matches(text: impl Into<SharedString>, clear: Stateful<Div>) -> Div {
+    empty(IconName::Search, "No matches", text).child(clear.mt_2())
 }
 
 /// Table header cell / row helpers: fixed-width columns keep rows aligned.

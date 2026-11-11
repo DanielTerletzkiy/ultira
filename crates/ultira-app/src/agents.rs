@@ -452,6 +452,7 @@ impl Hub {
             .child(ui::card_header("Agents", Self::agent_counts(&agents)).when(can_start, |el| {
                 el.child(
                     ui::accent_button("start-agent-open", Some(IconName::Play), "Start agent")
+                        .tooltip_key("Start an agent on this ticket", "A")
                         .h(px(30.))
                         .text_size(px(13.))
                         .on_click(cx.listener(|this, _, window, cx| this.open_agent_dialog(window, cx))),

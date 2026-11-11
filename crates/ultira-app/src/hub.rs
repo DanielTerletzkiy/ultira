@@ -52,7 +52,10 @@ pub enum BranchTab {
 pub struct Hub {
     pub(crate) view: View,
     pub(crate) config: Config,
+    /// The sidebar search: it filters the list of the view it was typed in (see `search_typed`).
     pub(crate) search: Entity<InputState>,
+    /// The view the sidebar search belongs to; leaving it clears the search.
+    pub(crate) search_view: View,
     pub(crate) message: Option<SharedString>,
 
     // Projects
@@ -158,32 +161,27 @@ pub struct Hub {
 impl Hub {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search projects, tickets, branches"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
         let comment = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this ticket"));
         let project_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, path or branch"));
         let pr_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search title, repo, branch, author, #"));
         let settings = SettingsForm::new(&config, window, cx);
         let subscriptions = vec![
-            cx.subscribe_in(&search, window, |this, search, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    // Home and Settings have no list of their own: searching there shows tickets.
-                    if matches!(this.view, View::Home | View::Settings) && !search.read(cx).value().trim().is_empty() {
-                        this.ticket_open = false;
-                        this.set_view(View::Tickets, cx);
-                    }
-                    this.apply_filter(cx);
-                    cx.notify();
-                }
+            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.search_typed(window, cx),
+                InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+                _ => {}
             }),
-            cx.subscribe_in(&pr_search, window, |_, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
+            // Enter in a list's search goes to the results, so j/k and Enter work on them.
+            cx.subscribe_in(&pr_search, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+                _ => {}
             }),
-            cx.subscribe_in(&project_search, window, |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.apply_filter(cx);
-                }
+            cx.subscribe_in(&project_search, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.apply_filter(cx),
+                InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+                _ => {}
             }),
             cx.subscribe_in(&comment, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { shift: false, .. } = event
@@ -198,6 +196,7 @@ impl Hub {
             view: View::Home,
             config,
             search,
+            search_view: View::Home,
             message: None,
             catalog: Arc::default(),
             roots: scan::default_roots(),
@@ -338,22 +337,57 @@ impl Hub {
         });
     }
 
+    /// The sidebar search's text, trimmed and lowercased.
+    pub(crate) fn search_query(&self, cx: &App) -> String {
+        self.search.read(cx).value().trim().to_lowercase()
+    }
+
+    /// The sidebar search filters the list of the view you're in, and a detail page makes way
+    /// for that list. Projects and pull requests have a filter box of their own, so the text
+    /// moves there: one query per list, never two stacked.
+    fn search_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.search.read(cx).value();
+        if text.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.ticket_open = false;
+        self.project_open = false;
+        let own_box = match self.view {
+            View::Projects => Some(self.project_search.clone()),
+            View::PullRequests => Some(self.pr_search.clone()),
+            _ => None,
+        };
+        if let Some(input) = own_box {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            input.update(cx, |s, cx| {
+                s.set_value(text, window, cx);
+                s.focus(window, cx);
+            });
+            self.apply_filter(cx);
+        }
+        // Typing keeps its field focused (see `refocus_on_page_change`).
+        self.focused_page = self.page_id();
+        cx.notify();
+    }
+
+    /// Empties a search field; its subscription re-filters the list.
+    pub(crate) fn clear_search(&self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        input.update(cx, |s, cx| s.clean(window, cx));
+    }
+
     pub(crate) fn apply_filter(&mut self, cx: &mut Context<Self>) {
-        let queries: Vec<String> = [self.search.read(cx).value().to_lowercase(), self.project_search.read(cx).value().to_lowercase()]
-            .into_iter()
-            .filter(|q| !q.trim().is_empty())
-            .collect();
+        let q = self.project_search.read(cx).value().trim().to_lowercase();
         let key = self.context.as_ref().map(|c| c.key.clone());
         let mut visible: Vec<usize> = self
             .projects
             .iter()
             .enumerate()
             .filter(|(_, p)| {
-                queries.iter().all(|q| {
-                    p.name.to_lowercase().contains(q)
-                        || p.path.to_string_lossy().to_lowercase().contains(q)
-                        || p.status.as_ref().is_some_and(|s| s.branches.iter().any(|b| b.to_lowercase().contains(q)))
-                })
+                q.is_empty()
+                    || p.name.to_lowercase().contains(&q)
+                    || p.path.to_string_lossy().to_lowercase().contains(&q)
+                    || p.status.as_ref().is_some_and(|s| s.branches.iter().any(|b| b.to_lowercase().contains(&q)))
             })
             .map(|(i, _)| i)
             .collect();
@@ -368,7 +402,8 @@ impl Hub {
             visible.sort_by_key(|&i| !self.projects[i].has_branch_for(key));
         }
         self.visible = visible;
-        if self.selected.is_none_or(|s| !self.visible.contains(&s)) {
+        // An open project page stays on its project, whatever the list shows.
+        if !self.project_open && self.selected.is_none_or(|s| !self.visible.contains(&s)) {
             self.selected = self.visible.first().copied();
         }
         cx.notify();

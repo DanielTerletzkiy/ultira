@@ -324,11 +324,11 @@ impl Hub {
         );
     }
 
-    /// The current PR tab narrowed by the list's search box and the sidebar search.
+    /// The current PR tab narrowed by the list's search box.
     fn texted_prs(&self, cx: &App) -> Vec<PullRequest> {
-        let queries = [self.pr_search.read(cx).value().trim().to_lowercase(), self.search.read(cx).value().trim().to_lowercase()];
+        let q = self.pr_search.read(cx).value().trim().to_lowercase();
         let found = self.prs_for(self.pr_tab);
-        found.pull_requests.iter().filter(|pr| queries.iter().all(|q| pr_matches_text(pr, q))).cloned().collect()
+        found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &q)).cloned().collect()
     }
 
     /// Chips offered on this tab ("Not approved by me" only where you review).
@@ -356,18 +356,18 @@ impl Hub {
         let approved = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::Approved)).count();
         let changes = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::ChangesRequested)).count();
 
-        let seg = |id: &'static str, label: String, value: PrTab| {
-            ui::segment(id, label, tab == value).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
+        let seg = |id: &'static str, label: String, value: PrTab, tip: &'static str, key: &'static str| {
+            ui::segment(id, label, tab == value).tooltip_key(tip, key).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
         };
         let mut segmented = ui::segmented()
-            .child(seg("prs-reviewing", format!("Review · {}", self.reviewing.pull_requests.len()), PrTab::Reviewing))
-            .child(seg("prs-mine", format!("Mine · {}", self.mine.pull_requests.len()), PrTab::Mine));
+            .child(seg("prs-reviewing", format!("Review · {}", self.reviewing.pull_requests.len()), PrTab::Reviewing, "Waiting for your review", "1"))
+            .child(seg("prs-mine", format!("Mine · {}", self.mine.pull_requests.len()), PrTab::Mine, "Opened by you", "2"));
         if let Some(key) = &ticket {
-            segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket));
+            segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket, "Linked to this ticket", "3"));
         }
         let header = page_header("Pull requests", self.provider_summary())
             .child(segmented)
-            .child(ui::icon_button("refresh-prs", IconName::RefreshCw).tooltip_text("Refresh").on_click(cx.listener(|this, _, _, cx| {
+            .child(ui::icon_button("refresh-prs", IconName::RefreshCw).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| {
                 this.load_pr_overview(cx);
                 this.load_prs(cx);
             })));
@@ -437,7 +437,21 @@ impl Hub {
             };
             ui::empty(IconName::GitPullRequest, t, text).into_any_element()
         } else if shown.is_empty() {
-            ui::empty(IconName::Search, "No matches", "No pull request matches your search and filter.").into_any_element()
+            // Name exactly what hides the rows, and offer to undo that.
+            let query = self.pr_search.read(cx).value().trim().to_string();
+            if texted.is_empty() {
+                ui::no_matches(format!("No pull request here matches “{query}”."), self.clear_search_button("prs-clear-search", cx))
+            } else {
+                let matching = if query.is_empty() { String::new() } else { format!(" of the {} matching “{query}”", texted.len()) };
+                ui::no_matches(
+                    format!("None{matching} fits the “{}” filter.", filter.label()),
+                    ui::outline_button("show-all-prs", None, "Show all").on_click(cx.listener(|this, _, _, cx| {
+                        this.pr_filter = PrFilter::All;
+                        cx.notify();
+                    })),
+                )
+            }
+            .into_any_element()
         } else {
             v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true).when(cursor.as_deref() == Some(pr.identity().as_str()), |el| el.bg(c(theme::SELECTED))))).into_any_element()
         };
@@ -445,7 +459,11 @@ impl Hub {
         let table = ui::card()
             .flex_shrink_0()
             .child(ui::card_header(title, count).child(
-                div().w(px(280.)).child(Input::new(&self.pr_search).small().prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_MUTED))).cleanable(true)),
+                div().w(px(280.)).child(Input::new(&self.pr_search)
+                    .small()
+                    .prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_MUTED)))
+                    .when(self.pr_search.read(cx).value().is_empty(), |i| i.suffix(ui::kbd("/")))
+                    .cleanable(true)),
             ))
             .child(chips)
             .when(!found.errors.is_empty(), |el| el.child(ui::warning_banner(&found.errors, found.carried)))

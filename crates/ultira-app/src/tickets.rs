@@ -171,13 +171,10 @@ impl Hub {
         self.load_issues(cx);
     }
 
+    /// The ticket list, narrowed by the sidebar search (the list has no box of its own).
     pub(crate) fn filtered_issues(&self, cx: &App) -> Vec<&IssueSummary> {
-        let q = self.search.read(cx).value().to_lowercase();
-        let mut issues: Vec<&IssueSummary> = self
-            .issues
-            .iter()
-            .filter(|i| q.is_empty() || i.key.to_lowercase().contains(&q) || i.summary.to_lowercase().contains(&q))
-            .collect();
+        let q = self.search_query(cx);
+        let mut issues: Vec<&IssueSummary> = self.issues.iter().filter(|i| issue_matches(i, &q)).collect();
         if self.ticket_sort == TicketSort::Priority {
             // Stable: equal priorities keep Jira's order.
             issues.sort_by_key(|i| priority_rank(i.priority.as_deref()));
@@ -277,7 +274,7 @@ impl Hub {
         };
 
         let rows: Vec<AnyElement> = issues.iter().map(|i| self.render_ticket_row(i, cx).into_any_element()).collect();
-        let query_text = self.search.read(cx).value().trim().to_uppercase();
+        let query_text = self.search_query(cx).to_uppercase();
         let direct_key = ultira_git::issue_key(&query_text).filter(|k| *k == query_text && !issues.iter().any(|i| &i.key == k));
         let shown = issues.len();
 
@@ -285,7 +282,7 @@ impl Hub {
             .child(ui::segmented().children(IssueQuery::ALL.map(|q| {
                 ui::segment(SharedString::from(q.label()), q.label(), self.query == q).on_click(cx.listener(move |this, _, _, cx| this.set_query(q, cx)))
             })))
-            .child(ui::icon_button("refresh-tickets", IconName::RefreshCw).tooltip_text("Refresh").on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))));
+            .child(ui::icon_button("refresh-tickets", IconName::RefreshCw).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))));
 
         let stat_caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
         let stats = h_flex()
@@ -308,7 +305,7 @@ impl Hub {
         let table = ui::card()
             .flex_shrink_0()
             .child(
-                ui::card_header(self.query.label(), format!("{shown} tickets"))
+                ui::card_header(self.query.label(), if shown == self.issues.len() { format!("{shown} tickets") } else { format!("{shown} of {} tickets", self.issues.len()) })
                     .when(self.issues_loading, |el| el.child(ui::faint("Loading…")))
                     .child(ui::faint("Sort"))
                     .child(ui::segmented().child(sort("sort-jira", jira_order, TicketSort::Jira)).child(sort("sort-priority", "Priority", TicketSort::Priority))),
@@ -333,7 +330,13 @@ impl Hub {
                         .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx))),
                 )
             })
-            .when(shown == 0 && !self.issues_loading, |el| el.child(ui::empty(IconName::Ticket, "Nothing here", "No tickets match this view.")))
+            .when(shown == 0 && !self.issues_loading, |el| {
+                el.child(if query_text.is_empty() {
+                    ui::empty(IconName::Ticket, "Nothing here", "No tickets match this view.")
+                } else {
+                    ui::no_matches(format!("No ticket in {} matches “{}”.", self.query.label().to_lowercase(), self.search.read(cx).value().trim()), self.clear_search_button("tickets-clear-search", cx))
+                })
+            })
             .children(rows);
 
         v_flex()
@@ -394,7 +397,7 @@ impl Hub {
         let header = h_flex()
             .flex_shrink_0()
             .pl_5()
-            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_text("All tickets").on_click(cx.listener(|this, _, _, cx| {
+            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_key("All tickets", "Esc").on_click(cx.listener(|this, _, _, cx| {
                 this.ticket_open = false;
                 cx.notify();
             })))
@@ -403,7 +406,7 @@ impl Hub {
                     .pl_4()
                     .flex_1()
                     .min_w_0()
-                    .child(ui::outline_button("open-in-jira", Some(IconName::ExternalLink), "Open in Jira").on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url)))
+                    .child(ui::outline_button("open-in-jira", Some(IconName::ExternalLink), "Open in Jira").tooltip_key("Open in Jira", "O").on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url)))
                     .child({
                         let summary = s.clone();
                         let on_click = cx.listener(move |this, _, _, cx| {
@@ -411,9 +414,9 @@ impl Hub {
                             this.set_context(next, cx);
                         });
                         if pinned {
-                            ui::outline_button("pin", Some(IconName::Check), "Working on it").on_click(on_click)
+                            ui::outline_button("pin", Some(IconName::Check), "Working on it").tooltip_key("Stop working on this ticket", "W").on_click(on_click)
                         } else {
-                            ui::accent_button("pin", Some(IconName::Crosshair), "Work on this").on_click(on_click)
+                            ui::accent_button("pin", Some(IconName::Crosshair), "Work on this").tooltip_key("Pin it: actions and lists follow this ticket", "W").on_click(on_click)
                         }
                     }),
             );
@@ -494,6 +497,11 @@ fn comment_row(id: &str, author: &str, avatar: Option<&str>, time: &str, body: &
                 .child(div().text_color(c(0xd6d6da)).child(adf_view::render(id, body, cx))),
         )
         .into_any_element()
+}
+
+/// Search by key or summary; an empty query matches everything.
+pub(crate) fn issue_matches(issue: &IssueSummary, q: &str) -> bool {
+    q.is_empty() || issue.key.to_lowercase().contains(q) || issue.summary.to_lowercase().contains(q)
 }
 
 pub(crate) fn query_icon(q: IssueQuery) -> IconName {

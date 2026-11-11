@@ -2,8 +2,10 @@
 //! and the `?` cheat sheet, so they never disagree.
 //!
 //! The root view carries the key context `Ultira` plus `page = …`; single-key shortcuts also
-//! require `!Input`, so they never fire while you type in a text field (Escape leaves the field).
+//! require `!Input`, so they never fire while you type in a text field (Enter or Escape leaves
+//! a search field).
 
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -39,6 +41,7 @@ actions!(
         TabMine,
         TabTicket,
         NextFilter,
+        Quit,
     ]
 );
 
@@ -60,7 +63,7 @@ struct Shortcut {
     scope: Scope,
 }
 
-const LISTS: &[&str] = &["tickets", "pulls", "projects"];
+const LISTS: &[&str] = &["home", "tickets", "pulls", "projects"];
 
 fn table() -> Vec<Shortcut> {
     macro_rules! s {
@@ -86,7 +89,7 @@ fn table() -> Vec<Shortcut> {
         s!("cmd-,", "⌘,", GoSettings, Scope::Always, "Settings"),
         s!("cmd-k", "⌘K", FocusSearch, Scope::Always, "Search"),
         s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
-        s!("escape", "Esc", Dismiss, Scope::Always, "Leave field · close · back to the list"),
+        s!("escape", "Esc", Dismiss, Scope::Always, "Clear the search · leave the field · close · back to the list"),
         // macOS delivers the produced character (Shift+/ on US, Shift+ß on German) as `?`.
         s!("?", "?", ToggleShortcuts, Scope::Anywhere, "Show these shortcuts"),
         s!("/", "/", FocusPageSearch, Scope::Pages(LISTS), "Filter this list"),
@@ -100,7 +103,7 @@ fn table() -> Vec<Shortcut> {
         s!("2", "2", TabMine, Scope::Pages(&["pulls"]), "Opened by you"),
         s!("3", "3", TabTicket, Scope::Pages(&["pulls"]), "Linked to the pinned (or open) ticket"),
         s!("f", "F", NextFilter, Scope::Pages(&["pulls"]), "Next quick filter"),
-        s!("w", "W", PinTicket, Scope::Pages(&["tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
+        s!("w", "W", PinTicket, Scope::Pages(&["home", "tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
         s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),
         s!("a", "A", StartAgent, Scope::Pages(&["ticket"]), "Start an agent on this ticket"),
         s!("c", "C", FocusComment, Scope::Pages(&["ticket"]), "Write a comment"),
@@ -110,6 +113,10 @@ fn table() -> Vec<Shortcut> {
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(table().into_iter().map(|s| s.binding));
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    // macOS people look for Settings… (⌘,) and Quit in the app menu.
+    cx.set_menus([Menu::new("Ultira").items([MenuItem::action("Settings…", GoSettings), MenuItem::separator(), MenuItem::action("Quit Ultira", Quit)])]);
 }
 
 impl Hub {
@@ -136,8 +143,8 @@ impl Hub {
         context
     }
 
-    /// After moving to another page (a click on a row or the rail), the page takes focus so its
-    /// shortcuts work — unless you're typing in a search field, which carries over on purpose.
+    /// After moving to another page (a click on a row, the rail, a section key), the page takes
+    /// focus so its shortcuts work right away. Leaving a view clears the sidebar search typed in it.
     pub(crate) fn refocus_on_page_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Overlays: note whether one is open (for the `Modal` context), and when the last one
         // closes, give focus back to the page — its fields are gone with it.
@@ -150,14 +157,27 @@ impl Hub {
         self.dialog_was_open = dialog_open;
         self.modal_open = dialog_open || self.status_menu.is_open();
 
+        if self.view != self.search_view {
+            self.search_view = self.view;
+            if !self.search.read(cx).value().is_empty() {
+                self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        }
         let page = self.page_id();
         if self.focused_page == page {
             return;
         }
+        // Typing that opened a list has already set `focused_page`, so its field keeps focus.
         self.focused_page = page;
-        // Only the sidebar search exists on every page; any other field is gone with its page.
-        if !self.search.read(cx).focus_handle(cx).contains_focused(window, cx) {
-            window.focus(&self.focus, cx);
+        window.focus(&self.focus, cx);
+    }
+
+    /// The search that filters this view's list: the page's own box, else the sidebar's.
+    pub(crate) fn list_search(&self) -> &Entity<InputState> {
+        match self.view {
+            View::PullRequests => &self.pr_search,
+            View::Projects => &self.project_search,
+            _ => &self.search,
         }
     }
 
@@ -168,15 +188,8 @@ impl Hub {
             .on_action(cx.listener(|this, _: &GoPulls, _, cx| this.go_to(View::PullRequests, cx)))
             .on_action(cx.listener(|this, _: &GoProjects, _, cx| this.go_to(View::Projects, cx)))
             .on_action(cx.listener(|this, _: &GoSettings, _, cx| this.go_to(View::Settings, cx)))
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.search.update(cx, |s, cx| s.focus(window, cx))))
-            .on_action(cx.listener(|this, _: &FocusPageSearch, window, cx| {
-                let input = match this.view {
-                    View::PullRequests => this.pr_search.clone(),
-                    View::Projects => this.project_search.clone(),
-                    _ => this.search.clone(),
-                };
-                input.update(cx, |s, cx| s.focus(window, cx));
-            }))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| focus_all(&this.search, window, cx)))
+            .on_action(cx.listener(|this, _: &FocusPageSearch, window, cx| focus_all(this.list_search(), window, cx)))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh_page(cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleShortcuts, _, cx| {
@@ -187,10 +200,14 @@ impl Hub {
             .on_action(cx.listener(|this, _: &Prev, _, cx| this.move_cursor(-1, cx)))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_cursor(cx)))
             .on_action(cx.listener(|this, _: &PinTicket, _, cx| {
-                let target = this.current_issue().filter(|_| this.ticket_open).map(|i| i.summary.clone()).or_else(|| {
-                    let key = this.selected_issue.clone()?;
-                    this.issues.iter().find(|i| i.key == key).cloned()
-                });
+                let target = if this.view == View::Home {
+                    this.home_cursor(cx).cloned()
+                } else {
+                    this.current_issue().filter(|_| this.ticket_open).map(|i| i.summary.clone()).or_else(|| {
+                        let key = this.selected_issue.clone()?;
+                        this.issues.iter().find(|i| i.key == key).cloned()
+                    })
+                };
                 if let Some(issue) = target {
                     let pinned = this.context.as_ref().is_some_and(|c| c.key == issue.key);
                     this.set_context((!pinned).then_some(issue), cx);
@@ -223,12 +240,10 @@ impl Hub {
             }))
     }
 
-    /// Switches view; pressing the current one again goes back to its list.
-    fn go_to(&mut self, view: View, cx: &mut Context<Self>) {
-        if self.view == view {
-            self.ticket_open = false;
-            self.project_open = false;
-        }
+    /// Switches view, always to its list (Back returns to the page you were on).
+    pub(crate) fn go_to(&mut self, view: View, cx: &mut Context<Self>) {
+        self.ticket_open = false;
+        self.project_open = false;
         self.set_view(view, cx);
     }
 
@@ -255,8 +270,13 @@ impl Hub {
         cx.notify();
     }
 
-    /// Escape: close what's open, else leave the text field, else go back to the list.
+    /// Escape: close what's open, else clear the search you're in, else leave the text field,
+    /// else go back to the list, else clear the list's search.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed_in = [&self.search, &self.project_search, &self.pr_search]
+            .into_iter()
+            .find(|i| i.read(cx).focus_handle(cx).is_focused(window) && !i.read(cx).value().is_empty())
+            .cloned();
         if self.shortcuts_open {
             self.shortcuts_open = false;
         } else if self.agent_dialog.is_some() {
@@ -270,12 +290,16 @@ impl Hub {
             }
         } else if self.confirm_remove.is_some() {
             self.confirm_remove = None;
+        } else if let Some(input) = typed_in {
+            self.clear_search(&input, window, cx);
         } else if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         } else if self.ticket_open && self.view == View::Tickets {
             self.ticket_open = false;
         } else if self.project_open && self.view == View::Projects {
             self.project_open = false;
+        } else if !self.list_search().read(cx).value().is_empty() {
+            self.clear_search(&self.list_search().clone(), window, cx);
         }
         cx.notify();
     }
@@ -292,8 +316,12 @@ impl Hub {
             })
         };
         match self.view {
-            View::Tickets => {
-                let keys: Vec<String> = self.filtered_issues(cx).iter().map(|i| i.key.clone()).collect();
+            View::Home | View::Tickets => {
+                let keys: Vec<String> = if self.view == View::Home {
+                    self.home_issues(cx).iter().take(crate::home::HOME_ROWS).map(|i| i.key.clone()).collect()
+                } else {
+                    self.filtered_issues(cx).iter().map(|i| i.key.clone()).collect()
+                };
                 let at = self.selected_issue.as_ref().and_then(|k| keys.iter().position(|x| x == k));
                 if let Some(i) = step(at, keys.len()) {
                     self.selected_issue = Some(keys[i].clone());
@@ -318,6 +346,11 @@ impl Hub {
 
     fn open_cursor(&mut self, cx: &mut Context<Self>) {
         match self.view {
+            View::Home => {
+                if let Some(key) = self.home_cursor(cx).map(|i| i.key.clone()) {
+                    self.open_ticket(key, cx);
+                }
+            }
             View::Tickets => {
                 if let Some(key) = self.selected_issue.clone() {
                     self.open_ticket(key, cx);
@@ -393,11 +426,19 @@ impl Hub {
                         .child(h_flex().child(div().flex_1().text_size(px(20.)).font_bold().child("Keyboard shortcuts")).child(ui::kbd("Esc")))
                         .when(!here.is_empty(), |el| el.child(section("On this page", here)))
                         .child(section("Everywhere", everywhere))
-                        .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child("Single keys pause while you type in a field — Esc leaves it.")),
+                        .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child("Single keys pause while you type in a field. In a search, Enter goes to the results.")),
                 )
                 .into_any_element(),
         )
     }
+}
+
+/// Focuses a search with its text selected, so typing replaces it.
+fn focus_all(input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Hub>) {
+    input.update(cx, |s, cx| {
+        s.focus(window, cx);
+        s.select_all(window, cx);
+    });
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use ultira_atlassian::IssueQuery;
 use crate::hub::{Hub, View};
 use crate::nav;
 use crate::pulls::PrTab;
-use crate::theme::{self, APP, BORDER, CARD, GREEN, MAIN, SIDEBAR, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, c};
+use crate::theme::{self, APP, BORDER, CARD, GREEN, MAIN, SIDEBAR, TEXT, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
 
 impl Hub {
@@ -38,7 +38,7 @@ impl Hub {
     /// badges keep tickets and PRs visible from every screen.
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let doing = self.issues.iter().filter(|i| i.status.category == ultira_atlassian::StatusCategory::InProgress).count();
-        let item = |id: &'static str, icon: IconName, tip: &'static str, view: View, badge: usize| {
+        let item = |id: &'static str, icon: IconName, tip: &'static str, keys: &'static str, view: View, badge: usize| {
             let active = self.view == view;
             div()
                 .id(id)
@@ -51,14 +51,8 @@ impl Hub {
                 .cursor_pointer()
                 .when(active, |el| el.bg(c(theme::accent())).text_color(c(theme::on_accent())))
                 .when(!active, |el| el.text_color(c(TEXT_MUTED)).hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT))))
-                .tooltip_text(tip)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.view == view {
-                        this.ticket_open = false;
-                        this.project_open = false;
-                    }
-                    this.set_view(view, cx);
-                }))
+                .tooltip_key(tip, keys)
+                .on_click(cx.listener(move |this, _, _, cx| this.go_to(view, cx)))
                 .child(Icon::new(icon).size(px(20.)))
                 .when(badge > 0, |el| {
                     el.child(
@@ -107,12 +101,12 @@ impl Hub {
                     .justify_center()
                     .child(Icon::new(IconName::Diamond).size(px(20.))),
             )
-            .child(item("rail-home", IconName::House, "Home", View::Home, 0))
-            .child(item("rail-tickets", IconName::Ticket, "Tickets", View::Tickets, doing))
-            .child(item("rail-prs", IconName::GitPullRequest, "Pull requests", View::PullRequests, self.reviewing.pull_requests.len()))
-            .child(item("rail-projects", IconName::FolderGit2, "Projects", View::Projects, 0))
+            .child(item("rail-home", IconName::House, "Home", "⌘1", View::Home, 0))
+            .child(item("rail-tickets", IconName::Ticket, "Tickets", "⌘2", View::Tickets, doing))
+            .child(item("rail-prs", IconName::GitPullRequest, "Pull requests", "⌘3", View::PullRequests, self.reviewing.pull_requests.len()))
+            .child(item("rail-projects", IconName::FolderGit2, "Projects", "⌘4", View::Projects, 0))
             .child(div().flex_1())
-            .child(item("rail-settings", IconName::Settings, "Settings", View::Settings, 0))
+            .child(item("rail-settings", IconName::Settings, "Settings", "⌘,", View::Settings, 0))
     }
 
     /// The per-view list (the part that worked so well in the chat-style layout), plus "Needs you".
@@ -153,7 +147,12 @@ impl Hub {
             }
             View::Settings => {
                 out.push(ui::section_label("Settings").into_any_element());
-                for section in crate::settings::SettingsSection::ALL {
+                let q = self.search_query(cx);
+                let sections: Vec<_> = crate::settings::SettingsSection::ALL.into_iter().filter(|s| s.label().to_lowercase().contains(&q)).collect();
+                if sections.is_empty() {
+                    out.push(div().px_3().py_2().child(ui::faint("No settings match")).into_any_element());
+                }
+                for section in sections {
                     out.push(
                         ui::nav_item(SharedString::from(format!("set-{}", section.label())), section.icon(), section.label(), None, self.settings_section == section)
                             .child(ui::dot(self.section_hex(section), 7.))
@@ -235,6 +234,7 @@ impl Hub {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let searching = !self.search.read(cx).value().is_empty();
         let site = self.config.jira.as_ref().map(|j| j.site.trim_start_matches("https://").trim_end_matches(".atlassian.net").to_string());
         let title = match self.view {
             View::Home => "Home",
@@ -266,25 +266,27 @@ impl Hub {
                         None => "Ultira".to_string(),
                     })),
             )
+            // The field's own appearance draws the accent focus ring, so Cmd-K is visible.
             .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .mt_1()
-                    .h(px(36.))
-                    .pl_3()
-                    .pr_2()
-                    .gap_1()
-                    .rounded(px(8.))
-                    .bg(c(SURFACE))
-                    .border_1()
-                    .border_color(c(BORDER))
-                    .child(Icon::new(IconName::Search).small().text_color(c(TEXT_FAINT)))
-                    .child(div().flex_1().child(Input::new(&self.search).small().appearance(false)))
-                    .child(ui::kbd("⌘K")),
+                div().flex_shrink_0().mt_1().child(
+                    Input::new(&self.search)
+                        .h(px(36.))
+                        .prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_FAINT)))
+                        .when(!searching, |input| input.suffix(ui::kbd("⌘K")))
+                        .cleanable(true),
+                ),
             )
             .child(v_flex().id("view-list").flex_1().min_h_0().overflow_y_scroll().gap(px(2.)).children(list))
             .when_some(self.render_context_card(cx), |el, card| el.child(card))
             .child(self.render_account(cx))
+    }
+
+    /// "Clear search" for a list's "No matches" state.
+    pub(crate) fn clear_search_button(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        ui::outline_button(id, Some(IconName::X), "Clear search").on_click(cx.listener(|this, _, window, cx| {
+            let input = this.list_search().clone();
+            this.clear_search(&input, window, cx);
+        }))
     }
 
     /// Like the "Round is live" card: the ticket you work on and how far it got.

@@ -103,16 +103,13 @@ impl Hub {
         };
         let header = page_header("Projects", format!("{} repositories in {} folders · {} IDEs installed", self.projects.len(), self.roots.len(), self.catalog.installed.len()))
             .child(
-                h_flex()
-                    .w(px(300.))
-                    .h(px(34.))
-                    .pl_3()
-                    .rounded(px(8.))
-                    .bg(c(theme::SURFACE))
-                    .border_1()
-                    .border_color(c(BORDER))
-                    .child(Icon::new(IconName::Search).small().text_color(c(TEXT_FAINT)))
-                    .child(div().flex_1().child(gpui_kit::component::input::Input::new(&self.project_search).small().appearance(false))),
+                div().w(px(300.)).child(
+                    gpui_kit::component::input::Input::new(&self.project_search)
+                        .h(px(34.))
+                        .prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_FAINT)))
+                        .when(self.project_search.read(cx).value().is_empty(), |i| i.suffix(ui::kbd("/")))
+                        .cleanable(true),
+                ),
             )
             .child(
                 ui::segmented()
@@ -120,7 +117,7 @@ impl Hub {
                     .child(sort("sort-most", "Most used", ProjectSort::MostUsed))
                     .child(sort("sort-name", "Name", ProjectSort::Name)),
             )
-            .child(ui::icon_button("rescan", IconName::RefreshCw).tooltip_text("Rescan folders").on_click(cx.listener(|this, _, _, cx| this.rescan(cx))));
+            .child(ui::icon_button("rescan", IconName::RefreshCw).tooltip_key("Rescan folders", "⌘R").on_click(cx.listener(|this, _, _, cx| this.rescan(cx))));
 
         let stats = h_flex()
             .flex_shrink_0()
@@ -150,6 +147,10 @@ impl Hub {
                     .child(ui::th("Opens in").w(px(150.)))
                     .child(ui::th("Last used").w(px(90.)).text_right()),
             )
+            .when(self.visible.is_empty() && !self.projects.is_empty(), |el| {
+                let query = self.project_search.read(cx).value().trim().to_string();
+                el.child(ui::no_matches(format!("No project matches “{query}” by name, path or branch."), self.clear_search_button("projects-clear-search", cx)))
+            })
             .child(
                 div().flex_1().min_h_0().child(
                     uniform_list(
@@ -252,13 +253,14 @@ impl Hub {
             let path = project.path.clone();
             header = header.child(
                 ui::primary_button("open", Some(IconName::FolderOpen), format!("Open in {}", product_name(&ide_id)))
+                    .tooltip_key("Open in the preferred IDE", "O")
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide_id, path.clone(), cx))),
             );
         }
         let header = h_flex()
             .flex_shrink_0()
             .pl_5()
-            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_text("All projects").on_click(cx.listener(|this, _, _, cx| {
+            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_key("All projects", "Esc").on_click(cx.listener(|this, _, _, cx| {
                 this.project_open = false;
                 cx.notify();
             })))

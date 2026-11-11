@@ -5,7 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_atlassian::StatusCategory;
+use ultira_atlassian::{IssueSummary, StatusCategory};
 use ultira_forge::Review;
 
 use crate::hub::{Hub, View};
@@ -16,9 +16,31 @@ use crate::theme::{self, GREEN, TEXT, TEXT_FAINT, TEXT_MUTED, c};
 use crate::tickets::{ago, type_hex, type_icon};
 use crate::ui::{self, TooltipText};
 
-const HOME_ROWS: usize = 7;
+pub(crate) const HOME_ROWS: usize = 7;
 
 impl Hub {
+    /// My tickets: in progress first, then to do, then done; most urgent first within each.
+    /// The sidebar search narrows them.
+    pub(crate) fn home_issues(&self, cx: &App) -> Vec<&IssueSummary> {
+        let q = self.search_query(cx);
+        let mut issues: Vec<_> = self.issues.iter().filter(|i| crate::tickets::issue_matches(i, &q)).collect();
+        issues.sort_by_key(|i| {
+            let status = match i.status.category {
+                StatusCategory::InProgress => 0,
+                StatusCategory::ToDo => 1,
+                StatusCategory::Done => 2,
+            };
+            (status, crate::tickets::priority_rank(i.priority.as_deref()))
+        });
+        issues
+    }
+
+    /// The ticket under Home's keyboard cursor, if Home shows it.
+    pub(crate) fn home_cursor(&self, cx: &App) -> Option<&IssueSummary> {
+        let key = self.selected_issue.as_ref()?;
+        self.home_issues(cx).into_iter().take(HOME_ROWS).find(|i| &i.key == key)
+    }
+
     pub(crate) fn render_home_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let doing = self.issues.iter().filter(|i| i.status.category == StatusCategory::InProgress).count();
         let review = self.reviewing.pull_requests.len();
@@ -40,7 +62,7 @@ impl Hub {
         }
         let subtitle = if parts.is_empty() { "All caught up.".to_string() } else { capitalize(&parts.join(" · ")) };
 
-        let header = page_header(self.greeting(), subtitle).child(ui::icon_button("refresh-home", IconName::RefreshCw).tooltip_text("Refresh").on_click(cx.listener(|this, _, _, cx| {
+        let header = page_header(self.greeting(), subtitle).child(ui::icon_button("refresh-home", IconName::RefreshCw).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| {
             if this.jira.is_some() {
                 this.load_issues(cx);
             }
@@ -97,8 +119,10 @@ impl Hub {
     }
 
     fn render_home_tickets(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let issues = self.home_issues(cx);
+        let subtitle = if issues.len() == self.issues.len() { self.query.label().to_string() } else { format!("{} of {} in {}", issues.len(), self.issues.len(), self.query.label().to_lowercase()) };
         let card = ui::card().child(
-            ui::card_header("My tickets", self.query.label().to_string()).child(
+            ui::card_header("My tickets", subtitle).child(
                 ui::outline_button("all-tickets", None, "View all").h(px(28.)).text_size(px(13.)).on_click(cx.listener(|this, _, _, cx| {
                     this.ticket_open = false;
                     this.set_view(View::Tickets, cx);
@@ -111,16 +135,6 @@ impl Hub {
                     .child(ui::primary_button("home-connect-jira", None, "Open settings").mt_2().on_click(cx.listener(|this, _, _, cx| this.set_view(View::Settings, cx)))),
             );
         }
-        // In progress first, then to do, then done; most urgent first within each.
-        let mut issues: Vec<_> = self.issues.iter().collect();
-        issues.sort_by_key(|i| {
-            let status = match i.status.category {
-                StatusCategory::InProgress => 0,
-                StatusCategory::ToDo => 1,
-                StatusCategory::Done => 2,
-            };
-            (status, crate::tickets::priority_rank(i.priority.as_deref()))
-        });
         let rows: Vec<AnyElement> = issues
             .into_iter()
             .take(HOME_ROWS)
@@ -128,7 +142,7 @@ impl Hub {
                 let key = issue.key.clone();
                 let pinned = self.context.as_ref().is_some_and(|c| c.key == issue.key);
                 let prs = self.prs_for_ticket(&issue.key).pull_requests;
-                ui::table_row(SharedString::from(format!("home-issue-{}", issue.key)), false)
+                ui::table_row(SharedString::from(format!("home-issue-{}", issue.key)), self.selected_issue.as_ref() == Some(&issue.key))
                     .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
                     .child(ui::icon_tile(type_icon(&issue.issue_type), type_hex(&issue.issue_type), 32.))
                     .child(
@@ -155,8 +169,15 @@ impl Hub {
                     .into_any_element()
             })
             .collect();
-        card.when(rows.is_empty(), |el| el.child(ui::empty(IconName::Ticket, "No tickets", "Nothing in this view.")))
-            .children(rows)
+        let query = self.search.read(cx).value().trim().to_string();
+        card.when(rows.is_empty(), |el| {
+            el.child(if query.is_empty() || self.issues.is_empty() {
+                ui::empty(IconName::Ticket, "No tickets", "Nothing in this view.")
+            } else {
+                ui::no_matches(format!("None of your tickets matches “{query}”."), self.clear_search_button("home-clear-search", cx))
+            })
+        })
+        .children(rows)
     }
 
     fn render_home_prs(&self, cx: &mut Context<Self>) -> impl IntoElement {
