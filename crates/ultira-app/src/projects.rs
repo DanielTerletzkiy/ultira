@@ -46,9 +46,11 @@ impl Hub {
     /// Opens `path` in the IDE: its name, or why it didn't open. `None` for an unknown IDE.
     pub(crate) fn launch_ide(&mut self, ide_id: &str, path: &Path) -> Option<Result<String, String>> {
         let ide = self.catalog.ide(ide_id).cloned()?;
-        self.count_open(path, &ide.id);
         Some(match crate::sandbox::open_in_ide(&ide, path) {
-            Ok(()) => Ok(ide.name),
+            Ok(()) => {
+                self.count_open(path, &ide.id);
+                Ok(ide.name)
+            }
             Err(err) => Err(format!("Couldn't open {} in {}: {err:#}", short_home(path), ide.name)),
         })
     }

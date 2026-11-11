@@ -50,10 +50,17 @@ pub fn card_header(title: impl Into<SharedString>, subtitle: impl Into<SharedStr
         .child(truncated(subtitle).flex_1().text_size(px(14.)).text_color(c(TEXT_MUTED)))
 }
 
-/// One line that ends in "…" when it doesn't fit, with the whole text in its tooltip.
-pub fn truncated(text: impl Into<SharedString>) -> Stateful<Div> {
+/// One line that ends in "…" when it doesn't fit; only then does hovering show the whole text.
+pub fn truncated(text: impl Into<SharedString>) -> Div {
     let text: SharedString = text.into();
-    div().id(ElementId::Name(text.clone())).min_w_0().truncate().tooltip_text(text.clone()).child(text)
+    let line = StyledText::new(text.clone());
+    // What was laid out: the text cut short with "…", or all of it.
+    let shown = line.layout().clone();
+    let full = text.clone();
+    div().min_w_0().truncate().child(InteractiveText::new(ElementId::Name(text), line).tooltip(move |_, window, cx| {
+        let full = full.clone();
+        (shown.text() != *full).then(|| gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(px(360.)).child(full.clone())).build(window, cx))
+    }))
 }
 
 /// KPI card: small icon + label, big number, caption underneath, optional trailing visual.

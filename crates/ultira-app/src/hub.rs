@@ -428,8 +428,7 @@ impl Hub {
         }
         self.scanning = true;
         let config = self.config.clone();
-        let scope = |p: &ultira_atlassian::ProjectPrefs| (p.roots.clone(), p.skipped_roots.clone(), p.hidden.clone());
-        let scanned = scope(&config.projects);
+        let scanned = config.projects.clone();
         self.background(cx, move || scan::scan(&config), move |this, (catalog, projects), cx| {
             let selected_path = this.selected_project().map(|p| p.path.clone());
             crate::projects::set_ide_icons(&catalog);
@@ -450,8 +449,9 @@ impl Hub {
             if let Some(name) = crate::screenshot::Screenshot::select() {
                 this.selected = this.projects.iter().position(|p| p.name == name).or(this.selected);
             }
-            // Folders added or hidden while this scan ran.
-            if scope(&this.config.projects) != scanned {
+            // Folders added or hidden, or projects opened or given a default IDE, while this scan
+            // ran: its catalog and list don't have them.
+            if this.config.projects != scanned {
                 this.rescan(cx);
             }
         });
@@ -515,7 +515,9 @@ impl Hub {
     /// "last used" and the IDE it opens in next time. IDEs write their own history late or not
     /// at all, so Ultira doesn't wait for it.
     pub(crate) fn count_open(&mut self, path: &std::path::Path, ide_id: &str) {
-        let Some(project) = self.projects.iter_mut().find(|p| path.starts_with(&p.path)) else { return };
+        // Worktrees sit next to the repo (`<repo>.worktrees/…`), not inside it.
+        let within = |p: &Project| path.starts_with(&p.path) || p.status.as_ref().is_some_and(|s| s.worktrees.iter().any(|w| path.starts_with(&w.path)));
+        let Some(project) = self.projects.iter_mut().find(|p| within(p)) else { return };
         let key = project.path.to_string_lossy().to_string();
         *self.config.open_counts.entry(key.clone()).or_default() += 1;
         let now = std::time::SystemTime::now();
