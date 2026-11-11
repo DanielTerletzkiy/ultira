@@ -606,13 +606,19 @@ pub fn agent_worktree(repo: &Path, branch: &str, base: Option<&str>) -> Result<O
 /// A checkout of someone else's pushed `branch` to review it: fetched from `origin` first, a new
 /// local branch tracks it, and it opens wherever it is checked out already, else in a new
 /// worktree. Like [`agent_worktree`] it never switches the main checkout: your own work stays put.
+/// An earlier review checkout is fast-forwarded to what was pushed since, so you never review
+/// stale code; one with commits of its own, or changes in the way, is left as it is.
 pub fn review_worktree(repo: &Path, branch: &str) -> Result<Opened> {
     let tracking = format!("refs/remotes/origin/{branch}");
     git_within(repo, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:{tracking}")], Duration::from_secs(30))?;
     if git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_err() {
         git(repo, &["branch", "--quiet", "--track", branch, &format!("origin/{branch}")])?;
     }
-    checkout_branch(repo, branch, Switching::Never, None)
+    let opened = checkout_branch(repo, branch, Switching::Never, None)?;
+    if opened.checkout.path() != repo {
+        let _ = git(opened.checkout.path(), &["merge", "--ff-only", "--quiet", &tracking]);
+    }
+    Ok(opened)
 }
 
 /// Adds `pattern` to the repository's local ignore list (`info/exclude`, shared by all
@@ -860,6 +866,18 @@ mod tests {
         let log = git(opened.checkout.path(), &["log", "-1", "--format=%s"]).unwrap();
         assert_eq!(log.trim(), "PAY-305 local dates");
         assert!(matches!(review_worktree(&repo, "PAY-305-tz").unwrap().checkout, Checkout::AlreadyThere(p) if p == opened.checkout.path()));
+
+        commit(&other, "PAY-305 DST test");
+        sh(&other, &["push", "-q", "origin", "PAY-305-tz"]);
+        review_worktree(&repo, "PAY-305-tz").unwrap();
+        let log = git(opened.checkout.path(), &["log", "-1", "--format=%s"]).unwrap();
+        assert_eq!(log.trim(), "PAY-305 DST test", "a second look sees what was pushed since");
+        commit(opened.checkout.path(), "my local fixup");
+        commit(&other, "PAY-305 more");
+        sh(&other, &["push", "-q", "origin", "PAY-305-tz"]);
+        review_worktree(&repo, "PAY-305-tz").unwrap();
+        let log = git(opened.checkout.path(), &["log", "-1", "--format=%s"]).unwrap();
+        assert_eq!(log.trim(), "my local fixup", "diverged: your commit stays, nothing is merged");
     }
 
     #[test]

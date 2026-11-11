@@ -258,6 +258,10 @@ impl Hub {
     pub(crate) fn set_pr_tab(&mut self, tab: PrTab, cx: &mut Context<Self>) {
         self.pr_tab = tab;
         self.pr_cursor = None;
+        // The keys act on the preview: not on a PR this tab doesn't list.
+        if self.pr_preview.as_ref().is_some_and(|id| !self.prs_for(tab).pull_requests.iter().any(|p| &p.identity() == id)) {
+            self.pr_preview = None;
+        }
         cx.notify();
     }
 
@@ -330,13 +334,10 @@ impl Hub {
         self.review_count().map_or("—".into(), |n| n.to_string())
     }
 
-    /// Your open PRs something blocks that only you can fix: changes requested or a failed build.
+    /// Your open PRs something blocks that only you can fix: changes requested, a failed build or
+    /// open tasks. The same as their Blocked badge, so every count of them agrees.
     pub(crate) fn blocked_mine(&self) -> Vec<&PullRequest> {
-        self.mine
-            .pull_requests
-            .iter()
-            .filter(|pr| pr.state == PrState::Open && (!pr.changes_requested_by().is_empty() || pr.build.is_some_and(|b| b.state == BuildState::Failed)))
-            .collect()
+        self.mine.pull_requests.iter().filter(|pr| pr.standing() == Standing::Blocked).collect()
     }
 
     /// A PR Ultira knows, by identity; the overview lists' copies are the freshest.
@@ -925,8 +926,7 @@ impl Hub {
             format!("{} of {}", shown.len(), found.pull_requests.len())
         };
         let table = ui::card()
-            .flex_1()
-            .min_w_0()
+            .flex_shrink_0()
             .child(ui::card_header(title, count).child(
                 div().w(px(if preview.is_some() { 200. } else { 280. })).child(Input::new(&self.pr_search)
                     .small()
@@ -937,12 +937,17 @@ impl Hub {
             .child(chips)
             .when(!found.errors.is_empty(), |el| el.child(ui::warning_banner(&found.errors, found.carried)))
             .child(list);
-        let preview = preview.map(|pr| self.render_pr_preview(pr, cx));
+        // The list and the preview scroll apart, so the preview is in view next to any row.
+        let preview = preview.map(|pr| v_flex().id("pr-preview-scroll").flex_shrink_0().overflow_y_scroll().child(self.render_pr_preview(pr, cx)));
 
         v_flex()
             .size_full()
             .child(header)
-            .child(page_body("prs-page").child(stats).child(h_flex().flex_shrink_0().items_start().gap_5().child(table).children(preview)))
+            .child(
+                page_body("prs-page")
+                    .child(stats)
+                    .child(h_flex().flex_1().min_h_0().items_stretch().gap_5().child(v_flex().id("prs-list").flex_1().min_w_0().overflow_y_scroll().child(table)).children(preview)),
+            )
             .into_any_element()
     }
 

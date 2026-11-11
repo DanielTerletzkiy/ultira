@@ -415,6 +415,10 @@ impl Hub {
                 let ids: Vec<String> = self.shown_prs(cx).iter().map(|p| p.identity()).collect();
                 let at = self.pr_cursor.as_ref().and_then(|c| ids.iter().position(|id| id == c));
                 self.pr_cursor = step(at, ids.len()).map(|i| ids[i].clone());
+                // An open preview follows the cursor: the keys act on the row you see selected.
+                if let Some(id) = self.pr_cursor.clone().filter(|_| self.pr_preview.is_some()) {
+                    self.preview_pr(id, cx);
+                }
             }
             View::Agents => {
                 let ids: Vec<String> = self.listed_agents().iter().map(|a| a.session_id.clone()).collect();
