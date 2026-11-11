@@ -151,7 +151,7 @@ impl Hub {
         // closes, give focus back to the page — its fields are gone with it.
         // The status menu restores focus itself when it closes, so it only counts for `Modal`.
         self.settle_status_menu(window, cx);
-        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some();
+        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some() || self.confirm_switch.is_some();
         if self.dialog_was_open && !dialog_open {
             window.focus(&self.focus, cx);
         }
@@ -291,6 +291,8 @@ impl Hub {
             if !self.pr_dialog.as_ref().is_some_and(|d| d.busy) {
                 self.pr_dialog = None;
             }
+        } else if self.confirm_switch.is_some() {
+            self.confirm_switch = None;
         } else if self.confirm_remove.is_some() {
             self.confirm_remove = None;
         } else if let Some(input) = typed_in {

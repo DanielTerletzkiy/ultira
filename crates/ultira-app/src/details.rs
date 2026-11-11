@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_agents::State;
 use ultira_forge::{PrState, PullRequest, RepoRef, same_repo};
-use ultira_git::{NewWorktreeReason, Plan};
+use ultira_git::{NewWorktreeReason, Plan, RepoStatus};
 
 use crate::hub::{BranchTab, Hub, View};
 use crate::theme::{self, BLUE, BORDER, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
@@ -171,11 +171,10 @@ impl Hub {
         let Some(status) = p.status.as_ref() else { return ("".into(), format!("Open in {ide}")) };
         let current = status.branch.clone().unwrap_or_else(|| "a detached HEAD".into());
         let agents = self.main_checkout_agents(project);
-        match status.checkout_plan(branch, agents.iter().any(|a| a.state != State::Idle)) {
+        let (place, tip) = match status.checkout_plan(branch, self.switching(project)) {
             Plan::Current => ("checked out".into(), format!("Open {} in {ide}", p.name)),
             Plan::InWorktree(path) => {
-                let agent = self.agents.iter().find(|a| a.state != State::Done && a.cwd.starts_with(&path));
-                let place = match agent {
+                let place = match self.agent_in_worktree(&path) {
                     Some(a) => format!("{} works on it in a worktree", a.tool.name()),
                     None if path.components().any(|c| c.as_os_str() == ".claude") => "in a Claude Code worktree".into(),
                     None => "in a worktree".into(),
@@ -191,24 +190,37 @@ impl Hub {
                     None => (place, tip),
                 }
             }
+            Plan::NewWorktree(reason @ NewWorktreeReason::UntrackedFiles(n)) => (
+                format!("asks first: {} on {current}", ui::count(n, "untracked file")),
+                format!(
+                    "{}, which a switch would take along to {branch}\nAsks whether to switch anyway or open {branch} in a new worktree, in {ide}",
+                    self.worktree_reason(project, reason)
+                ),
+            ),
             Plan::NewWorktree(reason) => (
                 "opens in a new worktree".into(),
                 format!("{}, so {branch} opens in a new worktree next to it, in {ide}", self.worktree_reason(project, reason)),
             ),
+        };
+        if status.branches.iter().any(|b| b == branch) {
+            return (place, tip);
         }
+        (place, format!("New branch {branch} {}\n{tip}", new_branch_from(status)))
     }
 
     /// Why a branch gets a new worktree instead of the project's main checkout, as a clause.
     pub(crate) fn worktree_reason(&self, project: usize, reason: NewWorktreeReason) -> String {
         let p = &self.projects[project];
+        let on = p.branch().unwrap_or("a detached HEAD");
         match reason {
-            NewWorktreeReason::LocalChanges => format!("{} has uncommitted changes on {}", p.name, p.branch().unwrap_or("a detached HEAD")),
+            NewWorktreeReason::LocalChanges => format!("{} has uncommitted changes on {on}", p.name),
             NewWorktreeReason::OperationInProgress(what) => format!("{} is in the middle of {what}", p.name),
             NewWorktreeReason::UnsavedDetachedCommits => format!("{} is on a detached HEAD with commits no branch has", p.name),
             NewWorktreeReason::MainCheckoutBusy => {
                 let agent = self.main_checkout_agents(project).into_iter().find(|a| a.state != State::Idle);
                 format!("{} is busy in {}", agent.map_or("an agent", |a| a.tool.name()), p.name)
             }
+            NewWorktreeReason::UntrackedFiles(n) => format!("{} has {} on {on}", p.name, ui::count(n, "untracked file")),
             NewWorktreeReason::UntrackedInTheWay => format!("{} has untracked or ignored files the branch would overwrite", p.name),
         }
     }
@@ -291,6 +303,17 @@ impl Hub {
                     )
             }));
         v_flex().pb_2().child(branches).child(commits).into_any_element()
+    }
+}
+
+/// `from origin/main (local main is 2 behind)`: where a new branch would start (see
+/// [`ultira_git::checkout_branch`]).
+pub(crate) fn new_branch_from(status: &RepoStatus) -> String {
+    let base = status.new_branch_base();
+    let default = status.default_branch.as_deref().unwrap_or_default();
+    match status.branch_info.get(default).map_or(0, |i| i.behind) {
+        behind if behind > 0 && base.starts_with("origin/") => format!("from {base} (local {default} is {behind} behind)"),
+        _ => format!("from {base}"),
     }
 }
 

@@ -502,6 +502,7 @@ impl Render for Hub {
             )
             .when_some(self.render_pr_dialog(cx), |el, dialog| el.child(dialog))
             .when_some(self.render_agent_dialog(cx), |el, dialog| el.child(dialog))
+            .when_some(self.render_switch_dialog(cx), |el, dialog| el.child(dialog))
             .when_some(self.render_shortcuts(cx), |el, sheet| el.child(sheet))
     }
 }

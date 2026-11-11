@@ -8,11 +8,12 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_agents::{Start, Started, Target, Terminal, Tool};
+use ultira_agents::{Agent, Start, Started, Target, Terminal, Tool};
+use ultira_git::{Plan, Switching};
 
 use crate::brief;
 use crate::hub::Hub;
-use crate::theme::{self, BORDER, CARD, GREEN, RED, SIDEBAR, TEXT_FAINT, TEXT_MUTED, c};
+use crate::theme::{self, AMBER, BORDER, CARD, GREEN, RED, SIDEBAR, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui;
 
 const LIST_ROWS: usize = 6;
@@ -34,7 +35,7 @@ impl Hub {
         let key = issue.summary.key.clone();
         // Preselect the project that already has a branch for the ticket, else the last used one.
         let project = self.agent_candidates(&key, "").first().copied();
-        let branch = project.map(|i| self.agent_branch(i, &key)).unwrap_or_default();
+        let branch = project.map(|i| self.agent_branch(i, &key).0).unwrap_or_default();
         let prompt = brief::prompt(issue, &branch);
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter projects"));
         let changes = cx.subscribe_in(&filter, window, |_, _, event: &InputEvent, _, cx| {
@@ -66,16 +67,37 @@ impl Hub {
         list
     }
 
-    /// The branch an agent gets in `project`: the ticket's existing branch, else a new one.
-    fn agent_branch(&self, project: usize, key: &str) -> String {
-        let p = &self.projects[project];
-        p.status
-            .as_ref()
-            .and_then(|s| s.branches.iter().find(|b| ultira_git::branch_mentions(b, key)).cloned())
-            .unwrap_or_else(|| {
-                let summary = self.current_issue().map(|i| i.summary.summary.clone()).unwrap_or_default();
-                crate::projects::branch_name(key, &summary)
-            })
+    /// The branch an agent gets in `project`, and where it starts when it's a new one next to a
+    /// busy branch: the ticket's newest branch no agent works in; when agents occupy them all,
+    /// `<newest>-2` starting there (two agents in one checkout would edit the same files);
+    /// without any, a new branch named after the ticket.
+    fn agent_branch(&self, project: usize, key: &str) -> (String, Option<String>) {
+        let status = self.projects[project].status.as_ref();
+        let ticket: Vec<&String> = status.iter().flat_map(|s| &s.branches).filter(|b| ultira_git::branch_mentions(b, key)).collect();
+        if let Some(free) = ticket.iter().find(|b| self.agent_on_branch(project, b).is_none()) {
+            return ((*free).clone(), None);
+        }
+        if let (Some(busy), Some(status)) = (ticket.first(), status) {
+            let mut n = 2;
+            while status.branches.contains(&format!("{busy}-{n}")) {
+                n += 1;
+            }
+            return (format!("{busy}-{n}"), Some((*busy).clone()));
+        }
+        let summary = self.current_issue().map(|i| i.summary.summary.clone()).unwrap_or_default();
+        (crate::projects::branch_name(key, &summary), None)
+    }
+
+    /// A live agent in the checkout of `branch`: its worktree, or the main checkout.
+    fn agent_on_branch(&self, project: usize, branch: &str) -> Option<&Agent> {
+        let wt = self.projects[project].status.as_ref()?.worktree_for(branch)?;
+        if wt.is_main { self.main_checkout_agents(project).into_iter().next() } else { self.agent_in_worktree(&wt.path) }
+    }
+
+    /// The first agent already on one of the ticket's branches in `project`, and that branch.
+    fn agent_on_ticket(&self, project: usize, key: &str) -> Option<(&Agent, String)> {
+        let status = self.projects[project].status.as_ref()?;
+        status.branches.iter().filter(|b| ultira_git::branch_mentions(b, key)).find_map(|b| Some((self.agent_on_branch(project, b)?, b.clone())))
     }
 
     fn start_agent(&mut self, cx: &mut Context<Self>) {
@@ -84,7 +106,7 @@ impl Hub {
         let key = dialog.key.clone();
         let p = &self.projects[project];
         let repo_path = p.path.clone();
-        let branch = self.agent_branch(project, &key);
+        let (branch, from) = self.agent_branch(project, &key);
         let base = p.status.as_ref().and_then(|s| s.default_branch.clone());
         let prs = self.prs_for_ticket(&key).pull_requests;
         let md = brief::ticket_brief(issue, &prs.iter().collect::<Vec<_>>(), Some(&brief::Where { branch: &branch, base: base.as_deref(), repo: &p.name }));
@@ -100,22 +122,23 @@ impl Hub {
         let repo = repo_path.clone();
         self.background(
             cx,
-            move || -> Result<(PathBuf, Started), String> {
-                let checkout = ultira_git::agent_worktree(&repo, &branch).map_err(|e| format!("{e:#}"))?;
-                let folder = checkout.path().to_path_buf();
+            move || -> Result<(PathBuf, Option<ultira_git::Base>, Started), String> {
+                let opened = ultira_git::agent_worktree(&repo, &branch, from.as_deref()).map_err(|e| format!("{e:#}"))?;
+                let folder = opened.checkout.path().to_path_buf();
                 ultira_git::exclude(&folder, &format!("{}/", brief::DIR)).map_err(|e| format!("{e:#}"))?;
                 std::fs::create_dir_all(folder.join(brief::DIR)).map_err(|e| e.to_string())?;
                 let brief_file = folder.join(brief::FILE);
                 std::fs::write(&brief_file, md).map_err(|e| e.to_string())?;
                 let start = Start { tool: Tool::Claude, folder: folder.clone(), name, prompt, brief: Some(brief_file) };
                 let started = crate::sandbox::start_agent(&start, target, terminal)?;
-                Ok((folder, started))
+                Ok((folder, opened.created, started))
             },
             move |this, result, cx| match result {
-                Ok((folder, started)) => {
+                Ok((folder, created, started)) => {
                     this.agent_dialog = None;
+                    let created = created.map(|base| format!(" · new branch {}", crate::projects::base_note(&base))).unwrap_or_default();
                     this.set_message(match started {
-                        Started::Opened => format!("Started Claude in {}", crate::projects::short_home(&folder)),
+                        Started::Opened => format!("Started Claude in {}{created}", crate::projects::short_home(&folder)),
                         Started::CommandCopied => "Warp opened — the start command is on your clipboard, paste it".to_string(),
                     });
                     this.refresh_projects(vec![repo_path.clone()], cx);
@@ -140,6 +163,32 @@ impl Hub {
         }
     }
 
+    /// Another agent is on the ticket's branch already: say so, and offer to go there instead.
+    fn render_occupied(&self, agent: &Agent, busy: &str, branch: &str, cx: &mut Context<Self>) -> Div {
+        let target = agent.clone();
+        h_flex()
+            .mt_1()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme::tint(AMBER, 0.4))
+            .bg(theme::tint(AMBER, 0.08))
+            .child(Icon::new(IconName::TriangleAlert).small().text_color(c(AMBER)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_size(px(14.)).font_medium().child(format!("{} {} in {busy}", agent.tool.name(), crate::cleanup::agent_doing(agent))))
+                    .child(ui::faint(format!("Two agents in one checkout would edit the same files, so this one gets {branch} in a worktree of its own."))),
+            )
+            .child(ui::outline_button("go-to-agent", Some(IconName::Bot), "Go to agent").on_click(cx.listener(move |this, _, _, cx| {
+                this.close_agent_dialog(cx);
+                this.open_agent(&target, cx);
+            })))
+    }
+
     pub(crate) fn render_agent_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.agent_dialog.as_ref()?;
         let key = dialog.key.clone();
@@ -150,15 +199,17 @@ impl Hub {
             .take(LIST_ROWS)
             .map(|&i| {
                 let p = &self.projects[i];
-                let has_branch = p.has_branch_for(&key);
-                let branch = self.agent_branch(i, &key);
+                let (branch, from) = self.agent_branch(i, &key);
+                let status = p.status.as_ref();
                 // As `agent_worktree` will do it: never switching the main checkout.
-                let reused = p.status.as_ref().is_some_and(|s| matches!(s.checkout_plan(&branch, true), ultira_git::Plan::Current | ultira_git::Plan::InWorktree(_)));
-                let note = match (has_branch, reused) {
-                    (true, true) => format!("{branch} · checked out, reused"),
-                    (true, false) => format!("{branch} · new worktree"),
-                    (false, _) => format!("new branch {branch} · new worktree"),
+                let plan = status.map(|s| s.checkout_plan(&branch, Switching::Never));
+                let note = match (from, plan) {
+                    (Some(busy), _) => format!("new branch {branch} from {busy} · new worktree"),
+                    (None, Some(Plan::Current | Plan::InWorktree(_))) => format!("{branch} · checked out, reused"),
+                    (None, _) if status.is_some_and(|s| s.branches.contains(&branch)) => format!("{branch} · new worktree"),
+                    (None, _) => format!("new branch {branch} {} · new worktree", status.map(crate::details::new_branch_from).unwrap_or_default()),
                 };
+                let occupied = self.agent_on_ticket(i, &key).map(|(a, _)| a);
                 ui::table_row(("agent-project", i), selected == Some(i))
                     .min_h(px(48.))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -175,11 +226,16 @@ impl Hub {
                             .child(div().text_size(px(15.)).font_medium().truncate().child(p.name.clone()))
                             .child(div().text_size(px(13.)).text_color(c(TEXT_FAINT)).truncate().child(note)),
                     )
+                    .when_some(occupied, |el, a| el.child(ui::dot_pill(format!("{} {}", a.tool.name(), a.state.label().to_lowercase()), crate::agents::state_hex(a.state))))
                     .when(selected == Some(i), |el| el.child(Icon::new(IconName::Check).small().text_color(c(GREEN))))
                     .into_any_element()
             })
             .collect();
         let more = candidates.len().saturating_sub(LIST_ROWS);
+        let occupied = selected.and_then(|i| {
+            let (agent, busy) = self.agent_on_ticket(i, &key)?;
+            Some(self.render_occupied(agent, &busy, &self.agent_branch(i, &key).0, cx))
+        });
         let target = dialog.target;
         let terminal_name = crate::agents::TERMINALS.iter().find(|(id, _)| *id == self.config.agents.terminal).map(|(_, l)| *l).unwrap_or("iTerm2");
         let seg = |id: &'static str, label: String, value: Target| {
@@ -209,6 +265,8 @@ impl Hub {
                     v_flex()
                         .id("agent-dialog")
                         .w(px(560.))
+                        // A short window scrolls the form, never the buttons out of reach.
+                        .max_h(relative(0.94))
                         .rounded(px(14.))
                         .overflow_hidden()
                         .bg(c(CARD))
@@ -217,6 +275,10 @@ impl Hub {
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
                             v_flex()
+                                .id("agent-dialog-form")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
                                 .p_4()
                                 .gap_4()
                                 .child(
@@ -239,7 +301,8 @@ impl Hub {
                                         .child(Input::new(&dialog.filter).small().prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_MUTED))))
                                         .child(v_flex().children(rows))
                                         .when(candidates.is_empty(), |el| el.child(ui::faint("No project matches.")))
-                                        .when(more > 0, |el| el.child(ui::faint(format!("+{more} more — filter to find them")))),
+                                        .when(more > 0, |el| el.child(ui::faint(format!("+{more} more — filter to find them"))))
+                                        .children(occupied),
                                 )
                                 .child(
                                     v_flex()
@@ -256,6 +319,7 @@ impl Hub {
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .p_4()
                                 .gap_3()
                                 .bg(c(SIDEBAR))

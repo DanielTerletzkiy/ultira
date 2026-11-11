@@ -152,7 +152,9 @@ pub struct Hub {
     pub(crate) agent_watch: Option<crate::agents::AgentWatch>,
     pub(crate) agent_tracking: crate::agents::AgentTracking,
     /// Worktree whose Remove button was clicked once (asks to confirm).
-    pub(crate) confirm_remove: Option<std::path::PathBuf>,
+    pub(crate) confirm_remove: Option<crate::cleanup::Armed>,
+    /// A switch that would take untracked files along, waiting for an answer.
+    pub(crate) confirm_switch: Option<crate::projects::ConfirmSwitch>,
     /// Worktree removals running or refused, by path.
     pub(crate) removals: std::collections::HashMap<std::path::PathBuf, crate::cleanup::Removal>,
     pub(crate) dirty_repos: crate::gitwatch::DirtyRepos,
@@ -271,6 +273,7 @@ impl Hub {
             agent_watch: None,
             agent_tracking: Default::default(),
             confirm_remove: None,
+            confirm_switch: None,
             removals: Default::default(),
             dirty_repos: Default::default(),
             settings,

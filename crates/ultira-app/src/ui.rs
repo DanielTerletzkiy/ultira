@@ -295,6 +295,20 @@ pub fn ghost_icon(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
         .child(Icon::new(icon).small())
 }
 
+/// An accent check box, for a toggle row that handles the click itself.
+pub fn checkbox(checked: bool) -> Div {
+    div()
+        .size(px(18.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(c(theme::accent()))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |el| el.bg(c(theme::accent())).child(Icon::new(IconName::Check).xsmall().text_color(c(theme::on_accent()))))
+}
+
 /// Segmented progress bar (`Round is live` card).
 pub fn progress(done: usize, total: usize, hex: u32) -> Div {
     h_flex().gap(px(3.)).children((0..total).map(move |i| {

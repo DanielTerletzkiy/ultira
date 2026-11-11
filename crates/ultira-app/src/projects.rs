@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_git::Checkout;
+use ultira_git::{Base, Checkout, NewWorktreeReason, Plan, Switching};
 use ultira_ide::{product_name, short_label};
 
 use crate::hub::{Hub, ProjectSort};
@@ -17,6 +17,13 @@ use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, RED, TEXT_FAINT, TEXT_MUTED
 use crate::ui::{self, TooltipText};
 
 const MAX_BRANCHES: usize = 30;
+
+/// A switch that would take untracked files along to `branch`, waiting for the user's answer.
+pub(crate) struct ConfirmSwitch {
+    project: usize,
+    branch: String,
+    untracked: usize,
+}
 
 impl Hub {
     pub(crate) fn open_in(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
@@ -29,32 +36,52 @@ impl Hub {
         cx.notify();
     }
 
-    /// Gets `branch` onto disk (switch, existing worktree or new worktree) and opens it.
+    /// Gets `branch` onto disk (switch, existing worktree or new worktree) and opens it. A switch
+    /// that would carry untracked files along to the other branch asks first.
     pub(crate) fn open_branch(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
+        let Some(status) = self.projects.get(index).and_then(|p| p.status.as_ref()) else { return };
+        if let Plan::NewWorktree(NewWorktreeReason::UntrackedFiles(untracked)) = status.checkout_plan(&branch, self.switching(index)) {
+            self.confirm_switch = Some(ConfirmSwitch { project: index, branch, untracked });
+            cx.notify();
+            return;
+        }
+        self.checkout_and_open(index, branch, self.switching(index), cx);
+    }
+
+    /// How far opening a branch may change the project's main checkout.
+    pub(crate) fn switching(&self, index: usize) -> Switching {
+        if self.main_checkout_busy(index) { Switching::Never } else { Switching::IfClean }
+    }
+
+    fn checkout_and_open(&mut self, index: usize, branch: String, switching: Switching, cx: &mut Context<Self>) {
         let Some(project) = self.projects.get(index) else { return };
         let Some((ide_id, _)) = project.preferred.clone() else { return };
         let repo = project.path.clone();
         let catalog = self.catalog.clone();
-        let keep_main = self.main_checkout_busy(index);
         self.set_message(format!("Preparing {branch}…"));
         let work_branch = branch.clone();
         self.background(
             cx,
             move || {
-                let result = ultira_git::checkout_branch(&repo, &work_branch, keep_main);
+                let result = ultira_git::checkout_branch(&repo, &work_branch, switching, None);
                 (result, scan::project(&catalog, &repo))
             },
             move |this, (result, refreshed), cx| {
+                // Described before the refresh: the reason is about the checkout as it was.
+                let result = result.map(|opened| {
+                    let how = match &opened.checkout {
+                        Checkout::AlreadyThere(_) => "already checked out".to_string(),
+                        Checkout::Switched(_) => "switched".to_string(),
+                        Checkout::NewWorktree(_, reason) => format!("new worktree, as {}", this.worktree_reason(index, *reason)),
+                    };
+                    (opened, how)
+                });
                 this.projects[index] = refreshed;
                 match result {
-                    Ok(checkout) => {
-                        let how = match &checkout {
-                            Checkout::AlreadyThere(_) => "already checked out".to_string(),
-                            Checkout::Switched(_) => "switched".to_string(),
-                            Checkout::NewWorktree(_, reason) => format!("new worktree, as {}", this.worktree_reason(index, *reason)),
-                        };
-                        this.open_in(&ide_id, checkout.path().to_path_buf(), cx);
-                        this.set_message(format!("{branch}: {how}"));
+                    Ok((opened, how)) => {
+                        this.open_in(&ide_id, opened.checkout.path().to_path_buf(), cx);
+                        let created = opened.created.map(|base| format!(" · new branch {}", base_note(&base))).unwrap_or_default();
+                        this.set_message(format!("{branch}: {how}{created}"));
                     }
                     Err(err) => this.set_message(format!("{branch}: {err:#}")),
                 }
@@ -62,7 +89,83 @@ impl Hub {
         );
     }
 
+    /// The answer to [`ConfirmSwitch`]: switch with the untracked files, or leave them where they
+    /// are and open the branch in a new worktree.
+    fn answer_switch(&mut self, carry: bool, cx: &mut Context<Self>) {
+        let Some(ask) = self.confirm_switch.take() else { return };
+        let switching = if carry { Switching::CarryUntracked } else { Switching::IfClean };
+        self.checkout_and_open(ask.project, ask.branch, switching, cx);
+    }
 
+    pub(crate) fn render_switch_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ask = self.confirm_switch.as_ref()?;
+        let p = &self.projects[ask.project];
+        let current = p.branch().unwrap_or("a detached HEAD");
+        let files = ui::count(ask.untracked, "untracked file");
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.confirm_switch = None;
+            cx.notify();
+        };
+        Some(
+            div()
+                .id("switch-dialog-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui_kit::black().opacity(0.7))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(move |this, _, _, cx| close(this, cx)))
+                .child(
+                    v_flex()
+                        .id("switch-dialog")
+                        .w(px(480.))
+                        .rounded(px(14.))
+                        .overflow_hidden()
+                        .bg(c(theme::CARD))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            v_flex()
+                                .p_4()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .gap_3()
+                                        .child(ui::icon_tile(IconName::TriangleAlert, AMBER, 40.))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(div().text_size(px(18.)).font_bold().child(format!("Take {files} to {}?", ask.branch)).truncate())
+                                                .child(ui::muted(format!("{} · on {current}", p.name)).truncate()),
+                                        ),
+                                )
+                                .child(ui::muted(format!(
+                                    "Git keeps untracked files when it switches branches, so they would show up on {} as if they belonged there. A new worktree leaves {} on {current} with its files, and opens {} next to it.",
+                                    ask.branch, p.name, ask.branch
+                                ))),
+                        )
+                        .child(
+                            h_flex()
+                                .p_4()
+                                .gap_3()
+                                .bg(c(theme::SIDEBAR))
+                                .border_t_1()
+                                .border_color(c(BORDER))
+                                .child(ui::outline_button("switch-cancel", None, "Cancel").on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
+                                .child(div().flex_1())
+                                .child(ui::outline_button("switch-anyway", None, "Switch anyway").on_click(cx.listener(|this, _, _, cx| this.answer_switch(true, cx))))
+                                .child(
+                                    ui::accent_button("switch-new-worktree", Some(IconName::FolderGit2), "New worktree")
+                                        .on_click(cx.listener(|this, _, _, cx| this.answer_switch(false, cx))),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
 
     /// Pushes `branch` to origin, then re-reads the project and its PRs.
     pub(crate) fn push_branch(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
@@ -351,14 +454,26 @@ impl Hub {
                     let path = wt.path.clone();
                     let ide = project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default();
                     let verdict = self.worktree_verdict(index, wt);
-                    let armed = self.confirm_remove.as_ref() == Some(&wt.path);
-                    let (remove_path, delete_branch) = (wt.path.clone(), verdict.as_ref().is_some_and(|v| v.delete_branch));
+                    let armed = self.confirm_remove.as_ref().filter(|a| a.path == wt.path);
+                    let remove_path = wt.path.clone();
                     let suggest = verdict.as_ref().is_some_and(|v| v.cleanable);
                     let removal = self.removals.get(&wt.path);
                     let removing = matches!(removal, Some(crate::cleanup::Removal::Running));
                     let refused = match removal {
                         Some(crate::cleanup::Removal::Failed(err)) => Some(err.clone()),
                         _ => None,
+                    };
+                    let agent = self.agent_in_worktree(&wt.path);
+                    // Armed: who'd lose their folder, and whether the branch goes too.
+                    let warning = armed.and(agent).map(|a| {
+                        format!("{} {} here (“{}”); removing the worktree takes its folder away", a.tool.name(), crate::cleanup::agent_doing(a), a.title())
+                    });
+                    let offer_delete = armed.is_some() && self.branch_done(index, wt);
+                    let delete_branch = armed.is_some_and(|a| a.delete_branch);
+                    let remove_label = match (&wt.branch, delete_branch) {
+                        (None, _) => "Remove worktree",
+                        (Some(_), true) => "Remove worktree + delete branch",
+                        (Some(_), false) => "Remove worktree, keep branch",
                     };
                     ui::table_row(("wt", i), false)
                         .min_h(px(48.))
@@ -369,15 +484,18 @@ impl Hub {
                                 .min_w_0()
                                 .child(div().text_size(px(14.)).truncate().child(wt.branch.clone().unwrap_or_else(|| "detached".into())))
                                 .child(ui::faint(short_path(&wt.path, &project.path)).truncate())
+                                .when_some(warning, |el, text| el.child(div().pt_0p5().text_size(px(13.)).text_color(c(AMBER)).child(text)))
                                 .when_some(refused, |el, err| el.child(div().pt_0p5().text_size(px(13.)).text_color(c(RED)).child(err))),
                         )
                         .when(wt.is_main, |el| el.child(ui::pill("main", TEXT_MUTED)))
-                        .when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
-                        .child(
-                            ui::ghost_icon(("open-wt", i), IconName::FolderOpen)
-                                .tooltip_text("Open worktree")
-                                .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx))),
-                        )
+                        .when_some(verdict.filter(|_| armed.is_none()), |el, v| el.child(ui::pill(v.label, v.hex)))
+                        .when(armed.is_none(), |el| {
+                            el.child(
+                                ui::ghost_icon(("open-wt", i), IconName::FolderOpen)
+                                    .tooltip_text("Open worktree")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx))),
+                            )
+                        })
                         .when(removing, |el| {
                             el.child(
                                 h_flex()
@@ -389,18 +507,38 @@ impl Hub {
                                     .child("Removing…"),
                             )
                         })
+                        .when(offer_delete, |el| {
+                            el.child(
+                                h_flex()
+                                    .id(("delete-branch-wt", i))
+                                    .flex_shrink_0()
+                                    .gap_2()
+                                    .px_2()
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .child(ui::checkbox(delete_branch))
+                                    .child("Delete branch")
+                                    .tooltip_text("Merged, or its remote branch is gone. Git deletes it only if it's fully merged, so no commit gets lost.")
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_delete_branch(cx))),
+                            )
+                        })
                         .when(!wt.is_main && !removing, |el| {
-                            el.child(if armed {
-                                ui::accent_button(("confirm-remove-wt", i), Some(IconName::Trash), "Remove?")
+                            el.child(if armed.is_some() {
+                                ui::accent_button(("confirm-remove-wt", i), Some(IconName::Trash), remove_label)
                                     .h(px(28.))
                                     .text_size(px(13.))
-                                    .tooltip_text(if delete_branch { "Removes the worktree folder and deletes the merged branch" } else { "Removes the worktree folder; the branch stays" })
-                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), delete_branch, cx)))
+                                    .tooltip_text("Removes the worktree folder; git refuses if it has changes. Esc cancels.")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), cx)))
                             } else {
+                                let tip = match agent {
+                                    Some(a) => format!("{} {} in this worktree", a.tool.name(), crate::cleanup::agent_doing(a)),
+                                    None if suggest => "Done here — remove this worktree".into(),
+                                    None => "Remove this worktree (git refuses if it has changes)".into(),
+                                };
                                 ui::ghost_icon(("remove-wt", i), IconName::Trash)
                                     .when(suggest, |el| el.text_color(c(GREEN)))
-                                    .tooltip_text(if suggest { "Done here — remove this worktree" } else { "Remove this worktree (git refuses if it has changes)" })
-                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), delete_branch, cx)))
+                                    .tooltip_text(tip)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), cx)))
                             })
                         })
                 }))
@@ -432,8 +570,7 @@ impl Hub {
             Some(b) => ("Open branch", b.clone(), format!("{b} exists here")),
             None => {
                 let name = branch_name(&ctx.key, &ctx.summary);
-                let base = status.default_branch.clone().unwrap_or_else(|| "HEAD".into());
-                ("Create branch", name.clone(), format!("{name} from {base}"))
+                ("Create branch", name.clone(), format!("{name} {}", crate::details::new_branch_from(status)))
             }
         };
         // Same plan as the button's action, so the card never promises something else.
@@ -480,6 +617,19 @@ pub(crate) fn branch_name(key: &str, summary: &str) -> String {
         slug.push_str(&word.to_lowercase());
     }
     if slug.is_empty() { key.to_string() } else { format!("{key}-{slug}") }
+}
+
+/// `from origin/main (local main was 2 behind)`: where a new branch started, and why not
+/// somewhere else.
+pub(crate) fn base_note(base: &Base) -> String {
+    match &base.fetch_error {
+        Some(err) => format!("from {} (couldn't fetch origin: {})", base.name, err.lines().next().unwrap_or_default()),
+        None if base.behind > 0 => {
+            let local = base.name.strip_prefix("origin/").unwrap_or(&base.name);
+            format!("from {} (local {local} was {} behind)", base.name, base.behind)
+        }
+        None => format!("from {}", base.name),
+    }
 }
 
 /// `./sub/dir` inside the repo, `~/…` inside home, absolute otherwise.

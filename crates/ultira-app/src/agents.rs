@@ -47,8 +47,14 @@ pub(crate) fn state_hex(state: State) -> u32 {
     }
 }
 
+/// The status of a session whose folder was removed (with its worktree) while it was open.
+const FOLDER_GONE: &str = "worktree removed";
+
 /// What an agent leaves behind in its checkout, worst first.
 pub(crate) fn outcome(agent: &Agent) -> Option<(String, u32)> {
+    if agent.status == FOLDER_GONE {
+        return Some((FOLDER_GONE.into(), TEXT_FAINT));
+    }
     match (agent.dirty_files, agent.ahead) {
         (Some(n), _) if n > 0 => Some((format!("{n} uncommitted"), AMBER)),
         (_, Some(n)) if n > 0 => Some((format!("{n} unpushed"), AMBER)),
@@ -63,8 +69,9 @@ pub(crate) fn outcome(agent: &Agent) -> Option<(String, u32)> {
 pub(crate) struct AgentTracking {
     /// When each session started its current working stretch.
     working_since: HashMap<String, Instant>,
-    /// Done sessions you dismissed.
-    dismissed: std::collections::HashSet<String>,
+    /// Sessions you dismissed, with their last sign of life then: they stay hidden until they
+    /// do something new.
+    dismissed: HashMap<String, Option<SystemTime>>,
     /// A refresh is running; results must apply in order, so the next one waits.
     refreshing: bool,
     /// Another refresh was asked for meanwhile.
@@ -130,11 +137,14 @@ impl Hub {
                         a
                     })
                     .collect();
-                (sources.list(stalled), ended)
+                // A session whose folder went away (its worktree was removed) has nothing left
+                // to work in, even while it stays open.
+                let (live, gone) = sources.list(stalled).into_iter().partition(|a| a.cwd.exists());
+                (live, gone, ended)
             },
-            |this, (live, ended), cx| {
+            |this, (live, gone, ended), cx| {
                 this.agent_tracking.refreshing = false;
-                let agents = this.merge_agents(live, ended);
+                let agents = this.merge_agents(live, gone, ended);
                 this.notify_agent_changes(&agents, cx);
                 if this.agents != agents {
                     this.agents = agents;
@@ -148,11 +158,19 @@ impl Hub {
     }
 
     /// Live sessions, then sessions that ended within a day (newest first). A session that
-    /// vanished since the last refresh becomes Done.
-    fn merge_agents(&self, live: Vec<Agent>, mut ended: Vec<Agent>) -> Vec<Agent> {
+    /// vanished since the last refresh, or lost its folder (`gone`), becomes Done.
+    fn merge_agents(&self, live: Vec<Agent>, gone: Vec<Agent>, ended: Vec<Agent>) -> Vec<Agent> {
         let now = SystemTime::now();
-        // Done entries already shown stay (the re-read copies above come first and win).
-        ended.extend(self.agents.iter().filter(|a| a.state == State::Done).cloned());
+        let gone_ids: std::collections::HashSet<String> = gone.iter().map(|a| a.session_id.clone()).collect();
+        let gone = gone.into_iter().map(|mut a| {
+            a.state = State::Done;
+            a.status = FOLDER_GONE.into();
+            // Read from the folder's parents now; what it was on is the last branch seen.
+            a.branch = self.agents.iter().find(|p| p.session_id == a.session_id).and_then(|p| p.branch.clone());
+            a
+        });
+        // Done entries already shown stay (the fresher copies come first and win).
+        let mut ended: Vec<Agent> = gone.chain(ended).chain(self.agents.iter().filter(|a| a.state == State::Done).cloned()).collect();
         let live_pid = |pid: Option<u32>| pid.is_some_and(|p| live.iter().any(|l| l.pid == Some(p)));
         for prev in self.agents.iter().filter(|a| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id)) {
             // Same process, new session id (/clear, /resume): the old id is simply gone.
@@ -174,14 +192,15 @@ impl Hub {
         let missing: Vec<Agent> = self
             .agents
             .iter()
-            .filter(|a| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id) && !live_pid(a.pid) && a.pid.is_some_and(ultira_agents::alive))
+            .filter(|a| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id) && !gone_ids.contains(&a.session_id))
+            .filter(|a| !live_pid(a.pid) && a.pid.is_some_and(ultira_agents::alive))
             .cloned()
             .collect();
         let live: Vec<Agent> = live.into_iter().chain(missing).collect();
         let mut seen = std::collections::HashSet::new();
         ended.retain(|a| {
             !live.iter().any(|l| l.session_id == a.session_id)
-                && !self.agent_tracking.dismissed.contains(&a.session_id)
+                && !self.dismissed(a)
                 && a.last_activity.and_then(|t| now.duration_since(t).ok()).is_none_or(|d| d < DONE_KEPT)
                 && seen.insert(a.session_id.clone())
         });
@@ -242,10 +261,21 @@ impl Hub {
         }
     }
 
-    pub(crate) fn dismiss_agent(&mut self, id: String, cx: &mut Context<Self>) {
-        self.agent_tracking.dismissed.insert(id.clone());
-        self.agents.retain(|a| a.session_id != id || a.state != State::Done);
+    /// Hides an ended, idle or stalled agent until it does something new. A live one stays in
+    /// `agents`, so its checkout is still kept safe from switches and removals.
+    pub(crate) fn dismiss_agent(&mut self, agent: &Agent, cx: &mut Context<Self>) {
+        self.agent_tracking.dismissed.insert(agent.session_id.clone(), agent.last_activity);
+        self.agents.retain(|a| a.session_id != agent.session_id || a.state != State::Done);
         cx.notify();
+    }
+
+    fn dismissed(&self, agent: &Agent) -> bool {
+        self.agent_tracking.dismissed.get(&agent.session_id).is_some_and(|at| *at == agent.last_activity)
+    }
+
+    /// The agents to list: all but the ones you dismissed.
+    fn shown_agents(&self) -> impl Iterator<Item = &Agent> {
+        self.agents.iter().filter(|a| !self.dismissed(a))
     }
 
     /// The scanned project an agent works in: the folder itself, a subfolder, or one of its worktrees.
@@ -265,11 +295,11 @@ impl Hub {
     }
 
     pub(crate) fn agents_for_ticket(&self, key: &str) -> Vec<&Agent> {
-        self.agents.iter().filter(|a| a.issue_key().as_deref() == Some(key)).collect()
+        self.shown_agents().filter(|a| a.issue_key().as_deref() == Some(key)).collect()
     }
 
     pub(crate) fn agents_for_project(&self, index: usize) -> Vec<&Agent> {
-        self.agents.iter().filter(|a| self.agent_project(a) == Some(index)).collect()
+        self.shown_agents().filter(|a| self.agent_project(a) == Some(index)).collect()
     }
 
     /// Live agents in the project's main checkout itself, not in one of its worktrees.
@@ -290,7 +320,7 @@ impl Hub {
 
     pub(crate) fn agents_needing_you(&self) -> Vec<&Agent> {
         // Done sessions are history, never "needs you".
-        self.agents.iter().filter(|a| matches!(a.state, State::NeedsInput | State::Stalled)).collect()
+        self.shown_agents().filter(|a| matches!(a.state, State::NeedsInput | State::Stalled)).collect()
     }
 
     /// Brings the agent's session to the front where possible, else shows where it works.
@@ -329,7 +359,9 @@ impl Hub {
         let hex = state_hex(agent.state);
         let target = agent.clone();
         let session = agent.session_id.clone();
+        let dismissed = agent.clone();
         let done = agent.state == State::Done;
+        let dismissable = matches!(agent.state, State::Done | State::Idle | State::Stalled);
         let since = agent.last_activity.map(crate::tickets::ago_time).unwrap_or_default();
         let left = outcome(agent).filter(|_| matches!(agent.state, State::Done | State::Idle | State::Stalled));
         let how = match &agent.surface {
@@ -366,13 +398,15 @@ impl Hub {
                             .child(div().text_color(c(TEXT_FAINT)).child(since)),
                     ),
             )
-            .when(done, |el| {
-                el.child(ui::ghost_icon(SharedString::from(format!("dismiss-{session}")), IconName::X).tooltip_text("Remove from the list").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.dismiss_agent(session.clone(), cx);
-                    },
-                )))
+            .when(dismissable, |el| {
+                el.child(
+                    ui::ghost_icon(SharedString::from(format!("dismiss-{session}")), IconName::X)
+                        .tooltip_text(if done { "Remove from the list" } else { "Hide until it does something again" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.dismiss_agent(&dismissed, cx);
+                        })),
+                )
             })
     }
 
@@ -390,7 +424,7 @@ impl Hub {
 
     /// Home: every running agent, most urgent first.
     pub(crate) fn render_home_agents(&self, cx: &mut Context<Self>) -> AnyElement {
-        let all: Vec<&Agent> = self.agents.iter().collect();
+        let all: Vec<&Agent> = self.shown_agents().collect();
         let rows: Vec<AnyElement> =
             all.iter().take(HOME_ROWS).enumerate().map(|(i, a)| self.agent_row(("home-agent", i), a, cx).into_any_element()).collect();
         ui::card()

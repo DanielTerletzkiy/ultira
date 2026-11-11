@@ -205,17 +205,7 @@ impl Hub {
                                             }
                                             cx.notify();
                                         }))
-                                        .child(
-                                            div()
-                                                .size(px(18.))
-                                                .rounded(px(4.))
-                                                .border_1()
-                                                .border_color(c(theme::accent()))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .when(dialog.draft, |el| el.bg(c(theme::accent())).child(Icon::new(IconName::Check).xsmall().text_color(c(theme::on_accent())))),
-                                        )
+                                        .child(ui::checkbox(dialog.draft))
                                         .child("Open as draft"),
                                 )
                                 .child(ui::faint(push_note))
