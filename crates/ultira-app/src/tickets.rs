@@ -66,26 +66,38 @@ impl Hub {
         let Some(jira) = self.jira.clone() else { return };
         let query = self.query;
         self.issues_loading = true;
-        self.background(cx, move || (jira.search(query.jql(), 50), jira.hidden_spaces()), move |this, (result, hidden), cx| {
-            this.issues_loading = false;
-            this.hidden_spaces = hidden;
-            if this.query != query {
-                return;
-            }
-            match result {
-                Ok(issues) => {
-                    this.issues = issues;
-                    this.jira_error = None;
-                    this.fetch_avatars(cx);
-                    if this.selected_issue.is_none()
-                        && let Some(first) = this.issues.first().map(|i| i.key.clone())
-                    {
-                        this.select_issue(first, cx);
-                    }
+        self.background(
+            cx,
+            move || {
+                let assigned = (query != IssueQuery::Assigned).then(|| jira.search(IssueQuery::Assigned.jql(), 50));
+                (jira.search(query.jql(), 50), assigned, jira.hidden_spaces())
+            },
+            move |this, (result, assigned, hidden), cx| {
+                this.issues_loading = false;
+                this.hidden_spaces = hidden;
+                match (&result, assigned) {
+                    (_, Some(Ok(assigned))) => this.assigned = assigned,
+                    (Ok(issues), None) => this.assigned = issues.clone(),
+                    _ => {}
                 }
-                Err(err) => this.jira_error = Some(format!("{err:#}").into()),
-            }
-        });
+                if this.query != query {
+                    return;
+                }
+                match result {
+                    Ok(issues) => {
+                        this.issues = issues;
+                        this.jira_error = None;
+                        this.fetch_avatars(cx);
+                        if this.selected_issue.is_none()
+                            && let Some(first) = this.issues.first().map(|i| i.key.clone())
+                        {
+                            this.select_issue(first, cx);
+                        }
+                    }
+                    Err(err) => this.jira_error = Some(format!("{err:#}").into()),
+                }
+            },
+        );
     }
 
     /// Settings → Jira: hide spaces without ticket activity for `days` (0: only archived ones).
@@ -266,22 +278,15 @@ impl Hub {
         let issues = self.filtered_issues(cx);
         let count = |cat| self.issues.iter().filter(|i| i.status.category == cat).count();
         let (todo, doing, done) = (count(ToDo), count(InProgress), count(Done));
-        let review = self.reviewing.pull_requests.len();
-        let subtitle = match (&self.context, doing) {
-            (Some(ctx), _) => format!("Working on {} · {doing} in progress · {todo} to do", ctx.key),
-            (None, 0) => format!("{} tickets in {}", self.issues.len(), self.query.label().to_lowercase()),
-            (None, n) => format!("{n} in progress · {todo} to do"),
-        };
+        let urgent = self.issues.iter().filter(|i| i.status.category != Done && priority_rank(i.priority.as_deref()) <= 1).count();
 
         let rows: Vec<AnyElement> = issues.iter().map(|i| self.render_ticket_row(i, cx).into_any_element()).collect();
         let query_text = self.search_query(cx).to_uppercase();
         let direct_key = ultira_git::issue_key(&query_text).filter(|k| *k == query_text && !issues.iter().any(|i| &i.key == k));
         let shown = issues.len();
 
-        let header = page_header(self.greeting(), subtitle)
-            .child(ui::segmented().children(IssueQuery::ALL.map(|q| {
-                ui::segment(SharedString::from(q.label()), q.label(), self.query == q).on_click(cx.listener(move |this, _, _, cx| this.set_query(q, cx)))
-            })))
+        // Named like the other sections; the views switch in the sidebar.
+        let header = page_header(format!("Tickets · {}", self.query.label()), query_note(self.query))
             .child(ui::icon_button("refresh-tickets", IconName::RefreshCw).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))));
 
         let stat_caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
@@ -289,14 +294,8 @@ impl Hub {
             .flex_shrink_0()
             .gap_4()
             .child(ui::stat_card(IconName::CircleDot, "In progress", doing.to_string(), stat_caption(format!("of {} in this view", self.issues.len()))))
-            .child(ui::stat_card(IconName::ListTodo, "To do", todo.to_string(), stat_caption(format!("{done} done"))))
-            .child(ui::stat_card(IconName::Eye, "Needs your review", review.to_string(), stat_caption("pull requests".into())))
-            .child(ui::stat_card(
-                IconName::Crosshair,
-                "Working on",
-                self.context.as_ref().map(|c| c.key.clone()).unwrap_or_else(|| "—".into()),
-                stat_caption(self.context.as_ref().map(|c| c.status.name.clone()).unwrap_or_else(|| "Pin a ticket to scope your work".into())),
-            ));
+            .child(ui::stat_card(IconName::ListTodo, "To do", todo.to_string(), stat_caption(if done > 0 { format!("{done} done") } else { "not started".into() })))
+            .child(ui::stat_card(IconName::ChevronsUp, "Urgent", urgent.to_string(), stat_caption("high or highest priority".into())));
 
         let jira_order = if self.query == IssueQuery::Recent { "Last viewed" } else { "Updated" };
         let sort = |id: &'static str, label: &'static str, value: TicketSort| {
@@ -305,7 +304,7 @@ impl Hub {
         let table = ui::card()
             .flex_shrink_0()
             .child(
-                ui::card_header(self.query.label(), if shown == self.issues.len() { format!("{shown} tickets") } else { format!("{shown} of {} tickets", self.issues.len()) })
+                ui::card_header(self.query.label(), if shown == self.issues.len() { ui::count(shown, "ticket") } else { format!("{shown} of {}", ui::count(self.issues.len(), "ticket")) })
                     .when(self.issues_loading, |el| el.child(ui::faint("Loading…")))
                     .child(ui::faint("Sort"))
                     .child(ui::segmented().child(sort("sort-jira", jira_order, TicketSort::Jira)).child(sort("sort-priority", "Priority", TicketSort::Priority))),
@@ -318,7 +317,7 @@ impl Hub {
                     .child(ui::th("Ticket").flex_1())
                     .child(ui::th("Status").w(px(150.)))
                     .child(ui::th("Priority").w(px(90.)))
-                    .child(ui::th("Assignee").w(px(170.)))
+                    .when(self.query != IssueQuery::Assigned, |el| el.child(ui::th("Assignee").w(px(170.))))
                     .child(ui::th("Updated").w(px(80.)).text_right()),
             )
             .when_some(self.jira_error.clone(), |el, err| el.child(div().px_5().pb_3().text_size(px(13.)).text_color(c(RED)).child(err)))
@@ -374,12 +373,13 @@ impl Hub {
             )
             .child(h_flex().w(px(150.)).child(ui::pill(issue.status.name.clone(), theme::status_hex(issue.status.category))))
             .child(h_flex().w(px(90.)).child(priority_badge(issue.priority.as_deref())))
-            .child(
-                h_flex().w(px(170.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match assignee {
+            // All yours in Assigned: the column would repeat your name on every row.
+            .when(self.query != IssueQuery::Assigned, |el| {
+                el.child(h_flex().w(px(170.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match assignee {
                     Some((name, avatar)) => el.child(ui::avatar_img(&name, avatar.as_deref(), 22.)).child(div().truncate().child(name)),
                     None => el.child("Unassigned"),
-                }),
-            )
+                }))
+            })
             .child(div().w(px(80.)).text_right().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(ago(&issue.updated)))
     }
 
@@ -414,9 +414,9 @@ impl Hub {
                             this.set_context(next, cx);
                         });
                         if pinned {
-                            ui::outline_button("pin", Some(IconName::Check), "Working on it").tooltip_key("Stop working on this ticket", "W").on_click(on_click)
+                            ui::outline_button("pin", Some(IconName::Check), "Working on it").tooltip_key("Stop working on it (Jira isn't changed)", "W").on_click(on_click)
                         } else {
-                            ui::accent_button("pin", Some(IconName::Crosshair), "Work on this").tooltip_key("Pin it: actions and lists follow this ticket", "W").on_click(on_click)
+                            ui::accent_button("pin", Some(IconName::Crosshair), "Work on this").tooltip_key(format!("Pin it as the ticket you're on. {}", crate::home::PIN_HINT), "W").on_click(on_click)
                         }
                     }),
             );
@@ -432,7 +432,7 @@ impl Hub {
 
         let activity = ui::card()
             .flex_shrink_0()
-            .child(ui::card_header("Activity", format!("{} comments", issue.comments.len())))
+            .child(ui::card_header("Activity", ui::count(issue.comments.len(), "comment")))
             .children(issue.comments.iter().enumerate().map(|(i, comment)| {
                 let author = comment.author.as_ref().map(|a| a.name.as_str()).unwrap_or("Someone");
                 let avatar = comment.author.as_ref().and_then(|a| a.avatar.as_deref());
@@ -497,6 +497,16 @@ fn comment_row(id: &str, author: &str, avatar: Option<&str>, time: &str, body: &
                 .child(div().text_color(c(0xd6d6da)).child(adf_view::render(id, body, cx))),
         )
         .into_any_element()
+}
+
+/// What a ticket view lists, under the page title.
+fn query_note(query: IssueQuery) -> &'static str {
+    match query {
+        IssueQuery::Assigned => "Open tickets assigned to you",
+        IssueQuery::Recent => "Tickets you looked at lately",
+        IssueQuery::Reported => "Tickets you reported",
+        IssueQuery::Watching => "Open tickets you watch",
+    }
 }
 
 /// Search by key or summary; an empty query matches everything.

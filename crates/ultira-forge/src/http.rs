@@ -3,6 +3,19 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use serde_json::Value;
 
+/// The provider turned the credentials down (401): asking again won't help, unlike after a rate
+/// limit or an outage.
+#[derive(Debug)]
+pub struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 pub fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
@@ -87,7 +100,7 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
             })
             .unwrap_or_else(|| text.chars().take(160).collect());
         match code {
-            401 => bail!("credentials rejected (401)"),
+            401 => return Err(Rejected("credentials rejected (401)".into()).into()),
             403 => bail!("no permission (403): {detail}"),
             404 => bail!("not found (404): {detail}"),
             429 => bail!("too many requests (429), the server is rate limiting Ultira for a while"),

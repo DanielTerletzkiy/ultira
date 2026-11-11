@@ -128,6 +128,9 @@ impl Hub {
             move || {
                 let mut forges = Forges::default();
                 let mut status = Vec::new();
+                // Whether to keep the client: a provider that didn't answer (rate limit, outage)
+                // stays, so every refresh asks again and the lists say it's missing instead of
+                // "no provider"; only rejected credentials drop it.
                 let mut report = |provider, result: anyhow::Result<String>| match result {
                     Ok(name) => {
                         status.push(ForgeStatus { provider, message: format!("Connected as {name}"), ok: true });
@@ -135,7 +138,7 @@ impl Hub {
                     }
                     Err(err) => {
                         status.push(ForgeStatus { provider, message: format!("{err:#}"), ok: false });
-                        false
+                        err.downcast_ref::<ultira_forge::Rejected>().is_none()
                     }
                 };
                 if let Some(login) = &config.bitbucket_cloud_login
@@ -170,6 +173,7 @@ impl Hub {
             |this, (forges, status), cx| {
                 this.forges = forges;
                 this.forge_status = status;
+                this.forges_checked = true;
                 this.load_pr_overview(cx);
                 this.load_prs(cx);
             },
@@ -232,6 +236,27 @@ impl Hub {
         found
     }
 
+    /// `found` (one of the overview lists) can be counted: it answered, and no provider is
+    /// missing from it without its last PRs carried over (a partial count would pass for all).
+    pub(crate) fn overview_known(&self, found: &Found) -> bool {
+        self.overview_loaded && (found.errors.is_empty() || found.carried)
+    }
+
+    /// How many PRs wait for your review, when that is known.
+    pub(crate) fn review_count(&self) -> Option<usize> {
+        self.overview_known(&self.reviewing).then_some(self.reviewing.pull_requests.len())
+    }
+
+    /// An overview list's size for a label, "—" while it isn't known.
+    pub(crate) fn overview_count(&self, found: &Found) -> String {
+        if self.overview_known(found) { found.pull_requests.len().to_string() } else { "—".into() }
+    }
+
+    /// Your names on Jira and the providers, so your own reviews read "you".
+    pub(crate) fn me_names(&self) -> Vec<String> {
+        self.me.iter().map(|u| u.name.clone()).chain(self.my_names.iter().cloned()).collect()
+    }
+
     /// The ticket's PR lookup hasn't answered yet (or is running again).
     pub(crate) fn ticket_prs_loading(&self, key: &str) -> bool {
         self.prs_looking.contains_key(key) || !self.ticket_prs.contains_key(key)
@@ -267,6 +292,7 @@ impl Hub {
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.overview_loading = false;
+                this.overview_loaded = true;
                 this.fetch_avatars(cx);
                 // The first full load is the baseline later checks are compared with.
                 if this.watch.is_none() {
@@ -360,8 +386,8 @@ impl Hub {
             ui::segment(id, label, tab == value).tooltip_key(tip, key).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
         };
         let mut segmented = ui::segmented()
-            .child(seg("prs-reviewing", format!("Review · {}", self.reviewing.pull_requests.len()), PrTab::Reviewing, "Waiting for your review", "1"))
-            .child(seg("prs-mine", format!("Mine · {}", self.mine.pull_requests.len()), PrTab::Mine, "Opened by you", "2"));
+            .child(seg("prs-reviewing", format!("Review · {}", self.overview_count(&self.reviewing)), PrTab::Reviewing, "Waiting for your review", "1"))
+            .child(seg("prs-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine, "Opened by you", "2"));
         if let Some(key) = &ticket {
             segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket, "Linked to this ticket", "3"));
         }
@@ -375,8 +401,16 @@ impl Hub {
         let stats = h_flex()
             .flex_shrink_0()
             .gap_4()
-            .child(ui::stat_card(IconName::Eye, "Waiting for you", self.reviewing.pull_requests.len().to_string(), caption("review requested".into())))
-            .child(ui::stat_card(IconName::GitPullRequest, "Opened by you", self.mine.pull_requests.len().to_string(), caption(format!("{merged_mine} merged recently"))))
+            .child(ui::stat_card(
+                IconName::Eye,
+                "Waiting for you",
+                self.overview_count(&self.reviewing),
+                match unavailable(&self.reviewing) {
+                    Some(note) => caption(note).text_color(c(theme::AMBER)),
+                    None => caption("review requested".into()),
+                },
+            ))
+            .child(ui::stat_card(IconName::GitPullRequest, "Opened by you", self.overview_count(&self.mine), caption(format!("{merged_mine} merged recently"))))
             .child(ui::stat_card(IconName::CircleCheck, "Approved", approved.to_string(), caption("of your open PRs".into())))
             .child(ui::stat_card(IconName::MessageSquareWarning, "Changes requested", changes.to_string(), caption("need another look".into())));
 
@@ -431,6 +465,8 @@ impl Hub {
             };
             let (t, text) = match (loading, tab) {
                 (true, _) => ("Looking…", "Asking your providers for pull requests."),
+                // Never "Inbox zero" for a list a provider didn't answer.
+                (false, _) if !found.errors.is_empty() => ("No answer yet", "The list fills in once the provider answers."),
                 (false, PrTab::Mine) => ("All clear", "You have no open pull requests."),
                 (false, PrTab::Reviewing) => ("Inbox zero", "Nothing is waiting for your review."),
                 (false, PrTab::Ticket) => ("Nothing yet", "No pull requests are linked to this ticket."),
@@ -453,7 +489,8 @@ impl Hub {
             }
             .into_any_element()
         } else {
-            v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true).when(cursor.as_deref() == Some(pr.identity().as_str()), |el| el.bg(c(theme::SELECTED))))).into_any_element()
+            let me = self.me_names();
+            v_flex().children(shown.iter().enumerate().map(|(i, pr)| pr_row(i, pr, true, &me).when(cursor.as_deref() == Some(pr.identity().as_str()), |el| el.bg(c(theme::SELECTED))))).into_any_element()
         };
         let count = if shown.len() == found.pull_requests.len() { format!("{}", shown.len()) } else { format!("{} of {}", shown.len(), found.pull_requests.len()) };
         let table = ui::card()
@@ -479,8 +516,9 @@ impl Hub {
     }
 }
 
-/// A PR row: state tile, title + details, reviewers, comments, state pill.
-pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> Stateful<Div> {
+/// A PR row: state tile, title + details, reviewers, comments, state pill. `me`: your names,
+/// so your own reviews read "you".
+pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) -> Stateful<Div> {
     let url = pr.url.clone();
     let hex = pr_hex(pr.state);
     let branches = match (&pr.source_branch, &pr.target_branch) {
@@ -505,7 +543,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> Stateful<Div
                 .gap(px(2.))
                 .child(div().text_size(px(15.)).font_medium().text_color(c(TEXT)).truncate().child(pr.title.clone()))
                 .child(ui::faint(details.join("  ·  ")).truncate())
-                .child(pr_facts(pr)),
+                .child(pr_facts(pr, me, !wide)),
         )
         .when(wide, |el| {
             el.child(h_flex().gap_1().children(pr.reviewers.iter().take(5).map(|r| {
@@ -518,6 +556,15 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool) -> Stateful<Div
             })))
         })
         .child(ui::pill(pr.state.label().to_lowercase(), hex))
+}
+
+/// "Bitbucket Cloud unavailable · retrying" while a provider of `found` doesn't answer.
+pub(crate) fn unavailable(found: &Found) -> Option<String> {
+    if found.errors.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = found.failed.iter().map(|p| p.label()).collect();
+    Some(format!("{} unavailable · retrying", if names.is_empty() { "A provider".to_string() } else { names.join(", ") }))
 }
 
 /// Provider row for Settings: status dot + message.
@@ -540,40 +587,129 @@ fn short_name(name: &str) -> String {
     }
 }
 
-fn fact(icon: IconName, text: String, hex: u32) -> Div {
-    h_flex().flex_shrink_0().gap_1().text_size(px(12.)).text_color(c(hex)).child(Icon::new(icon).xsmall()).child(text)
+/// One thing to know about a PR: spelled out (`full`) or as an icon count (`short`).
+struct Fact {
+    icon: IconName,
+    hex: u32,
+    full: String,
+    short: String,
 }
 
-/// Review verdicts, tasks, build and comments of a PR, as one line of small facts.
-pub(crate) fn pr_facts(pr: &PullRequest) -> Div {
+/// "Approved by you, Alex K.", or `only_you` when it's just you.
+fn verdict(names: Vec<&str>, me: &[String], by: &str, only_you: &str) -> String {
+    let (you, others): (Vec<&str>, Vec<&str>) = names.into_iter().partition(|n| me.iter().any(|m| m.eq_ignore_ascii_case(n)));
+    if others.is_empty() {
+        return only_you.to_string();
+    }
+    let names: Vec<String> = you.first().map(|_| "you".to_string()).into_iter().chain(others.into_iter().map(short_name)).collect();
+    format!("{by} {}", names.join(", "))
+}
+
+/// Review verdicts, tasks, build and comments of a PR, most pressing first: a failed build or
+/// requested changes come before approvals and passing builds.
+fn facts(pr: &PullRequest, me: &[String]) -> Vec<Fact> {
     use ultira_forge::BuildState;
-    let approvers: Vec<String> = pr.approvers().into_iter().map(short_name).collect();
-    let blockers: Vec<String> = pr.changes_requested_by().into_iter().map(short_name).collect();
+    let fact = |rank: u8, icon, hex, full: String, short: String| (rank, Fact { icon, hex, full, short });
+    let approvers = pr.approvers();
+    let blockers = pr.changes_requested_by();
     let pending = pr.reviewers.len() - approvers.len() - blockers.len();
-    h_flex()
-        .gap_x_3()
-        .gap_y(px(2.))
-        .min_w_0()
-        .overflow_hidden()
-        .when(!approvers.is_empty(), |el| el.child(fact(IconName::CircleCheck, format!("Approved by {}", approvers.join(", ")), GREEN)))
-        .when(!blockers.is_empty(), |el| el.child(fact(IconName::CircleX, format!("Changes requested by {}", blockers.join(", ")), RED)))
-        .when(pending > 0, |el| {
-            el.child(fact(IconName::Clock, format!("{pending} review{} pending", if pending == 1 { "" } else { "s" }), TEXT_MUTED))
-        })
-        .when_some(pr.tasks, |el, t| {
-            el.child(if t.open == 0 {
-                fact(IconName::ListChecks, format!("{} tasks done", t.total), GREEN)
-            } else {
-                fact(IconName::ListTodo, format!("{} of {} tasks open", t.open, t.total), theme::AMBER)
-            })
-        })
-        .when_some(pr.build, |el, b| {
-            el.child(match b.state {
-                BuildState::Passed => fact(IconName::CircleCheck, format!("Build passed {}/{}", b.passed, b.total), GREEN),
-                BuildState::Failed => fact(IconName::CircleX, format!("Build failed {}/{}", b.passed, b.total), RED),
-                BuildState::Running => fact(IconName::LoaderCircle, format!("Build running {}/{}", b.passed, b.total), theme::AMBER),
-                BuildState::Stopped => fact(IconName::CircleSlash, "Build stopped".into(), TEXT_MUTED),
-            })
-        })
-        .when_some(pr.comments.filter(|n| *n > 0), |el, n| el.child(fact(IconName::MessageSquare, n.to_string(), TEXT_MUTED)))
+    let mut facts = Vec::new();
+    if !blockers.is_empty() {
+        let n = blockers.len().to_string();
+        facts.push(fact(1, IconName::CircleX, RED, verdict(blockers, me, "Changes requested by", "You requested changes"), n));
+    }
+    if !approvers.is_empty() {
+        let n = approvers.len().to_string();
+        facts.push(fact(6, IconName::CircleCheck, GREEN, verdict(approvers, me, "Approved by", "You approved"), n));
+    }
+    if pending > 0 {
+        facts.push(fact(4, IconName::Clock, TEXT_MUTED, format!("{} pending", ui::count(pending, "review")), pending.to_string()));
+    }
+    if let Some(t) = pr.tasks {
+        let short = format!("{}/{}", t.total - t.open, t.total);
+        facts.push(if t.open == 0 {
+            fact(7, IconName::ListChecks, GREEN, format!("{} done", ui::count(t.total as usize, "task")), short)
+        } else {
+            fact(2, IconName::ListTodo, theme::AMBER, format!("{} of {} open", t.open, ui::count(t.total as usize, "task")), short)
+        });
+    }
+    if let Some(b) = pr.build {
+        let short = format!("{}/{}", b.passed, b.total);
+        facts.push(match b.state {
+            BuildState::Failed => fact(0, IconName::CircleX, RED, format!("Build failed {short}"), short),
+            BuildState::Running => fact(3, IconName::LoaderCircle, theme::AMBER, format!("Build running {short}"), short),
+            BuildState::Stopped => fact(5, IconName::CircleSlash, TEXT_MUTED, "Build stopped".into(), String::new()),
+            BuildState::Passed => fact(8, IconName::CircleCheck, GREEN, format!("Build passed {short}"), short),
+        });
+    }
+    if let Some(n) = pr.comments.filter(|n| *n > 0) {
+        facts.push(fact(9, IconName::MessageSquare, TEXT_MUTED, ui::count(n as usize, "comment"), n.to_string()));
+    }
+    facts.sort_by_key(|(rank, _)| *rank);
+    facts.into_iter().map(|(_, f)| f).collect()
+}
+
+/// A PR's facts as one line. `compact` (narrow cards) spells out only the most pressing one and
+/// keeps the rest to icon counts with the words in a tooltip, so nothing that matters is cut off.
+pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], compact: bool) -> Div {
+    h_flex().gap_x_3().gap_y(px(2.)).min_w_0().overflow_hidden().children(facts(pr, me).into_iter().enumerate().map(|(i, f)| {
+        let short = compact && i > 0;
+        h_flex()
+            .id(("fact", i))
+            .flex_shrink_0()
+            .gap_1()
+            .text_size(px(12.))
+            .text_color(c(f.hex))
+            .child(Icon::new(f.icon).xsmall())
+            .child(if short { f.short } else { f.full.clone() })
+            .when(short, |el| el.tooltip_text(f.full))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::facts;
+    use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Review, Reviewer, Tasks};
+
+    fn pr() -> PullRequest {
+        PullRequest {
+            provider: Provider::BitbucketCloud,
+            repo: "acme/web-shop".into(),
+            number: 87,
+            title: "SHOP-142 Coupon codes".into(),
+            state: PrState::Open,
+            author: "Alex Kim".into(),
+            author_avatar: None,
+            source_branch: None,
+            target_branch: None,
+            url: String::new(),
+            updated: String::new(),
+            details: true,
+            reviewers: vec![
+                Reviewer { name: "Sam Rivera".into(), review: Review::Approved, avatar: None },
+                Reviewer { name: "Maria Lopez".into(), review: Review::Pending, avatar: None },
+            ],
+            comments: Some(3),
+            tasks: Some(Tasks { open: 1, total: 1 }),
+            build: Some(Build { state: BuildState::Failed, passed: 1, total: 3 }),
+        }
+    }
+
+    fn texts(pr: &PullRequest) -> Vec<String> {
+        facts(pr, &["sam rivera".into()]).into_iter().map(|f| f.full).collect()
+    }
+
+    #[test]
+    fn the_most_pressing_fact_comes_first() {
+        assert_eq!(texts(&pr()), ["Build failed 1/3", "1 of 1 task open", "1 review pending", "You approved", "3 comments"]);
+    }
+
+    #[test]
+    fn your_own_review_reads_you() {
+        let mut pr = pr();
+        pr.reviewers[1].review = Review::Approved;
+        assert!(texts(&pr).contains(&"Approved by you, Maria L.".to_string()));
+        pr.reviewers[0].review = Review::ChangesRequested;
+        assert!(texts(&pr).contains(&"You requested changes".to_string()));
+    }
 }

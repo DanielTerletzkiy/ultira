@@ -101,7 +101,12 @@ impl Hub {
         let sort = |id: &'static str, label: &'static str, value: ProjectSort| {
             ui::segment(id, label, self.project_sort == value).on_click(cx.listener(move |this, _, _, cx| this.set_project_sort(value, cx)))
         };
-        let header = page_header("Projects", format!("{} repositories in {} folders · {} IDEs installed", self.projects.len(), self.roots.len(), self.catalog.installed.len()))
+        let header = page_header("Projects", format!(
+            "{} in {} · {} installed",
+            if self.projects.len() == 1 { "1 repository".to_string() } else { format!("{} repositories", self.projects.len()) },
+            ui::count(self.roots.len(), "folder"),
+            ui::count(self.catalog.installed.len(), "IDE")
+        ))
             .child(
                 div().w(px(300.)).child(
                     gpui_kit::component::input::Input::new(&self.project_search)

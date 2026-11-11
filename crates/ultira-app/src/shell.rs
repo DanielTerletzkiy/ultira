@@ -7,7 +7,8 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use ultira_atlassian::IssueQuery;
+use ultira_agents::State;
+use ultira_atlassian::{IssueQuery, IssueSummary, StatusCategory};
 
 use crate::hub::{Hub, View};
 use crate::nav;
@@ -16,30 +17,20 @@ use crate::theme::{self, APP, BORDER, CARD, GREEN, MAIN, SIDEBAR, TEXT, TEXT_FAI
 use crate::ui::{self, TooltipText};
 
 impl Hub {
-    fn sidebar_link(&self, id: SharedString, swatch: u32, text: String, key: String, cx: &mut Context<Self>) -> AnyElement {
-        h_flex()
-            .id(id)
-            .flex_shrink_0()
-            .h(px(34.))
-            .px_3()
-            .gap_3()
-            .rounded(px(8.))
-            .cursor_pointer()
-            .text_size(px(15.))
-            .text_color(c(TEXT_MUTED))
-            .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT)))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
-            .child(div().size(px(9.)).flex_shrink_0().rounded(px(2.)).bg(c(swatch)))
-            .child(div().flex_1().truncate().child(text))
-            .into_any_element()
-    }
-
     /// Icon rail (like the reference's left column): the active view sits on an accent tile,
-    /// badges keep tickets and PRs visible from every screen.
+    /// badges keep tickets and PRs visible from every screen. They are plain counts, so they're
+    /// neutral (red would read as an alert) and the tooltip says what they count.
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let doing = self.issues.iter().filter(|i| i.status.category == ultira_atlassian::StatusCategory::InProgress).count();
-        let item = |id: &'static str, icon: IconName, tip: &'static str, keys: &'static str, view: View, badge: usize| {
+        let doing = self.assigned.iter().filter(|i| i.status.category == StatusCategory::InProgress).count();
+        let tickets = (doing > 0).then(|| (doing.to_string(), format!("Tickets · {doing} in progress")));
+        let prs = match (self.review_count(), crate::pulls::unavailable(&self.reviewing)) {
+            (None, Some(note)) => Some(("—".to_string(), format!("Pull requests · {note}"))),
+            (Some(n), note) if n > 0 => Some((n.to_string(), format!("Pull requests · {n} waiting for your review{}", note.map(|n| format!(" · {n}")).unwrap_or_default()))),
+            _ => None,
+        };
+        let item = |id: &'static str, icon: IconName, tip: &'static str, keys: &'static str, view: View, badge: Option<(String, String)>| {
             let active = self.view == view;
+            let tip = badge.as_ref().map_or(tip.to_string(), |(_, tip)| tip.clone());
             div()
                 .id(id)
                 .relative()
@@ -54,7 +45,7 @@ impl Hub {
                 .tooltip_key(tip, keys)
                 .on_click(cx.listener(move |this, _, _, cx| this.go_to(view, cx)))
                 .child(Icon::new(icon).size(px(20.)))
-                .when(badge > 0, |el| {
+                .when_some(badge, |el, (text, _)| {
                     el.child(
                         div()
                             .absolute()
@@ -64,16 +55,16 @@ impl Hub {
                             .h(px(17.))
                             .px(px(4.))
                             .rounded_full()
-                            .bg(c(theme::RED))
+                            .bg(c(0x46464e))
                             .border_2()
                             .border_color(c(APP))
                             .text_size(px(10.))
                             .font_bold()
-                            .text_color(c(0xffffff))
+                            .text_color(c(TEXT))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(badge.to_string()),
+                            .child(text),
                     )
                 })
         };
@@ -101,12 +92,12 @@ impl Hub {
                     .justify_center()
                     .child(Icon::new(IconName::Diamond).size(px(20.))),
             )
-            .child(item("rail-home", IconName::House, "Home", "⌘1", View::Home, 0))
-            .child(item("rail-tickets", IconName::Ticket, "Tickets", "⌘2", View::Tickets, doing))
-            .child(item("rail-prs", IconName::GitPullRequest, "Pull requests", "⌘3", View::PullRequests, self.reviewing.pull_requests.len()))
-            .child(item("rail-projects", IconName::FolderGit2, "Projects", "⌘4", View::Projects, 0))
+            .child(item("rail-home", IconName::House, "Home", "⌘1", View::Home, None))
+            .child(item("rail-tickets", IconName::Ticket, "Tickets", "⌘2", View::Tickets, tickets))
+            .child(item("rail-prs", IconName::GitPullRequest, "Pull requests", "⌘3", View::PullRequests, prs))
+            .child(item("rail-projects", IconName::FolderGit2, "Projects", "⌘4", View::Projects, None))
             .child(div().flex_1())
-            .child(item("rail-settings", IconName::Settings, "Settings", "⌘,", View::Settings, 0))
+            .child(item("rail-settings", IconName::Settings, "Settings", "⌘,", View::Settings, None))
     }
 
     /// The per-view list (the part that worked so well in the chat-style layout), plus "Needs you".
@@ -130,16 +121,16 @@ impl Hub {
             View::PullRequests => {
                 out.push(ui::section_label("Filters").into_any_element());
                 let mut tabs = vec![
-                    (PrTab::Reviewing, IconName::Eye, "Waiting for review".to_string(), self.reviewing.pull_requests.len()),
-                    (PrTab::Mine, IconName::User, "Opened by me".to_string(), self.mine.pull_requests.len()),
+                    (PrTab::Reviewing, IconName::Eye, "Waiting for review".to_string(), self.overview_known(&self.reviewing).then_some(self.reviewing.pull_requests.len())),
+                    (PrTab::Mine, IconName::User, "Opened by me".to_string(), self.overview_known(&self.mine).then_some(self.mine.pull_requests.len())),
                 ];
                 if let Some(key) = self.pr_ticket() {
                     let count = self.prs_for_ticket(&key).pull_requests.len();
-                    tabs.push((PrTab::Ticket, IconName::Ticket, format!("Ticket: {key}"), count));
+                    tabs.push((PrTab::Ticket, IconName::Ticket, format!("Ticket: {key}"), Some(count)));
                 }
                 for (tab, icon, label, count) in tabs {
                     out.push(
-                        ui::nav_item(SharedString::from(format!("prtab-{tab:?}")), icon, label, Some(count), self.pr_tab == tab)
+                        ui::nav_item(SharedString::from(format!("prtab-{tab:?}")), icon, label, count, self.pr_tab == tab)
                             .on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(tab, cx)))
                             .into_any_element(),
                     );
@@ -167,68 +158,85 @@ impl Hub {
             View::Home | View::Projects => {}
         }
 
-        // Needs you: reviews waiting and tickets in progress, on every screen.
-        let reviews: Vec<_> = self.reviewing.pull_requests.iter().take(3).map(|p| (p.url.clone(), p.title.clone(), p.number)).collect();
-        let doing: Vec<_> = self
-            .issues
-            .iter()
-            .filter(|i| i.status.category == ultira_atlassian::StatusCategory::InProgress)
-            .filter(|i| self.context.as_ref().is_none_or(|c| c.key != i.key))
-            .take(3)
-            .map(|i| (i.key.clone(), i.summary.clone()))
-            .collect();
-        let agents: Vec<ultira_agents::Agent> = self.agents_needing_you().into_iter().take(3).cloned().collect();
-        if !reviews.is_empty() || !doing.is_empty() || !agents.is_empty() || self.context.is_some() {
-            out.push(ui::section_label("Needs you").into_any_element());
+        // Needs you, on every screen, grouped by why. One row per ticket: the pinned one has its
+        // card below, and a ticket whose agent waits shows up as that agent.
+        let agents: Vec<ultira_agents::Agent> = self.agents_needing_you().into_iter().cloned().collect();
+        let seen: Vec<String> = self.context.iter().map(|c| c.key.clone()).chain(agents.iter().filter_map(|a| a.issue_key())).collect();
+        let doing: Vec<IssueSummary> =
+            self.assigned_by_status().into_iter().filter(|i| i.status.category == StatusCategory::InProgress && !seen.contains(&i.key)).cloned().collect();
+        let reviews_trouble = crate::pulls::unavailable(&self.reviewing);
+        let review_count = self.review_count().unwrap_or(0);
+        if agents.is_empty() && doing.is_empty() && review_count == 0 && reviews_trouble.is_none() {
+            return out;
         }
-        if let Some(ctx) = self.context.clone() {
-            out.push(self.sidebar_link("pinned-context".into(), theme::accent(), format!("{} · {}", ctx.key, ctx.summary), ctx.key, cx));
+        out.push(ui::section_label("Needs you").into_any_element());
+
+        if !agents.is_empty() {
+            out.push(needs_header("needs-agents-header", "Agents waiting", agents.len().to_string()).into_any_element());
         }
-        // Agents waiting for an answer or stuck come first: they block work right now.
-        for (i, agent) in agents.into_iter().enumerate() {
-            let hex = crate::agents::state_hex(agent.state);
-            let tooltip = format!("{} · {}", agent.tool.name(), agent.state.label());
+        for (i, agent) in agents.into_iter().take(3).enumerate() {
+            let why = match agent.state {
+                State::NeedsInput => format!("{} is waiting for your answer", agent.tool.name()),
+                State::Stalled => format!("{} has been silent for a while and may be stuck", agent.tool.name()),
+                state => format!("{} · {}", agent.tool.name(), state.label()),
+            };
             out.push(
-                h_flex()
-                    .id(("needs-agent", i))
-                    .flex_shrink_0()
-                    .h(px(34.))
-                    .px_3()
-                    .gap_3()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(15.))
-                    .text_color(c(TEXT_MUTED))
-                    .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT)))
-                    .tooltip_text(tooltip)
-                    .child(Icon::new(IconName::Bot).xsmall().text_color(c(hex)))
-                    .child(div().flex_1().truncate().child(agent.title()))
+                needs_row(("needs-agent", i), IconName::Bot, crate::agents::state_hex(agent.state), with_key(agent.issue_key(), agent.title()), why)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_agent(&agent, cx)))
                     .into_any_element(),
             );
         }
-        for (url, title, number) in reviews {
+
+        if review_count > 0 || reviews_trouble.is_some() {
             out.push(
-                h_flex()
-                    .id(SharedString::from(format!("needs-review-{number}-{url}")))
-                    .flex_shrink_0()
-                    .h(px(34.))
-                    .px_3()
-                    .gap_3()
-                    .rounded(px(8.))
+                needs_header("needs-reviews-header", "Reviews", self.overview_count(&self.reviewing))
                     .cursor_pointer()
-                    .text_size(px(15.))
-                    .text_color(c(TEXT_MUTED))
-                    .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT)))
-                    .tooltip_text(format!("Review #{number}"))
-                    .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
-                    .child(Icon::new(IconName::Eye).xsmall().text_color(c(theme::AMBER)))
-                    .child(div().flex_1().truncate().child(title))
+                    .hover(|el| el.text_color(c(TEXT)))
+                    .tooltip_text("All pull requests waiting for your review")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_pr_tab(PrTab::Reviewing, cx);
+                        this.go_to(View::PullRequests, cx);
+                    }))
                     .into_any_element(),
             );
         }
-        for (key, summary) in doing {
-            out.push(self.sidebar_link(format!("doing-{key}").into(), theme::BLUE, summary, key, cx));
+        if let Some(note) = reviews_trouble {
+            out.push(div().flex_shrink_0().px_3().pb_1().child(ui::faint(note)).into_any_element());
+        }
+        for pr in self.reviewing.pull_requests.iter().take(3) {
+            let url = pr.url.clone();
+            let key = ultira_git::issue_key(&pr.title).or_else(|| pr.source_branch.as_deref().and_then(ultira_git::issue_key));
+            let text = if key.is_some() { with_key(key, pr.title.clone()) } else { format!("#{} {}", pr.number, pr.title) };
+            out.push(
+                needs_row(SharedString::from(format!("needs-review-{}", pr.identity())), IconName::Eye, theme::AMBER, text, format!("{} asks for your review · {} #{}", pr.author, pr.repo, pr.number))
+                    .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url))
+                    .into_any_element(),
+            );
+        }
+
+        if !doing.is_empty() {
+            out.push(
+                needs_header("needs-doing-header", "In progress", doing.len().to_string())
+                    .cursor_pointer()
+                    .hover(|el| el.text_color(c(TEXT)))
+                    .tooltip_text("All tickets assigned to you")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.query != IssueQuery::Assigned {
+                            this.set_query(IssueQuery::Assigned, cx);
+                        }
+                        this.go_to(View::Tickets, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        for issue in doing.into_iter().take(3) {
+            let why = format!("Assigned to you · {} · {}", issue.status.name, issue.priority.as_deref().unwrap_or("no priority"));
+            let key = issue.key.clone();
+            out.push(
+                needs_row(SharedString::from(format!("needs-doing-{key}")), IconName::CircleDot, theme::BLUE, format!("{} {}", issue.key, issue.summary), why)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
+                    .into_any_element(),
+            );
         }
         out
     }
@@ -317,7 +325,7 @@ impl Hub {
                                 .id("clear-context")
                                 .text_color(c(TEXT_FAINT))
                                 .hover(|el| el.text_color(c(TEXT)))
-                                .tooltip_text("Stop working on this ticket")
+                                .tooltip_text(format!("Stop working on {} (Jira isn't changed)", ctx.key))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.set_context(None, cx);
@@ -369,6 +377,37 @@ impl Hub {
                 }
                 this.load_prs(cx);
             })))
+    }
+}
+
+/// Small heading of a Needs-you group, with how many there are in all.
+fn needs_header(id: &'static str, title: &'static str, count: String) -> Stateful<Div> {
+    h_flex().id(id).flex_shrink_0().px_3().pt_2().pb_1().gap_2().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(div().flex_1().child(title)).child(count)
+}
+
+/// A Needs-you row; `why` (the tooltip) says what it waits for.
+fn needs_row(id: impl Into<ElementId>, icon: IconName, hex: u32, text: String, why: String) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_shrink_0()
+        .h(px(34.))
+        .px_3()
+        .gap_3()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .text_size(px(15.))
+        .text_color(c(TEXT_MUTED))
+        .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT)))
+        .tooltip_text(why)
+        .child(Icon::new(icon).xsmall().text_color(c(hex)))
+        .child(div().flex_1().truncate().child(text))
+}
+
+/// `text` led by the ticket key, unless it names it already.
+fn with_key(key: Option<String>, text: String) -> String {
+    match key {
+        Some(key) if !text.contains(&key) => format!("{key} {text}"),
+        _ => text,
     }
 }
 

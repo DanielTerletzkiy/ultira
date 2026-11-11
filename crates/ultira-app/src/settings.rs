@@ -143,6 +143,7 @@ impl Hub {
         self.config.jira = Some(config.clone());
         self.save_config();
         self.issues.clear();
+        self.assigned.clear();
         self.connect(&config, &token, cx);
     }
 
@@ -155,6 +156,7 @@ impl Hub {
         self.jira = None;
         self.me = None;
         self.issues.clear();
+        self.assigned.clear();
         self.issue = None;
         self.context = None;
         self.set_message("Jira disconnected, token removed from the keychain");
@@ -564,7 +566,7 @@ impl Hub {
                         .child(Icon::new(IconName::Folder).small().text_color(c(TEXT_FAINT)))
                         .child(div().text_size(px(14.)).child(r.display().to_string()))
                 }))
-                .child(ui::faint(format!("{} projects · {} IDEs installed", self.projects.len(), self.catalog.installed.len()))),
+                .child(ui::faint(format!("{} · {} installed", ui::count(self.projects.len(), "project"), ui::count(self.catalog.installed.len(), "IDE")))),
             SettingsSection::Updates => self.render_updates(cx),
             SettingsSection::Agents => self.render_agent_settings(cx),
             SettingsSection::Appearance => self.render_appearance(cx),

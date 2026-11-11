@@ -119,7 +119,9 @@ impl Hub {
 
     /// One scheduled refresh: light every interval, full every few minutes.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let full = self.last_full.is_none_or(|at| at.elapsed() >= FULL_EVERY);
+        // A light check reuses the last full scan's review requests; after a failed scan there
+        // is nothing to reuse (it would read as "none waiting"), so scan fully again.
+        let full = self.last_full.is_none_or(|at| at.elapsed() >= FULL_EVERY) || !self.reviewing.failed.is_empty();
         self.check_for_changes(full, cx);
         self.refresh_open_ticket(full, cx);
     }
@@ -220,6 +222,7 @@ impl Hub {
                 reviewing.keep_failed_from(&this.reviewing);
                 this.mine = mine;
                 this.reviewing = reviewing;
+                this.overview_loaded = true;
                 this.fetch_avatars(cx);
                 if this.jira.is_some() {
                     this.load_issues(cx);

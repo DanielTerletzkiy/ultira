@@ -302,6 +302,11 @@ pub fn progress(done: usize, total: usize, hex: u32) -> Div {
     }))
 }
 
+/// "1 ticket", "7 tickets" (nouns with a plain plural `s`).
+pub fn count(n: usize, noun: &str) -> String {
+    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+}
+
 pub fn label(text: impl Into<SharedString>) -> Div {
     div().text_size(px(14.)).font_medium().text_color(c(TEXT_MUTED)).child(text.into())
 }

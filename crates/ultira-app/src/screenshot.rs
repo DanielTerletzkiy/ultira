@@ -100,6 +100,7 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
         others.push(s);
     }
     hub.issues = std::iter::once(issue.summary.clone()).chain(others).collect();
+    hub.assigned = hub.issues.clone();
     hub.selected_issue = Some(issue.summary.key.clone());
     use ultira_atlassian::StatusCategory::{Done, InProgress, ToDo};
     hub.transitions = [
@@ -122,10 +123,12 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
     hub.mine = demo_prs(&issue.summary.key);
     hub.mine.pull_requests.retain(|p| p.state.is_open());
     hub.reviewing = demo_reviews();
+    hub.overview_loaded = true;
     // `ULTIRA_DEMO_ERROR=1`: a provider that didn't answer (the list keeps its last PRs).
     if std::env::var("ULTIRA_DEMO_ERROR").is_ok() {
         hub.reviewing.errors.push("Bitbucket Cloud: too many requests (429), the server is rate limiting Ultira for a while".into());
         hub.reviewing.failed.push(ultira_forge::Provider::BitbucketCloud);
+        hub.reviewing.carried = true;
     }
     if std::env::var("ULTIRA_CONTEXT").is_ok() {
         hub.context = Some(issue.summary.clone());

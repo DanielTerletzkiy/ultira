@@ -74,7 +74,11 @@ pub struct Hub {
     pub(crate) me: Option<User>,
     pub(crate) query: IssueQuery,
     pub(crate) ticket_sort: TicketSort,
+    /// The Tickets list: the tickets of `query`.
     pub(crate) issues: Vec<IssueSummary>,
+    /// Your open assigned tickets, whatever view the Tickets list shows: Home, the rail badge and
+    /// Needs you count these, so picking another view there changes nothing else.
+    pub(crate) assigned: Vec<IssueSummary>,
     pub(crate) issues_loading: bool,
     pub(crate) jira_error: Option<SharedString>,
     /// Jira spaces whose tickets are left out (archived or quiet), as of the last ticket load.
@@ -126,6 +130,11 @@ pub struct Hub {
     pub(crate) mine: Found,
     pub(crate) reviewing: Found,
     pub(crate) overview_loading: bool,
+    /// `mine` and `reviewing` have answered once; before that, empty lists mean nothing.
+    pub(crate) overview_loaded: bool,
+    /// The providers' logins were checked once; before that, no provider doesn't mean none is
+    /// set up.
+    pub(crate) forges_checked: bool,
     pub(crate) pr_dialog: Option<PrDialog>,
     pub(crate) agent_dialog: Option<crate::agent_dialog::AgentDialog>,
     /// What the last background check saw; notifications report the difference.
@@ -211,6 +220,7 @@ impl Hub {
             query: IssueQuery::Assigned,
             ticket_sort: TicketSort::Jira,
             issues: Vec::new(),
+            assigned: Vec::new(),
             issues_loading: false,
             jira_error: None,
             hidden_spaces: Vec::new(),
@@ -245,6 +255,8 @@ impl Hub {
             mine: Found::default(),
             reviewing: Found::default(),
             overview_loading: false,
+            overview_loaded: false,
+            forges_checked: false,
             pr_dialog: None,
             agent_dialog: None,
             watch: None,
@@ -323,7 +335,7 @@ impl Hub {
             if crate::pulls::demo_mode() {
                 this.agents = crate::agents::demo_agents(this);
             }
-            this.set_message(format!("{} projects", this.projects.len()));
+            this.set_message(crate::ui::count(this.projects.len(), "project"));
             this.apply_filter(cx);
             this.selected = selected_path
                 .and_then(|path| this.projects.iter().position(|p| p.path == path))
@@ -442,11 +454,7 @@ impl Hub {
         if let Err(err) = self.config.save() {
             self.set_message(format!("Could not save config: {err:#}"));
         }
-        if let Some(issue) = &issue {
-            self.set_message(format!("Working on {}", issue.key));
-        } else {
-            self.set_message("Context cleared — showing all work");
-        }
+        // No footer message: the Working-on card shows the change, a third copy is only noise.
         let key = issue.as_ref().map(|i| i.key.clone());
         self.context = issue;
         if let Some(key) = key.filter(|k| !self.ticket_prs.contains_key(k)) {

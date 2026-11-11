@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub use bitbucket_cloud::BitbucketCloud;
 pub use bitbucket_server::BitbucketServer;
 pub use github::GitHub;
+pub use http::Rejected;
 pub use remote::{Provider, RepoRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

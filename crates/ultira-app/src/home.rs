@@ -2,15 +2,17 @@
 //! need you, and how far the ticket you work on has come.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{Icon, Selectable, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::{IssueSummary, StatusCategory};
-use ultira_forge::Review;
+use ultira_forge::{Found, Review};
 
 use crate::hub::{Hub, View};
 use crate::progress::Next;
-use crate::pulls::{PrTab, pr_row};
+use crate::pulls::{PrTab, pr_row, unavailable};
+use crate::settings::SettingsSection;
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, GREEN, TEXT, TEXT_FAINT, TEXT_MUTED, c};
 use crate::tickets::{ago, type_hex, type_icon};
@@ -18,12 +20,13 @@ use crate::ui::{self, TooltipText};
 
 pub(crate) const HOME_ROWS: usize = 7;
 
+/// What pinning does, wherever it is offered.
+pub(crate) const PIN_HINT: &str = "Home and the sidebar then track its branch, push, pull request and merge. Jira isn't changed.";
+
 impl Hub {
-    /// My tickets: in progress first, then to do, then done; most urgent first within each.
-    /// The sidebar search narrows them.
-    pub(crate) fn home_issues(&self, cx: &App) -> Vec<&IssueSummary> {
-        let q = self.search_query(cx);
-        let mut issues: Vec<_> = self.issues.iter().filter(|i| crate::tickets::issue_matches(i, &q)).collect();
+    /// Your assigned tickets: in progress first, then to do; most urgent first within each.
+    pub(crate) fn assigned_by_status(&self) -> Vec<&IssueSummary> {
+        let mut issues: Vec<_> = self.assigned.iter().collect();
         issues.sort_by_key(|i| {
             let status = match i.status.category {
                 StatusCategory::InProgress => 0,
@@ -35,6 +38,12 @@ impl Hub {
         issues
     }
 
+    /// My tickets: [`Hub::assigned_by_status`], narrowed by the sidebar search.
+    pub(crate) fn home_issues(&self, cx: &App) -> Vec<&IssueSummary> {
+        let q = self.search_query(cx);
+        self.assigned_by_status().into_iter().filter(|i| crate::tickets::issue_matches(i, &q)).collect()
+    }
+
     /// The ticket under Home's keyboard cursor, if Home shows it.
     pub(crate) fn home_cursor(&self, cx: &App) -> Option<&IssueSummary> {
         let key = self.selected_issue.as_ref()?;
@@ -42,15 +51,18 @@ impl Hub {
     }
 
     pub(crate) fn render_home_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let doing = self.issues.iter().filter(|i| i.status.category == StatusCategory::InProgress).count();
-        let review = self.reviewing.pull_requests.len();
+        let doing = self.assigned.iter().filter(|i| i.status.category == StatusCategory::InProgress).count();
+        let review = self.review_count();
         let mine_open = self.mine.pull_requests.iter().filter(|p| p.state.is_open()).count();
         let approved = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::Approved)).count();
         let changes = self.mine.pull_requests.iter().filter(|p| p.reviewers.iter().any(|r| r.review == Review::ChangesRequested)).count();
+        let setup = self.render_setup(cx);
 
         let mut parts = Vec::new();
-        if review > 0 {
-            parts.push(format!("{review} pull request{} waiting for your review", if review == 1 { "" } else { "s" }));
+        match review {
+            Some(n) if n > 0 => parts.push(format!("{} waiting for your review", ui::count(n, "pull request"))),
+            None if !self.reviewing.errors.is_empty() => parts.push("can't see your reviews right now".to_string()),
+            _ => {}
         }
         if changes > 0 {
             parts.push(format!("changes requested on {changes} of yours"));
@@ -58,9 +70,18 @@ impl Hub {
         if let Some(ctx) = &self.context {
             parts.push(format!("working on {}", ctx.key));
         } else if doing > 0 {
-            parts.push(format!("{doing} ticket{} in progress", if doing == 1 { "" } else { "s" }));
+            parts.push(format!("{} in progress", ui::count(doing, "ticket")));
         }
-        let subtitle = if parts.is_empty() { "All caught up.".to_string() } else { capitalize(&parts.join(" · ")) };
+        // "All caught up" only when every source answered and nothing waits.
+        let subtitle = if setup.is_some() {
+            "Connect your tools to see your day here.".to_string()
+        } else if !parts.is_empty() {
+            capitalize(&parts.join(" · "))
+        } else if review.is_some() || self.forges.is_empty() {
+            "All caught up.".to_string()
+        } else {
+            "Checking what needs you…".to_string()
+        };
 
         let header = page_header(self.greeting(), subtitle).child(ui::icon_button("refresh-home", IconName::RefreshCw).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| {
             if this.jira.is_some() {
@@ -71,34 +92,39 @@ impl Hub {
         })));
 
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
+        // An overview card's caption: why its number is missing, else `known`.
+        let pr_caption = |found: &Found, known: String| match unavailable(found) {
+            Some(note) => caption(note).text_color(c(theme::AMBER)),
+            None if self.forges.is_empty() && self.forges_checked => caption("no provider connected".into()),
+            None if !self.overview_known(found) => caption("loading…".into()),
+            None => caption(known),
+        };
         let stats = h_flex()
             .flex_shrink_0()
             .gap_4()
-            .child(ui::stat_card(IconName::Eye, "Needs your review", review.to_string(), caption(if review == 0 { "nothing waiting".into() } else { "pull requests".into() })))
+            .child(ui::stat_card(
+                IconName::Eye,
+                "Needs your review",
+                self.overview_count(&self.reviewing),
+                pr_caption(&self.reviewing, if review == Some(0) { "nothing waiting".into() } else { "pull requests".into() }),
+            ))
             .child(ui::stat_card(
                 IconName::GitPullRequest,
                 "Your open PRs",
-                mine_open.to_string(),
-                // Never show a silent 0 when a provider failed.
-                if self.mine.errors.is_empty() {
-                    caption(format!("{approved} approved · {changes} changes requested"))
-                } else {
-                    caption("Couldn't load all providers — see Pull requests".into()).text_color(c(theme::RED))
-                },
+                if self.overview_known(&self.mine) { mine_open.to_string() } else { "—".into() },
+                pr_caption(&self.mine, format!("{approved} approved · {changes} {} changes", if changes == 1 { "needs" } else { "need" })),
             ))
-            .child(ui::stat_card(IconName::CircleDot, "Tickets in progress", doing.to_string(), caption(format!("{} in {}", self.issues.len(), self.query.label().to_lowercase()))))
-            .child(ui::stat_card(
-                IconName::Crosshair,
-                "Working on",
-                self.context.as_ref().map(|c| c.key.clone()).unwrap_or_else(|| "—".into()),
-                caption(self.context.as_ref().map(|c| c.status.name.clone()).unwrap_or_else(|| "pin a ticket to track it".into())),
-            ));
+            .child(match self.jira {
+                Some(_) => ui::stat_card(IconName::CircleDot, "Tickets in progress", doing.to_string(), caption(format!("of {} assigned to you", self.assigned.len()))),
+                None => ui::stat_card(IconName::CircleDot, "Tickets in progress", "—", caption("Jira not connected".into())),
+            })
+            .child(self.render_working_tile(cx));
 
         v_flex()
             .size_full()
             .child(header)
             .child(
-                page_body("home-page").child(stats).child(
+                page_body("home-page").children(setup).child(stats).child(
                     h_flex()
                         .flex_shrink_0()
                         .items_start()
@@ -118,23 +144,138 @@ impl Hub {
             .into_any_element()
     }
 
+    /// First run: what to connect before Home can show your day. Shown while Jira or every PR
+    /// provider is missing; projects and agents are listed too, so the whole picture is clear.
+    fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (jira, forges) = (self.jira.is_some(), !self.forges.is_empty());
+        if jira && (forges || !self.forges_checked) {
+            return None;
+        }
+        let roots = self.roots.iter().map(|r| crate::projects::short_home(r)).collect::<Vec<_>>().join(", ");
+        let steps = [
+            (jira, "Connect Jira", "Your tickets, their status and comments.".to_string(), SettingsSection::Jira),
+            (forges, "Connect Bitbucket or GitHub", "Your pull requests and the reviews waiting for you.".to_string(), SettingsSection::BitbucketCloud),
+            (
+                !self.projects.is_empty(),
+                "Find your projects",
+                match self.projects.len() {
+                    _ if self.scanning => format!("Looking in {roots}…"),
+                    0 => format!("No git repositories in {roots} yet."),
+                    n => format!("{} in {roots}.", ui::count(n, "project")),
+                },
+                SettingsSection::Projects,
+            ),
+            (
+                !self.agent_sources.is_empty(),
+                "AI agents",
+                if self.agent_sources.is_empty() { "Optional: Claude Code sessions show up here once it's installed." } else { "Claude Code found: its sessions show up on Home." }.to_string(),
+                SettingsSection::Agents,
+            ),
+        ];
+        let done = steps.iter().filter(|(ok, ..)| *ok).count();
+        Some(
+            ui::card()
+                .flex_shrink_0()
+                .border_color(theme::tint(theme::accent(), 0.35))
+                .child(ui::card_header("Set up Ultira", format!("{done} of {} done", steps.len())))
+                .children(steps.into_iter().enumerate().map(|(i, (ok, title, detail, section))| {
+                    h_flex()
+                        .px_5()
+                        .py_3()
+                        .gap_3()
+                        .border_t_1()
+                        .border_color(c(theme::BORDER_SUBTLE))
+                        .child(Icon::new(if ok { IconName::CircleCheck } else { IconName::Circle }).text_color(c(if ok { GREEN } else { TEXT_FAINT })))
+                        .child(v_flex().flex_1().min_w_0().child(div().font_medium().child(title)).child(ui::faint(detail)))
+                        .when(!ok, |el| {
+                            let label = if matches!(section, SettingsSection::Jira | SettingsSection::BitbucketCloud) { "Connect" } else { "Settings" };
+                            el.child(ui::outline_button(("setup", i), None, label).on_click(cx.listener(move |this, _, _, cx| {
+                                this.settings_section = section;
+                                this.set_view(View::Settings, cx);
+                            })))
+                        })
+                }))
+                .child(
+                    div()
+                        .px_5()
+                        .py_3()
+                        .border_t_1()
+                        .border_color(c(theme::BORDER_SUBTLE))
+                        .child(ui::faint("Needs you, on the left, lists what waits on you. Pin the ticket you're on with Work on this to follow it from branch to merge.")),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The Working-on tile: the pinned ticket, or a picker of your tickets that says what pinning does.
+    fn render_working_tile(&self, cx: &mut Context<Self>) -> AnyElement {
+        let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
+        if let Some(ctx) = &self.context {
+            return ui::stat_card(IconName::Crosshair, "Working on", ctx.key.clone(), caption(ctx.status.name.clone())).into_any_element();
+        }
+        let picks: Vec<IssueSummary> = self.assigned_by_status().into_iter().filter(|i| i.status.category != StatusCategory::Done).take(6).cloned().collect();
+        let none = if self.jira.is_some() { "No open tickets are assigned to you." } else { "Connect Jira to pick one." };
+        let hub = cx.entity().downgrade();
+        Popover::new("pick-working-on")
+            .anchor(Anchor::TopRight)
+            .trigger_style(StyleRefinement::default().flex_1())
+            .trigger(PickTile { open: false })
+            .w(px(360.))
+            .content(move |_, _, cx| {
+                let popover = cx.entity().downgrade();
+                v_flex()
+                    .gap_1()
+                    .child(div().text_size(px(14.)).font_semibold().child("Which ticket are you on?"))
+                    .child(div().pb_2().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(PIN_HINT))
+                    .when(picks.is_empty(), |el| el.child(ui::faint(none)))
+                    .children(picks.iter().enumerate().map(|(i, issue)| {
+                        let (hub, popover, pick) = (hub.clone(), popover.clone(), issue.clone());
+                        h_flex()
+                            .id(("pick", i))
+                            .h(px(34.))
+                            .px_2()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|el| el.bg(c(theme::HOVER)))
+                            .on_click(move |_, window, cx| {
+                                hub.update(cx, |this, cx| this.set_context(Some(pick.clone()), cx)).ok();
+                                popover.update(cx, |state, cx| state.dismiss(window, cx)).ok();
+                            })
+                            .child(div().flex_shrink_0().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(issue.key.clone()))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child(issue.summary.clone()))
+                            .child(div().flex_shrink_0().text_size(px(12.)).text_color(c(theme::status_hex(issue.status.category))).child(issue.status.name.clone()))
+                    }))
+            })
+            .into_any_element()
+    }
+
     fn render_home_tickets(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let issues = self.home_issues(cx);
-        let subtitle = if issues.len() == self.issues.len() { self.query.label().to_string() } else { format!("{} of {} in {}", issues.len(), self.issues.len(), self.query.label().to_lowercase()) };
+        let subtitle = match self.jira {
+            None => String::new(),
+            Some(_) if issues.len() == self.assigned.len() => "In progress first, by priority".to_string(),
+            Some(_) => format!("{} of {} assigned", issues.len(), self.assigned.len()),
+        };
         let card = ui::card().child(
             ui::card_header("My tickets", subtitle).child(
                 ui::outline_button("all-tickets", None, "View all").h(px(28.)).text_size(px(13.)).on_click(cx.listener(|this, _, _, cx| {
                     this.ticket_open = false;
                     // All of what My tickets shows: a search typed here comes along.
                     this.search_view = View::Tickets;
+                    if this.query != ultira_atlassian::IssueQuery::Assigned {
+                        this.set_query(ultira_atlassian::IssueQuery::Assigned, cx);
+                    }
                     this.set_view(View::Tickets, cx);
                 })),
             ),
         );
         if self.jira.is_none() {
             return card.child(
-                ui::empty(IconName::Ticket, "Connect Jira", "See your tickets next to your pull requests.")
-                    .child(ui::primary_button("home-connect-jira", None, "Open settings").mt_2().on_click(cx.listener(|this, _, _, cx| this.set_view(View::Settings, cx)))),
+                ui::empty(IconName::Ticket, "Connect Jira", "See your tickets next to your pull requests.").child(ui::primary_button("home-connect-jira", None, "Open settings").mt_2().on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_section = SettingsSection::Jira;
+                    this.set_view(View::Settings, cx);
+                }))),
             );
         }
         let rows: Vec<AnyElement> = issues
@@ -151,30 +292,48 @@ impl Hub {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_size(px(15.)).font_medium().truncate().child(issue.summary.clone()))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("home-title-{}", issue.key)))
+                                    .text_size(px(15.))
+                                    .font_medium()
+                                    .truncate()
+                                    .tooltip_text(issue.summary.clone())
+                                    .child(issue.summary.clone()),
+                            )
+                            // The PR sits with the key, so the title keeps the row's width.
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .gap_2p5()
                                     .text_size(px(13.))
                                     .text_color(c(TEXT_FAINT))
-                                    .child(issue.key.clone())
-                                    .child("·")
-                                    .child(crate::tickets::priority_badge(issue.priority.as_deref()).text_size(px(13.)))
-                                    .child("·")
-                                    .child(ago(&issue.updated))
-                                    .when(pinned, |el| el.child(ui::dot(theme::accent(), 6.)).child(div().text_color(c(TEXT_MUTED)).child("working on"))),
+                                    .child(div().flex_shrink_0().child(issue.key.clone()))
+                                    .child(crate::tickets::priority_badge(issue.priority.as_deref()).flex_shrink_0().text_size(px(13.)))
+                                    .children(prs.first().map(|pr| {
+                                        ui::pill(format!("#{} {}", pr.number, pr.state.label().to_lowercase()), crate::details::pr_hex(pr.state)).h(px(18.)).text_size(px(12.))
+                                    }))
+                                    .when(pinned, |el| {
+                                        el.child(div().id(SharedString::from(format!("home-pinned-{}", issue.key))).tooltip_text("You're working on this").child(ui::dot(theme::accent(), 7.)))
+                                    }),
                             ),
                     )
-                    // PR awareness right on the ticket row.
-                    .children(prs.first().map(|pr| ui::pill(format!("#{} {}", pr.number, pr.state.label().to_lowercase()), crate::details::pr_hex(pr.state))))
-                    .child(h_flex().w(px(140.)).justify_end().child(ui::pill(issue.status.name.clone(), theme::status_hex(issue.status.category))))
+                    .child(
+                        v_flex()
+                            .flex_shrink_0()
+                            .items_end()
+                            .gap_1()
+                            .child(ui::pill(issue.status.name.clone(), theme::status_hex(issue.status.category)))
+                            .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(ago(&issue.updated))),
+                    )
                     .into_any_element()
             })
             .collect();
         let query = self.search.read(cx).value().trim().to_string();
         card.when(rows.is_empty(), |el| {
-            el.child(if query.is_empty() || self.issues.is_empty() {
-                ui::empty(IconName::Ticket, "No tickets", "Nothing in this view.")
+            el.child(if query.is_empty() || self.assigned.is_empty() {
+                ui::empty(IconName::Ticket, "No tickets", "Nothing open is assigned to you.")
             } else {
                 ui::no_matches(format!("None of your tickets matches “{query}”."), self.clear_search_button("home-clear-search", cx))
             })
@@ -185,6 +344,7 @@ impl Hub {
     fn render_home_prs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = if self.pr_tab == PrTab::Mine { PrTab::Mine } else { PrTab::Reviewing };
         let found = self.prs_for(tab);
+        let me = self.me_names();
         let seg = |id: &'static str, label: String, value: PrTab| {
             ui::segment(id, label, tab == value).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
         };
@@ -193,8 +353,8 @@ impl Hub {
                 ui::card_header("Pull requests", "")
                     .child(
                         ui::segmented()
-                            .child(seg("home-review", format!("Review · {}", self.reviewing.pull_requests.len()), PrTab::Reviewing))
-                            .child(seg("home-mine", format!("Mine · {}", self.mine.pull_requests.len()), PrTab::Mine)),
+                            .child(seg("home-review", format!("Review · {}", self.overview_count(&self.reviewing)), PrTab::Reviewing))
+                            .child(seg("home-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine)),
                     ),
             )
             .when(!found.errors.is_empty(), |el| el.child(div().pt_3().child(ui::warning_banner(&found.errors, found.carried))))
@@ -203,19 +363,22 @@ impl Hub {
                     el.child(
                         ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see your pull requests here.").child(
                             ui::primary_button("home-connect-pr", None, "Connect").mt_2().on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_section = crate::settings::SettingsSection::BitbucketCloud;
+                                this.settings_section = SettingsSection::BitbucketCloud;
                                 this.set_view(View::Settings, cx);
                             })),
                         ),
                     )
                 } else if found.pull_requests.is_empty() {
-                    el.child(ui::empty(
-                        IconName::GitPullRequest,
-                        if self.overview_loading { "Looking…" } else if tab == PrTab::Reviewing { "Inbox zero" } else { "All clear" },
-                        if tab == PrTab::Reviewing { "Nothing is waiting for your review." } else { "You have no open pull requests." },
-                    ))
+                    // Never "Inbox zero" before the first answer or while a provider fails.
+                    el.child(match (self.overview_loading || !self.overview_loaded, found.errors.is_empty(), tab) {
+                        (_, false, PrTab::Reviewing) => ui::empty(IconName::GitPullRequest, "No answer yet", "Your review requests show up once the provider answers."),
+                        (_, false, _) => ui::empty(IconName::GitPullRequest, "No answer yet", "Your pull requests show up once the provider answers."),
+                        (true, true, _) => ui::empty(IconName::GitPullRequest, "Looking…", "Asking your providers for pull requests."),
+                        (false, true, PrTab::Reviewing) => ui::empty(IconName::GitPullRequest, "Inbox zero", "Nothing is waiting for your review."),
+                        (false, true, _) => ui::empty(IconName::GitPullRequest, "All clear", "You have no open pull requests."),
+                    })
                 } else {
-                    el.children(found.pull_requests.iter().take(HOME_ROWS).enumerate().map(|(i, pr)| pr_row(1000 + i, pr, false)))
+                    el.children(found.pull_requests.iter().take(HOME_ROWS).enumerate().map(|(i, pr)| pr_row(1000 + i, pr, false, &me)))
                 }
             })
             .when(found.pull_requests.len() > HOME_ROWS, |el| {
@@ -324,5 +487,35 @@ fn capitalize(text: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+/// The empty Working-on tile, as the trigger of its ticket picker.
+#[derive(IntoElement)]
+struct PickTile {
+    open: bool,
+}
+
+impl Selectable for PickTile {
+    fn selected(mut self, selected: bool) -> Self {
+        self.open = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.open
+    }
+}
+
+impl RenderOnce for PickTile {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let caption = h_flex().gap_1().text_size(px(13.)).text_color(c(TEXT_MUTED)).child("pick the ticket you're on").child(Icon::new(IconName::ChevronDown).xsmall());
+        ui::stat_card(IconName::Crosshair, "Working on", "—", caption)
+            .id("pick-working-on-tile")
+            .w_full()
+            .cursor_pointer()
+            .hover(|el| el.border_color(theme::tint(theme::accent(), 0.5)))
+            .when(self.open, |el| el.border_color(c(theme::accent())))
+            .tooltip_text(format!("Pin the ticket you're on. {PIN_HINT}"))
     }
 }

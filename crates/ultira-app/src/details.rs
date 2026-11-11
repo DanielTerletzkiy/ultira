@@ -70,12 +70,13 @@ impl Hub {
             });
 
         let prs = self.prs_for_ticket(&s.key).pull_requests;
+        let me = self.me_names();
         let looking = self.ticket_prs_loading(&s.key);
         let pulls = ui::card()
             .flex_shrink_0()
             .child(ui::card_header("Pull requests", if looking && prs.is_empty() { String::new() } else { prs.len().to_string() }))
             .when(prs.is_empty(), |el| el.child(div().px_5().pb_4().child(ui::faint(if looking { "Looking for pull requests…" } else { "None linked yet" }))))
-            .children(prs.iter().enumerate().map(|(i, pr)| compact_pr(i, pr)));
+            .children(prs.iter().enumerate().map(|(i, pr)| compact_pr(i, pr, &me)));
 
         let agents = self.render_agents_panel("ticket-agent", self.agents_for_ticket(&s.key), true, cx);
         v_flex().w(px(380.)).flex_shrink_0().gap_5().child(details).child(branches).child(pulls).child(agents).into_any_element()
@@ -340,7 +341,7 @@ pub(crate) fn pr_icon(state: PrState) -> IconName {
     }
 }
 
-fn compact_pr(index: usize, pr: &PullRequest) -> impl IntoElement {
+fn compact_pr(index: usize, pr: &PullRequest, me: &[String]) -> impl IntoElement {
     let url = pr.url.clone();
     side_row(("side-pr", index))
         .items_start()
@@ -357,7 +358,7 @@ fn compact_pr(index: usize, pr: &PullRequest) -> impl IntoElement {
                     (Some(s), Some(t)) => format!("#{} · {s} → {t}", pr.number),
                     _ => format!("#{} · {}", pr.number, pr.repo),
                 }).truncate())
-                .child(crate::pulls::pr_facts(pr).flex_wrap()),
+                .child(crate::pulls::pr_facts(pr, me, false).flex_wrap()),
         )
         .child(ui::pill(pr.state.label().to_lowercase(), pr_hex(pr.state)))
 }
