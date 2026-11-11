@@ -52,10 +52,10 @@ pub enum BranchTab {
 pub struct Hub {
     pub(crate) view: View,
     pub(crate) config: Config,
-    /// The sidebar search: it filters the list of the view it was typed in (see `search_typed`).
-    pub(crate) search: Entity<InputState>,
-    /// The view the sidebar search belongs to; leaving it clears the search.
-    pub(crate) search_view: View,
+    /// The Tickets list's filter (Cmd-K searches everything, see `palette`).
+    pub(crate) ticket_search: Entity<InputState>,
+    /// The Cmd-K launcher, while it is open.
+    pub(crate) palette: Option<crate::palette::Palette>,
     /// What is running right now ("Pushing PAY-311…"), in the footer; results are toasts.
     pub(crate) message: Option<SharedString>,
     pub(crate) toasts: crate::toast::Toasts,
@@ -176,18 +176,18 @@ pub struct Hub {
 impl Hub {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = Config::load();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
+        let ticket_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by key or title"));
         let comment = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this ticket"));
         let project_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, path or branch"));
         let pr_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search title, repo, branch, author, #"));
         let settings = SettingsForm::new(&config, window, cx);
         let subscriptions = vec![
-            cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.search_typed(window, cx),
+            // Enter in a list's search goes to the results, so j/k and Enter work on them.
+            cx.subscribe_in(&ticket_search, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } => this.focus_results(window, cx),
                 _ => {}
             }),
-            // Enter in a list's search goes to the results, so j/k and Enter work on them.
             cx.subscribe_in(&pr_search, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } => this.focus_results(window, cx),
@@ -210,8 +210,8 @@ impl Hub {
         let mut hub = Self {
             view: View::Home,
             config,
-            search,
-            search_view: View::Home,
+            ticket_search,
+            palette: None,
             message: None,
             toasts: Default::default(),
             catalog: Arc::default(),
@@ -385,38 +385,9 @@ impl Hub {
         });
     }
 
-    /// The sidebar search's text, trimmed and lowercased.
-    pub(crate) fn search_query(&self, cx: &App) -> String {
-        self.search.read(cx).value().trim().to_lowercase()
-    }
-
-    /// The sidebar search filters the list of the view you're in, and a detail page makes way
-    /// for that list. Projects and pull requests have a filter box of their own, so the text
-    /// moves there: one query per list, never two stacked.
-    fn search_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.search.read(cx).value();
-        if text.is_empty() {
-            cx.notify();
-            return;
-        }
-        self.ticket_open = false;
-        self.project_open = false;
-        let own_box = match self.view {
-            View::Projects => Some(self.project_search.clone()),
-            View::PullRequests => Some(self.pr_search.clone()),
-            _ => None,
-        };
-        if let Some(input) = own_box {
-            self.search.update(cx, |s, cx| s.set_value("", window, cx));
-            input.update(cx, |s, cx| {
-                s.set_value(text, window, cx);
-                s.focus(window, cx);
-            });
-            self.apply_filter(cx);
-        }
-        // Typing keeps its field focused (see `refocus_on_page_change`).
-        self.focused_page = self.page_id();
-        cx.notify();
+    /// The Tickets list's filter text, trimmed and lowercased.
+    pub(crate) fn ticket_query(&self, cx: &App) -> String {
+        self.ticket_search.read(cx).value().trim().to_lowercase()
     }
 
     /// Empties a search field; its subscription re-filters the list.

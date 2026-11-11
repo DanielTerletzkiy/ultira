@@ -209,9 +209,9 @@ impl Hub {
         self.load_issues(cx);
     }
 
-    /// The ticket list, narrowed by the sidebar search (the list has no box of its own).
+    /// The ticket list, narrowed by its filter box.
     pub(crate) fn filtered_issues(&self, cx: &App) -> Vec<&IssueSummary> {
-        let q = self.search_query(cx);
+        let q = self.ticket_query(cx);
         let mut issues: Vec<&IssueSummary> = self.issues.iter().filter(|i| issue_matches(i, &q)).collect();
         if self.ticket_sort == TicketSort::Priority {
             // Stable: equal priorities keep Jira's order.
@@ -307,12 +307,21 @@ impl Hub {
         let urgent = self.issues.iter().filter(|i| i.status.category != Done && priority_rank(i.priority.as_deref()) <= 1).count();
 
         let rows: Vec<AnyElement> = issues.iter().map(|i| self.render_ticket_row(i, cx).into_any_element()).collect();
-        let query_text = self.search_query(cx).to_uppercase();
+        let query_text = self.ticket_query(cx).to_uppercase();
         let direct_key = ultira_git::issue_key(&query_text).filter(|k| *k == query_text && !issues.iter().any(|i| &i.key == k));
         let shown = issues.len();
 
         // Named like the other sections; the views switch in the sidebar.
         let header = page_header(format!("Tickets · {}", self.query.label()), query_note(self.query))
+            .child(
+                div().w(px(260.)).child(
+                    Input::new(&self.ticket_search)
+                        .h(px(34.))
+                        .prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_FAINT)))
+                        .when(self.ticket_search.read(cx).value().is_empty(), |i| i.suffix(ui::kbd("/")))
+                        .cleanable(true),
+                ),
+            )
             .child(ui::refresh_button("refresh-tickets", self.issues_loading).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))));
 
         let stat_caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
@@ -359,7 +368,7 @@ impl Hub {
                 el.child(if query_text.is_empty() {
                     ui::empty(IconName::Ticket, "Nothing here", "No tickets match this view.")
                 } else {
-                    ui::no_matches(format!("No ticket in {} matches “{}”.", self.query.label().to_lowercase(), self.search.read(cx).value().trim()), self.clear_search_button("tickets-clear-search", cx))
+                    ui::no_matches(format!("No ticket in {} matches “{}”.", self.query.label().to_lowercase(), self.ticket_search.read(cx).value().trim()), self.clear_search_button("tickets-clear-search", cx))
                 })
             })
             .children(rows);

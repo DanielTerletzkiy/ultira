@@ -38,16 +38,10 @@ impl Hub {
         issues
     }
 
-    /// My tickets: [`Hub::assigned_by_status`], narrowed by the sidebar search.
-    pub(crate) fn home_issues(&self, cx: &App) -> Vec<&IssueSummary> {
-        let q = self.search_query(cx);
-        self.assigned_by_status().into_iter().filter(|i| crate::tickets::issue_matches(i, &q)).collect()
-    }
-
     /// The ticket under Home's keyboard cursor, if Home shows it.
-    pub(crate) fn home_cursor(&self, cx: &App) -> Option<&IssueSummary> {
+    pub(crate) fn home_cursor(&self) -> Option<&IssueSummary> {
         let key = self.selected_issue.as_ref()?;
-        self.home_issues(cx).into_iter().take(HOME_ROWS).find(|i| &i.key == key)
+        self.assigned_by_status().into_iter().take(HOME_ROWS).find(|i| &i.key == key)
     }
 
     pub(crate) fn render_home_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -257,18 +251,12 @@ impl Hub {
     }
 
     fn render_home_tickets(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let issues = self.home_issues(cx);
-        let subtitle = match self.jira {
-            None => String::new(),
-            Some(_) if issues.len() == self.assigned.len() => "In progress first, by priority".to_string(),
-            Some(_) => format!("{} of {} assigned", issues.len(), self.assigned.len()),
-        };
+        let issues = self.assigned_by_status();
+        let subtitle = if self.jira.is_some() { "In progress first, by priority" } else { "" };
         let card = ui::card().child(
             ui::card_header("My tickets", subtitle).child(
                 ui::outline_button("all-tickets", None, "View all").h(px(28.)).text_size(px(13.)).on_click(cx.listener(|this, _, _, cx| {
                     this.ticket_open = false;
-                    // All of what My tickets shows: a search typed here comes along.
-                    this.search_view = View::Tickets;
                     if this.query != ultira_atlassian::IssueQuery::Assigned {
                         this.set_query(ultira_atlassian::IssueQuery::Assigned, cx);
                     }
@@ -336,15 +324,7 @@ impl Hub {
                     .into_any_element()
             })
             .collect();
-        let query = self.search.read(cx).value().trim().to_string();
-        card.when(rows.is_empty(), |el| {
-            el.child(if query.is_empty() || self.assigned.is_empty() {
-                ui::empty(IconName::Ticket, "No tickets", "Nothing open is assigned to you.")
-            } else {
-                ui::no_matches(format!("None of your tickets matches “{query}”."), self.clear_search_button("home-clear-search", cx))
-            })
-        })
-        .children(rows)
+        card.when(rows.is_empty(), |el| el.child(ui::empty(IconName::Ticket, "No tickets", "Nothing open is assigned to you."))).children(rows)
     }
 
     fn render_home_prs(&self, cx: &mut Context<Self>) -> impl IntoElement {

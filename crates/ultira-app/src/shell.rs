@@ -2,7 +2,6 @@
 //! account) and the page area every view renders into.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -138,12 +137,7 @@ impl Hub {
             }
             View::Settings => {
                 out.push(ui::section_label("Settings").into_any_element());
-                let q = self.search_query(cx);
-                let sections: Vec<_> = crate::settings::SettingsSection::ALL.into_iter().filter(|s| s.label().to_lowercase().contains(&q)).collect();
-                if sections.is_empty() {
-                    out.push(div().px_3().py_2().child(ui::faint("No settings match")).into_any_element());
-                }
-                for section in sections {
+                for section in crate::settings::SettingsSection::ALL {
                     out.push(
                         ui::nav_item(SharedString::from(format!("set-{}", section.label())), section.icon(), section.label(), None, self.settings_section == section)
                             .child(ui::dot(self.section_hex(section), 7.))
@@ -243,7 +237,6 @@ impl Hub {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let searching = !self.search.read(cx).value().is_empty();
         let site = self.config.jira.as_ref().map(|j| j.site.trim_start_matches("https://").trim_end_matches(".atlassian.net").to_string());
         let title = match self.view {
             View::Home => "Home",
@@ -275,15 +268,26 @@ impl Hub {
                         None => "Ultira".to_string(),
                     })),
             )
-            // The field's own appearance draws the accent focus ring, so Cmd-K is visible.
+            // Looks like a field, opens the launcher: searching never filters what's behind it.
             .child(
-                div().flex_shrink_0().mt_1().child(
-                    Input::new(&self.search)
-                        .h(px(36.))
-                        .prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_FAINT)))
-                        .when(!searching, |input| input.suffix(ui::kbd("⌘K")))
-                        .cleanable(true),
-                ),
+                h_flex()
+                    .id("search-everything")
+                    .flex_shrink_0()
+                    .mt_1()
+                    .h(px(36.))
+                    .px_3()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .bg(c(CARD))
+                    .cursor_pointer()
+                    .text_color(c(TEXT_FAINT))
+                    .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT_MUTED)))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))
+                    .child(Icon::new(IconName::Search).small())
+                    .child(div().flex_1().text_size(px(14.)).child("Search…"))
+                    .child(ui::kbd("⌘K")),
             )
             .child(v_flex().id("view-list").flex_1().min_h_0().overflow_y_scroll().gap(px(2.)).children(list))
             .when_some(self.render_context_card(cx), |el, card| el.child(card))
@@ -293,8 +297,9 @@ impl Hub {
     /// "Clear search" for a list's "No matches" state.
     pub(crate) fn clear_search_button(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         ui::outline_button(id, Some(IconName::X), "Clear search").on_click(cx.listener(|this, _, window, cx| {
-            let input = this.list_search().clone();
-            this.clear_search(&input, window, cx);
+            if let Some(input) = this.list_search().cloned() {
+                this.clear_search(&input, window, cx);
+            }
         }))
     }
 
@@ -514,6 +519,7 @@ impl Render for Hub {
             .when_some(self.render_agent_dialog(cx), |el, dialog| el.child(dialog))
             .when_some(self.render_switch_dialog(cx), |el, dialog| el.child(dialog))
             .when_some(self.render_shortcuts(cx), |el, sheet| el.child(sheet))
+            .when_some(self.render_palette(cx), |el, palette| el.child(palette))
             .when_some(self.render_toasts(cx), |el, toasts| el.child(toasts))
     }
 }

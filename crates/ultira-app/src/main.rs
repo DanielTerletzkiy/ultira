@@ -12,6 +12,7 @@ mod home;
 mod hub;
 mod nav;
 mod notify;
+mod palette;
 mod progress;
 mod projects;
 mod pulls;

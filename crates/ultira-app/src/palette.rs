@@ -1,0 +1,704 @@
+//! Cmd-K: one launcher over everything Ultira knows (tickets, pull requests, projects, branches,
+//! agents and the shortcut table's actions), the same on every page. It never filters a list
+//! behind it: picking a result goes there, Esc leaves the page as it was.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::{Icon, StyledExt, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use ultira_atlassian::IssueSummary;
+
+use crate::hub::{Hub, View};
+use crate::pulls::{PrFilter, PrTab};
+use crate::theme::{self, BLUE, BORDER, CARD, SELECTED, SIDEBAR, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
+use crate::ui;
+
+/// Key context of the open palette.
+pub(crate) const CONTEXT: &str = "Palette";
+/// Results shown per group; the header says how many more match.
+const GROUP_ROWS: usize = 5;
+/// Typing pauses this long before an unknown ticket key is asked of Jira.
+const LOOKUP_DELAY: Duration = Duration::from_millis(300);
+
+pub struct Palette {
+    input: Entity<InputState>,
+    /// Position of the highlighted result among all shown ones.
+    cursor: usize,
+    /// Tickets asked of Jira by exact key, because no loaded list has them.
+    lookups: HashMap<String, Lookup>,
+    /// Where focus was before the palette opened; Esc gives it back.
+    return_focus: Option<FocusHandle>,
+    scroll: ScrollHandle,
+    _input_events: Subscription,
+}
+
+enum Lookup {
+    Running,
+    Found(Box<IssueSummary>),
+    Missing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Tickets,
+    PullRequests,
+    Projects,
+    Branches,
+    Agents,
+    Actions,
+}
+
+impl Group {
+    fn label(self) -> &'static str {
+        match self {
+            Group::Tickets => "Tickets",
+            Group::PullRequests => "Pull requests",
+            Group::Projects => "Projects",
+            Group::Branches => "Branches",
+            Group::Agents => "Agents",
+            Group::Actions => "Actions",
+        }
+    }
+}
+
+enum Target {
+    Ticket(String),
+    /// A PR's identity.
+    Pr(String),
+    Project(usize),
+    Branch(usize, String),
+    /// An agent's session id.
+    Agent(String),
+    Action(Box<dyn Action>),
+}
+
+struct Hit {
+    score: Score,
+    icon: IconName,
+    hex: u32,
+    title: String,
+    detail: String,
+    /// Shortcut keys, for actions.
+    keys: Option<String>,
+    target: Target,
+}
+
+struct Section {
+    group: Group,
+    /// How many match in all (only the first [`GROUP_ROWS`] are shown).
+    total: usize,
+    hits: Vec<Hit>,
+}
+
+/// How well a query fits a field, lower is better: exact, prefix, a word's start, anywhere,
+/// every word somewhere; then how much of the field is left over, so a short name beats a long
+/// title that merely starts the same way.
+type Score = (u8, usize);
+
+/// Best [`Score`] of `query` (trimmed, lowercase) over `fields`; `None` when nothing matches.
+/// An empty query matches everything equally.
+fn score(query: &str, fields: &[&str]) -> Option<Score> {
+    if query.is_empty() {
+        return Some((0, 0));
+    }
+    let lowered: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+    let whole = lowered
+        .iter()
+        .filter_map(|field| {
+            let rank = if *field == query {
+                0
+            } else if field.starts_with(query) {
+                1
+            } else if field.match_indices(query).any(|(i, _)| !field[..i].chars().next_back().is_some_and(char::is_alphanumeric)) {
+                2
+            } else if field.contains(query) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, field.len() - query.len()))
+        })
+        .min();
+    whole.or_else(|| {
+        let words: Vec<&str> = query.split_whitespace().collect();
+        (words.len() > 1 && words.iter().all(|w| lowered.iter().any(|f| f.contains(w)))).then(|| (4, lowered.iter().map(String::len).min().unwrap_or(0)))
+    })
+}
+
+/// The ticket key `query` names exactly ("shop-155" → "SHOP-155").
+fn exact_key(query: &str) -> Option<String> {
+    let upper = query.trim().to_uppercase();
+    ultira_git::issue_key(&upper).filter(|k| *k == upper)
+}
+
+impl Hub {
+    /// Cmd-K: opens the palette, or selects its query when it is open already.
+    pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(palette) = &self.palette {
+            crate::shortcuts::focus_all(&palette.input.clone(), window, cx);
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tickets, pull requests, projects, branches, agents, actions"));
+        let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => this.palette_typed(cx),
+            InputEvent::PressEnter { secondary, .. } => this.pick(*secondary, window, cx),
+            _ => {}
+        });
+        let return_focus = window.focused(cx);
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.palette = Some(Palette { input, cursor: 0, lookups: HashMap::new(), return_focus, scroll: ScrollHandle::new(), _input_events: events });
+        self.modal_open = true;
+        cx.notify();
+    }
+
+    /// Esc or a click beside it: closes without doing anything, focus goes back where it was.
+    pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.take() else { return };
+        // Nothing else is open under the palette (it opens only without one).
+        self.modal_open = false;
+        window.focus(palette.return_focus.as_ref().unwrap_or(&self.focus), cx);
+        cx.notify();
+    }
+
+    fn palette_typed(&mut self, cx: &mut Context<Self>) {
+        let Some(palette) = self.palette.as_mut() else { return };
+        palette.cursor = 0;
+        palette.scroll.scroll_to_item(0);
+        let key = exact_key(&palette.input.read(cx).value()).filter(|k| !palette.lookups.contains_key(k));
+        if let Some(key) = key.filter(|k| !self.ticket_known(k)) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(LOOKUP_DELAY).await;
+                this.update(cx, |this, cx| this.look_up_ticket(key, cx)).ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Asks Jira for a ticket typed by key, if the palette still asks for it.
+    fn look_up_ticket(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(jira) = self.jira.clone() else { return };
+        let Some(palette) = self.palette.as_mut() else { return };
+        if exact_key(&palette.input.read(cx).value()).as_ref() != Some(&key) || palette.lookups.contains_key(&key) {
+            return;
+        }
+        palette.lookups.insert(key.clone(), Lookup::Running);
+        let k = key.clone();
+        self.background(cx, move || jira.issue(&k), move |this, result, _| {
+            if let Some(palette) = this.palette.as_mut() {
+                palette.lookups.insert(key, result.map_or(Lookup::Missing, |issue| Lookup::Found(Box::new(issue.summary))));
+            }
+        });
+    }
+
+    /// A ticket some loaded list has (no need to ask Jira for it).
+    fn ticket_known(&self, key: &str) -> bool {
+        self.context.iter().chain(&self.assigned).chain(&self.issues).any(|i| i.key == key) || self.current_issue().is_some_and(|i| i.summary.key == key)
+    }
+
+    fn palette_move(&mut self, by: isize, cx: &mut Context<Self>) {
+        let Some(palette) = &self.palette else { return };
+        let sections = self.palette_sections(&palette.input.read(cx).value());
+        let len: usize = sections.iter().map(|s| s.hits.len()).sum();
+        if len == 0 {
+            return;
+        }
+        let cursor = (palette.cursor as isize + by).rem_euclid(len as isize) as usize;
+        // Rows and group headers are the list's children: the cursor's row is behind the
+        // headers of its group and every group before it.
+        let mut row = cursor;
+        let mut child = 0;
+        for section in &sections {
+            child += 1;
+            if row < section.hits.len() {
+                child += row;
+                break;
+            }
+            row -= section.hits.len();
+            child += section.hits.len();
+        }
+        if let Some(palette) = self.palette.as_mut() {
+            palette.cursor = cursor;
+            palette.scroll.scroll_to_item(child);
+        }
+        cx.notify();
+    }
+
+    /// Enter (or a click) on the highlighted result: go there. `secondary` (Cmd) opens it in the
+    /// IDE where that means something, else does the same as Enter.
+    fn pick(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(palette) = &self.palette else { return };
+        let cursor = palette.cursor;
+        let Some(hit) = self.palette_sections(&palette.input.read(cx).value()).into_iter().flat_map(|s| s.hits).nth(cursor) else { return };
+        let ide = if secondary { self.ide_open(&hit.target) } else { None };
+        self.palette = None;
+        self.modal_open = false;
+        // The page takes focus (an action may move it on, to a field it opens).
+        window.focus(&self.focus, cx);
+        match (hit.target, ide) {
+            (target, Some(_)) => self.open_target_in_ide(target, cx),
+            (Target::Ticket(key), None) => self.open_ticket(key, cx),
+            (Target::Pr(id), None) => self.show_pr(&id, window, cx),
+            (Target::Project(index) | Target::Branch(index, _), None) => {
+                self.go_to(View::Projects, cx);
+                self.open_project(index, cx);
+            }
+            (Target::Agent(id), None) => {
+                if let Some(agent) = self.agents.iter().find(|a| a.session_id == id).cloned() {
+                    self.open_agent(&agent, cx);
+                }
+            }
+            // Dispatched once this update is over: the handlers update the hub themselves.
+            (Target::Action(action), None) => window.dispatch_action(action, cx),
+        }
+        cx.notify();
+    }
+
+    /// The PR on its page: the tab that lists it, with the cursor on it.
+    fn show_pr(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to(View::PullRequests, cx);
+        let tab = [PrTab::Mine, PrTab::Reviewing, PrTab::Ticket].into_iter().find(|&tab| self.prs_for(tab).pull_requests.iter().any(|p| p.identity() == id));
+        let Some(tab) = tab else {
+            // Only another ticket's lookup has it: its page is the provider's.
+            if let Some(url) = self.known_prs().find(|p| p.identity() == id).map(|p| p.url.clone()) {
+                crate::sandbox::open_url(cx, &url);
+            }
+            return;
+        };
+        self.set_pr_tab(tab, cx);
+        if !self.shown_prs(cx).iter().any(|p| p.identity() == id) {
+            self.pr_filter = PrFilter::All;
+            let search = self.pr_search.clone();
+            self.clear_search(&search, window, cx);
+        }
+        self.pr_cursor = Some(id.to_string());
+    }
+
+    /// What Cmd-Enter does with `target` ("Open in IntelliJ IDEA"), when it has a place on disk
+    /// and an IDE to open it in.
+    fn ide_open(&self, target: &Target) -> Option<String> {
+        let (project, what) = match target {
+            Target::Project(index) => (*index, ""),
+            Target::Branch(index, _) => (*index, "branch "),
+            Target::Ticket(key) => (self.ticket_branch(key)?.0, "branch "),
+            Target::Pr(id) => (self.pr_branch(id)?.0, "branch "),
+            Target::Agent(id) => (self.agent_project(self.agents.iter().find(|a| &a.session_id == id)?)?, "folder "),
+            Target::Action(_) => return None,
+        };
+        let ide = self.catalog.ide(&self.projects.get(project)?.preferred.as_ref()?.0)?;
+        Some(format!("Open {what}in {}", ide.name))
+    }
+
+    fn open_target_in_ide(&mut self, target: Target, cx: &mut Context<Self>) {
+        let branch = match target {
+            Target::Project(index) => {
+                let project = &self.projects[index];
+                let (ide, path) = (project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default(), project.path.clone());
+                return self.open_in(&ide, path, cx);
+            }
+            Target::Agent(id) => {
+                let Some(agent) = self.agents.iter().find(|a| a.session_id == id) else { return };
+                let ide = self.agent_project(agent).and_then(|i| self.projects[i].preferred.as_ref()).map(|p| p.0.clone()).unwrap_or_default();
+                return self.open_in(&ide, agent.cwd.clone(), cx);
+            }
+            Target::Branch(index, branch) => Some((index, branch)),
+            Target::Ticket(key) => self.ticket_branch(&key),
+            Target::Pr(id) => self.pr_branch(&id),
+            Target::Action(_) => None,
+        };
+        // Like a branch row's Open: an existing checkout, a switch or a new worktree.
+        if let Some((index, branch)) = branch {
+            self.open_branch(index, branch, cx);
+        }
+    }
+
+    /// The ticket's branch to open: one checked out somewhere already, else its newest, in the
+    /// most recently used project that has one.
+    fn ticket_branch(&self, key: &str) -> Option<(usize, String)> {
+        let mut projects: Vec<usize> = (0..self.projects.len()).filter(|&i| self.projects[i].has_branch_for(key)).collect();
+        projects.sort_by_key(|&i| std::cmp::Reverse(self.projects[i].last_used));
+        let index = *projects.first()?;
+        let status = self.projects[index].status.as_ref()?;
+        let branches: Vec<&String> = status.branches.iter().filter(|b| ultira_git::branch_mentions(b, key)).collect();
+        let branch = branches.iter().find(|b| status.worktree_for(b).is_some()).or(branches.first())?;
+        Some((index, (*branch).clone()))
+    }
+
+    /// The PR's source branch, where a local project has it.
+    fn pr_branch(&self, id: &str) -> Option<(usize, String)> {
+        let pr = self.known_prs().find(|p| p.identity() == id)?;
+        let branch = pr.source_branch.clone()?;
+        let index = (0..self.projects.len()).find(|&i| self.pr_in_project(pr, i) && self.projects[i].status.as_ref().is_some_and(|s| s.branches.contains(&branch)))?;
+        Some((index, branch))
+    }
+
+    /// The results for `query`, grouped; the group with the best match comes first.
+    fn palette_sections(&self, query: &str) -> Vec<Section> {
+        let q = query.trim().to_lowercase();
+        let mut groups: Vec<(Group, Vec<Hit>)> = vec![
+            (Group::Tickets, self.ticket_hits(&q)),
+            (Group::PullRequests, self.pr_hits(&q)),
+            (Group::Projects, self.project_hits(&q)),
+            (Group::Branches, if q.is_empty() { Vec::new() } else { self.branch_hits(&q) }),
+            (Group::Agents, self.agent_hits(&q)),
+            (Group::Actions, self.action_hits(&q)),
+        ];
+        let mut sections: Vec<Section> = groups
+            .drain(..)
+            .filter(|(_, hits)| !hits.is_empty())
+            .map(|(group, mut hits)| {
+                // Stable: equal scores keep each source's own order (recent, pinned first…).
+                hits.sort_by_key(|h| h.score);
+                let total = hits.len();
+                hits.truncate(GROUP_ROWS);
+                Section { group, total, hits }
+            })
+            .collect();
+        sections.sort_by_key(|s| (s.hits[0].score, s.group));
+        sections
+    }
+
+    fn ticket_hits(&self, q: &str) -> Vec<Hit> {
+        let lookups = self.palette.as_ref().map(|p| &p.lookups);
+        let found = lookups.into_iter().flat_map(|l| l.values()).filter_map(|l| match l {
+            Lookup::Found(issue) => Some(&**issue),
+            _ => None,
+        });
+        let mut seen = HashSet::new();
+        let mut hits: Vec<Hit> = self
+            .context
+            .iter()
+            .chain(self.current_issue().map(|i| &i.summary))
+            .chain(self.assigned_by_status())
+            .chain(&self.issues)
+            .chain(found)
+            .filter(|i| seen.insert(i.key.clone()))
+            .filter_map(|i| {
+                let pinned = self.context.as_ref().is_some_and(|c| c.key == i.key);
+                Some(Hit {
+                    score: score(q, &[&i.key, &i.summary])?,
+                    icon: crate::tickets::type_icon(&i.issue_type),
+                    hex: crate::tickets::type_hex(&i.issue_type),
+                    title: format!("{} {}", i.key, i.summary),
+                    detail: format!("{}{}", i.status.name, if pinned { " · working on" } else { "" }),
+                    keys: None,
+                    target: Target::Ticket(i.key.clone()),
+                })
+            })
+            .collect();
+        // A key no list has: open it anyway, Jira says what it is.
+        if let Some(key) = exact_key(q).filter(|k| !seen.contains(k)) {
+            let detail = match lookups.and_then(|l| l.get(&key)) {
+                Some(Lookup::Missing) => return hits,
+                Some(Lookup::Running) | None if self.jira.is_some() => "Looking it up in Jira…",
+                _ => "Jira isn't connected",
+            };
+            hits.push(Hit { score: (0, 0), icon: IconName::Ticket, hex: TEXT_MUTED, title: format!("Open {key}"), detail: detail.into(), keys: None, target: Target::Ticket(key) });
+        }
+        hits
+    }
+
+    fn pr_hits(&self, q: &str) -> Vec<Hit> {
+        let number = q.trim_start_matches('#');
+        let mut seen = HashSet::new();
+        // Yours and your reviews first: those lists are the freshest.
+        self.mine
+            .pull_requests
+            .iter()
+            .chain(&self.reviewing.pull_requests)
+            .chain(self.known_prs())
+            .filter(|pr| seen.insert(pr.identity()))
+            .filter_map(|pr| {
+                let score = if !number.is_empty() && number == pr.number.to_string() {
+                    (0, 0)
+                } else {
+                    score(q, &[&pr.title, &pr.repo, pr.source_branch.as_deref().unwrap_or_default(), &pr.author])?
+                };
+                Some(Hit {
+                    score,
+                    icon: crate::details::pr_icon(pr.state),
+                    hex: crate::details::pr_hex(pr.state),
+                    title: format!("#{} {}", pr.number, pr.title),
+                    detail: format!("{} · {} · {}", pr.repo, pr.state.label().to_lowercase(), pr.author),
+                    keys: None,
+                    target: Target::Pr(pr.identity()),
+                })
+            })
+            .collect()
+    }
+
+    fn project_hits(&self, q: &str) -> Vec<Hit> {
+        let mut order: Vec<usize> = (0..self.projects.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.projects[i].last_used));
+        order
+            .into_iter()
+            .filter_map(|i| {
+                let p = &self.projects[i];
+                Some(Hit {
+                    score: score(q, &[&p.name])?,
+                    icon: IconName::FolderGit2,
+                    hex: BLUE,
+                    title: p.name.clone(),
+                    detail: [Some(crate::projects::short_home(&p.path)), p.branch().map(str::to_string)].into_iter().flatten().collect::<Vec<_>>().join(" · "),
+                    keys: None,
+                    target: Target::Project(i),
+                })
+            })
+            .collect()
+    }
+
+    fn branch_hits(&self, q: &str) -> Vec<Hit> {
+        let mut order: Vec<usize> = (0..self.projects.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.projects[i].last_used));
+        order
+            .into_iter()
+            .flat_map(|i| {
+                let p = &self.projects[i];
+                let status = p.status.as_ref();
+                status.into_iter().flat_map(|s| &s.branches).filter_map(move |b| {
+                    let place = if p.branch() == Some(b.as_str()) {
+                        "checked out"
+                    } else if status.and_then(|s| s.worktree_for(b)).is_some() {
+                        "in a worktree"
+                    } else {
+                        "local"
+                    };
+                    Some(Hit {
+                        score: score(q, &[b])?,
+                        icon: IconName::GitBranch,
+                        hex: VIOLET,
+                        title: b.clone(),
+                        detail: format!("{} · {place}", p.name),
+                        keys: None,
+                        target: Target::Branch(i, b.clone()),
+                    })
+                })
+            })
+            .collect()
+    }
+
+    fn agent_hits(&self, q: &str) -> Vec<Hit> {
+        self.shown_agents()
+            .filter_map(|a| {
+                let key = a.issue_key().unwrap_or_default();
+                Some(Hit {
+                    score: score(q, &[&a.title(), &key, a.branch.as_deref().unwrap_or_default()])?,
+                    icon: IconName::Bot,
+                    hex: crate::agents::state_hex(a.state),
+                    title: a.title(),
+                    detail: format!("{} · {} · {}", a.tool.name(), a.state.label(), self.agent_place(a)),
+                    keys: None,
+                    target: Target::Agent(a.session_id.clone()),
+                })
+            })
+            .collect()
+    }
+
+    fn action_hits(&self, q: &str) -> Vec<Hit> {
+        crate::shortcuts::palette_actions(self.page_id())
+            .into_iter()
+            .filter_map(|(label, keys, action)| {
+                Some(Hit { score: score(q, &[label])?, icon: IconName::Zap, hex: theme::AMBER, title: label.to_string(), detail: String::new(), keys: Some(keys), target: Target::Action(action) })
+            })
+            .collect()
+    }
+
+    pub(crate) fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let palette = self.palette.as_ref()?;
+        let query = palette.input.read(cx).value().to_string();
+        let sections = self.palette_sections(&query);
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut at = 0;
+        let mut chosen = None;
+        for section in sections {
+            let more = if section.total > section.hits.len() { format!("{} of {}", section.hits.len(), section.total) } else { String::new() };
+            rows.push(
+                h_flex()
+                    .flex_shrink_0()
+                    .px_3()
+                    .pt_3()
+                    .pb_1()
+                    .text_size(px(12.))
+                    .text_color(c(TEXT_FAINT))
+                    .child(div().flex_1().child(section.group.label()))
+                    .child(more)
+                    .into_any_element(),
+            );
+            for hit in section.hits {
+                let index = at;
+                at += 1;
+                let selected = index == palette.cursor;
+                rows.push(self.render_hit(index, &hit, selected, cx).into_any_element());
+                if selected {
+                    chosen = Some(hit);
+                }
+            }
+        }
+        let open = chosen.as_ref().map(|hit| match &hit.target {
+            Target::Ticket(_) => "Open ticket",
+            Target::Pr(id) if [PrTab::Mine, PrTab::Reviewing].into_iter().any(|t| self.prs_for(t).pull_requests.iter().any(|p| &p.identity() == id)) => "Show in Pull requests",
+            Target::Pr(_) => "Open in browser",
+            Target::Project(_) | Target::Branch(..) => "Open project",
+            Target::Agent(_) => "Go to agent",
+            Target::Action(_) => "Run",
+        });
+        let in_ide = chosen.as_ref().and_then(|hit| self.ide_open(&hit.target));
+        let hint = |keys: &'static str, text: String| h_flex().gap_1p5().child(ui::kbd(keys)).child(text);
+
+        Some(
+            div()
+                .id("palette-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui_kit::black().opacity(0.5))
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(88.))
+                // A click beside the palette only closes it, never reaches the page under it.
+                .occlude()
+                .on_click(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
+                .child(
+                    v_flex()
+                        .id("palette")
+                        .key_context(CONTEXT)
+                        .w(px(640.))
+                        .max_h(relative(0.8))
+                        .rounded(px(14.))
+                        .overflow_hidden()
+                        .bg(c(CARD))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        // A one-line field ignores ↑/↓; here they move through the results.
+                        .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                            cx.stop_propagation();
+                            this.palette_move(-1, cx);
+                        }))
+                        .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                            cx.stop_propagation();
+                            this.palette_move(1, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .h(px(52.))
+                                .px_4()
+                                .gap_3()
+                                .border_b_1()
+                                .border_color(c(BORDER))
+                                .child(Icon::new(IconName::Search).text_color(c(TEXT_MUTED)))
+                                .child(div().flex_1().child(Input::new(&palette.input).appearance(false).text_size(px(16.))))
+                                .child(ui::kbd("Esc")),
+                        )
+                        .child(
+                            v_flex()
+                                .id("palette-results")
+                                .flex_1()
+                                .min_h_0()
+                                .max_h(px(420.))
+                                .overflow_y_scroll()
+                                .track_scroll(&palette.scroll)
+                                .px_2()
+                                .pb_2()
+                                .children(rows)
+                                .when(at == 0, |el| {
+                                    el.child(
+                                        v_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .py_8()
+                                            .child(div().text_size(px(15.)).text_color(c(TEXT_MUTED)).child(format!("Nothing matches “{}”", query.trim())))
+                                            .child(ui::faint("Search by ticket key or title, PR number, project, branch, agent or action.")),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .h(px(36.))
+                                .px_4()
+                                .gap_4()
+                                .bg(c(SIDEBAR))
+                                .border_t_1()
+                                .border_color(c(BORDER))
+                                .text_size(px(12.))
+                                .text_color(c(TEXT_FAINT))
+                                .child(hint("↑↓", "Move".into()))
+                                .when_some(open, |el, open| el.child(hint("⏎", open.into())))
+                                .when_some(in_ide, |el, text| el.child(hint("⌘⏎", text)))
+                                .child(div().flex_1())
+                                .child(hint("Esc", "Close".into())),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_hit(&self, index: usize, hit: &Hit, selected: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        h_flex()
+            .id(("palette-hit", index))
+            .flex_shrink_0()
+            .h(px(40.))
+            .px_3()
+            .gap_3()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .when(selected, |el| el.bg(c(SELECTED)))
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if let Some(palette) = this.palette.as_mut().filter(|p| p.cursor != index) {
+                    palette.cursor = index;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if let Some(palette) = this.palette.as_mut() {
+                    palette.cursor = index;
+                }
+                this.pick(event.modifiers().platform, window, cx);
+            }))
+            .child(ui::icon_tile(hit.icon, hit.hex, 26.))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(div().min_w_0().truncate().text_size(px(15.)).text_color(c(TEXT)).font_medium().child(hit.title.clone()))
+                    .when(!hit.detail.is_empty(), |el| el.child(div().flex_shrink_0().max_w(px(260.)).truncate().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(hit.detail.clone()))),
+            )
+            .when_some(hit.keys.clone(), |el, keys| el.child(h_flex().gap_1().children(keys.split(' ').map(ui::kbd))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{exact_key, score};
+
+    #[test]
+    fn exact_beats_prefix_beats_word_beats_anywhere() {
+        assert_eq!(score("shop-155", &["SHOP-155", "Safari iframe bug"]), Some((0, 0)));
+        assert_eq!(score("mobile", &["mobile-app"]), Some((1, 4)));
+        assert_eq!(score("retry", &["PAY-311 Webhook retry"]).map(|s| s.0), Some(2));
+        assert_eq!(score("etry", &["Webhook retry"]).map(|s| s.0), Some(3));
+        assert_eq!(score("webhook jitter", &["Webhook retries with jitter"]).map(|s| s.0), Some(4));
+        assert_eq!(score("design", &["web-shop"]), None);
+    }
+
+    #[test]
+    fn a_short_name_beats_a_long_title_that_starts_the_same() {
+        let project = score("mobile", &["mobile-app"]).unwrap();
+        let ticket = score("mobile", &["MOB-198", "Mobile checkout crashes on older Android phones"]).unwrap();
+        assert!(project < ticket);
+    }
+
+    #[test]
+    fn only_a_whole_key_is_a_key() {
+        assert_eq!(exact_key(" shop-155 "), Some("SHOP-155".to_string()));
+        assert_eq!(exact_key("SHOP-155 safari"), None);
+        assert_eq!(exact_key("217"), None);
+    }
+}

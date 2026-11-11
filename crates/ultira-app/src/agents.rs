@@ -275,7 +275,7 @@ impl Hub {
     }
 
     /// The agents to list: all but the ones you dismissed.
-    fn shown_agents(&self) -> impl Iterator<Item = &Agent> {
+    pub(crate) fn shown_agents(&self) -> impl Iterator<Item = &Agent> {
         self.agents.iter().filter(|a| !self.dismissed(a))
     }
 
@@ -337,7 +337,7 @@ impl Hub {
     }
 
     /// "project · worktree or branch" under an agent's title.
-    fn agent_place(&self, agent: &Agent) -> String {
+    pub(crate) fn agent_place(&self, agent: &Agent) -> String {
         let project = self.agent_project(agent).map(|i| &self.projects[i]);
         let mut parts = Vec::new();
         match project {
