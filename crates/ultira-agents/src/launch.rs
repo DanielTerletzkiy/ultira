@@ -108,6 +108,16 @@ pub fn resume(agent: &Agent, terminal: Terminal) -> Result<Started, String> {
     in_terminal(terminal, &agent.cwd, &agent.resume_command())
 }
 
+/// Opens a new window of `terminal` at a shell prompt in `folder`.
+pub fn open_terminal(terminal: Terminal, folder: &Path) -> Result<(), String> {
+    match terminal {
+        Terminal::Ghostty => run(Command::new("open").args(["-na", "Ghostty", "--args"]).arg(format!("--working-directory={}", folder.to_string_lossy()))),
+        Terminal::WezTerm => run(Command::new("open").args(["-na", "WezTerm", "--args", "start", "--cwd"]).arg(folder)),
+        // Given a folder, Terminal, iTerm2 and Warp open a new window there.
+        _ => run(Command::new("open").args(["-a", crate::focus::app_name(terminal)]).arg(folder)),
+    }
+}
+
 fn in_terminal(terminal: Terminal, folder: &Path, cmd: &str) -> Result<Started, String> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     // Keep the window open on an interactive shell after the agent exits.

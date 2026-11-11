@@ -41,7 +41,7 @@ pub fn focus(agent: &Agent) -> Result<Focused, String> {
     Ok(Focused::App(app))
 }
 
-fn app_name(terminal: Terminal) -> &'static str {
+pub(crate) fn app_name(terminal: Terminal) -> &'static str {
     match terminal {
         Terminal::ITerm2 => "iTerm",
         Terminal::Terminal => "Terminal",

@@ -4,26 +4,28 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_git::{Base, Checkout, NewWorktreeReason, Plan, Switching};
+use ultira_git::{Base, Checkout, NewWorktreeReason, Plan, RepoStatus, Switching};
 use ultira_ide::{product_name, short_label};
 
-use crate::hub::{Hub, ProjectSort};
+use crate::hub::{Hub, ProjectFilter, ProjectSort};
 use crate::scan;
 use crate::shell::{page_body, page_header};
-use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
+use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::toast::ToastKind;
 use crate::ui::{self, TooltipText};
-
-const MAX_BRANCHES: usize = 30;
 
 /// A switch that would take untracked files along to `branch`, waiting for the user's answer.
 pub(crate) struct ConfirmSwitch {
     project: usize,
     branch: String,
     untracked: usize,
+    /// Open it in the IDE afterwards.
+    open: bool,
 }
 
 impl Hub {
@@ -46,16 +48,25 @@ impl Hub {
         })
     }
 
-    /// Gets `branch` onto disk (switch, existing worktree or new worktree) and opens it. A switch
-    /// that would carry untracked files along to the other branch asks first.
+    /// Gets `branch` onto disk (switch, existing worktree or new worktree) and opens it in the IDE.
     pub(crate) fn open_branch(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
+        self.get_branch(index, branch, true, cx);
+    }
+
+    /// Gets `branch` onto disk like [`Hub::open_branch`], without opening an IDE.
+    pub(crate) fn switch_branch(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
+        self.get_branch(index, branch, false, cx);
+    }
+
+    /// A switch that would carry untracked files along to the other branch asks first.
+    fn get_branch(&mut self, index: usize, branch: String, open: bool, cx: &mut Context<Self>) {
         let Some(status) = self.projects.get(index).and_then(|p| p.status.as_ref()) else { return };
         if let Plan::NewWorktree(NewWorktreeReason::UntrackedFiles(untracked)) = status.checkout_plan(&branch, self.switching(index)) {
-            self.confirm_switch = Some(ConfirmSwitch { project: index, branch, untracked });
+            self.confirm_switch = Some(ConfirmSwitch { project: index, branch, untracked, open });
             cx.notify();
             return;
         }
-        self.checkout_and_open(index, branch, self.switching(index), cx);
+        self.checkout(index, branch, self.switching(index), open, cx);
     }
 
     /// How far opening a branch may change the project's main checkout.
@@ -63,9 +74,13 @@ impl Hub {
         if self.main_checkout_busy(index) { Switching::Never } else { Switching::IfClean }
     }
 
-    fn checkout_and_open(&mut self, index: usize, branch: String, switching: Switching, cx: &mut Context<Self>) {
+    fn checkout(&mut self, index: usize, branch: String, switching: Switching, open: bool, cx: &mut Context<Self>) {
         let Some(project) = self.projects.get(index) else { return };
-        let Some((ide_id, _)) = project.preferred.clone() else { return };
+        let ide_id = match (open, &project.preferred) {
+            (true, None) => return,
+            (true, Some((id, _))) => Some(id.clone()),
+            (false, _) => None,
+        };
         let repo = project.path.clone();
         let catalog = self.catalog.clone();
         let busy = format!("Preparing {branch}…");
@@ -82,6 +97,7 @@ impl Hub {
                 // Described before the refresh: the reason is about the checkout as it was.
                 let result = result.map(|opened| {
                     let how = match &opened.checkout {
+                        Checkout::AlreadyThere(path) if *path != this.projects[index].path => format!("already checked out in {}", short_home(path)),
                         Checkout::AlreadyThere(_) => "already checked out".to_string(),
                         Checkout::Switched(_) => "switched".to_string(),
                         Checkout::NewWorktree(_, reason) => format!("new worktree, as {}", this.worktree_reason(index, *reason)),
@@ -92,7 +108,7 @@ impl Hub {
                 match result {
                     Ok((opened, how)) => {
                         let created = opened.created.map(|base| format!(" · new branch {}", base_note(&base))).unwrap_or_default();
-                        match this.launch_ide(&ide_id, opened.checkout.path()) {
+                        match ide_id.and_then(|ide| this.launch_ide(&ide, opened.checkout.path())) {
                             Some(Err(err)) => this.toast(ToastKind::Failed, format!("{branch}: {how}{created}. {err}"), None),
                             ide => {
                                 let opening = ide.and_then(Result::ok).map(|ide| format!(" · opening in {ide}")).unwrap_or_default();
@@ -100,7 +116,7 @@ impl Hub {
                             }
                         }
                     }
-                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't open {branch}: {err:#}"), None),
+                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't {} {branch}: {err:#}", if open { "open" } else { "check out" }), None),
                 }
             },
         );
@@ -115,7 +131,7 @@ impl Hub {
             Switching::IfClean if carry => Switching::CarryUntracked,
             switching => switching,
         };
-        self.checkout_and_open(ask.project, ask.branch, switching, cx);
+        self.checkout(ask.project, ask.branch, switching, ask.open, cx);
     }
 
     pub(crate) fn render_switch_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -212,9 +228,86 @@ impl Hub {
         );
     }
 
+    /// A project's ⋯ menu, and a project row's right-click menu: what else there is to do with
+    /// the repository besides opening it in an IDE.
+    fn project_menu(&self, index: usize, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let hub = cx.entity().downgrade();
+        let path = self.projects[index].path.clone();
+        let status = self.projects[index].status.as_ref();
+        let tracked = status.and_then(|s| s.branch.as_ref().filter(|b| s.branch_info.get(*b).is_some_and(|i| i.has_upstream && !i.upstream_gone)));
+        // An agent working in the main checkout must not have files change under it.
+        let pull = match tracked {
+            _ if self.main_checkout_busy(index) => Err("Pull (an agent works in this checkout)"),
+            Some(branch) => Ok(format!("Pull {branch} (fast-forward only)")),
+            None => Err("Pull (the branch tracks nothing on origin)"),
+        };
+        move |menu, _, _| {
+            let item = |label: SharedString, icon: IconName, run: fn(&mut Hub, PathBuf, &mut Context<Hub>)| {
+                let (hub, path) = (hub.clone(), path.clone());
+                PopupMenuItem::new(label).icon(icon).on_click(move |_, _, cx| {
+                    hub.update(cx, |this, cx| run(this, path.clone(), cx)).ok();
+                })
+            };
+            menu.item(item("Reveal in Finder".into(), IconName::FolderSearch, |_, path, cx| crate::sandbox::reveal(cx, &path)))
+                .item(item("Open in Terminal".into(), IconName::SquareTerminal, Hub::terminal_in))
+                .item(item("Copy path".into(), IconName::Copy, |this, path, cx| {
+                    crate::sandbox::copy(cx, path.display().to_string());
+                    this.toast(ToastKind::Info, format!("Copied {}", short_home(&path)), None);
+                }))
+                .separator()
+                .item(item("Fetch origin".into(), IconName::CloudDownload, |this, path, cx| this.sync_project(path, false, cx)))
+                .item(match &pull {
+                    Ok(label) => item(label.clone().into(), IconName::ArrowDownToLine, |this, path, cx| this.sync_project(path, true, cx)),
+                    Err(why) => PopupMenuItem::new(*why).icon(IconName::ArrowDownToLine).disabled(true),
+                })
+        }
+    }
+
+    /// Opens a window of the terminal from Settings › Agents in the project's folder.
+    fn terminal_in(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let id = self.config.agents.terminal.clone();
+        let terminal = ultira_agents::Terminal::from_id(&id);
+        let app = crate::agents::TERMINALS.iter().find(|(t, _)| *t == id).map_or("iTerm2", |(_, label)| label);
+        let shown = short_home(&path);
+        self.background(cx, move || crate::sandbox::open_terminal(terminal, &path), move |this, result, _| match result {
+            Ok(()) => this.toast(ToastKind::Info, format!("Opening {shown} in {app}"), None),
+            Err(err) => this.toast(ToastKind::Failed, format!("Couldn't open {app}: {err}"), None),
+        });
+    }
+
+    /// Fetches origin, or pulls (fetch, then fast-forward only), then says where the checked-out
+    /// branch stands.
+    fn sync_project(&mut self, path: PathBuf, pull: bool, cx: &mut Context<Self>) {
+        let Some(name) = self.projects.iter().find(|p| p.path == path).map(|p| p.name.clone()) else { return };
+        let busy = format!("{} {name}…", if pull { "Pulling" } else { "Fetching" });
+        self.set_message(busy.clone());
+        let catalog = self.catalog.clone();
+        self.background(
+            cx,
+            move || {
+                let result = if pull { ultira_git::pull(&path).map(Some) } else { ultira_git::fetch(&path).map(|()| None) };
+                (result.map_err(|e| format!("{e:#}")), scan::project(&catalog, &path))
+            },
+            move |this, (result, fresh), cx| {
+                this.settle_message(&busy);
+                let status = fresh.status.clone().unwrap_or_default();
+                let branch = status.branch.as_deref().unwrap_or("HEAD");
+                match result {
+                    Ok(Some(0)) => this.toast(ToastKind::Done, format!("{name}: {branch} was up to date"), None),
+                    Ok(Some(n)) => this.toast(ToastKind::Done, format!("{name}: pulled {} into {branch}", ui::count(n as usize, "commit")), None),
+                    Ok(None) => this.toast(ToastKind::Done, format!("Fetched {name} · {}", standing(&status)), None),
+                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't {} {name}: {err}", if pull { "pull" } else { "fetch" }), None),
+                }
+                this.put_project(fresh);
+                this.apply_filter(cx);
+            },
+        );
+    }
+
     pub(crate) fn open_project(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = Some(index);
         self.project_open = true;
+        self.branch_cursor = None;
         cx.notify();
     }
 
@@ -222,6 +315,8 @@ impl Hub {
         let changed = self.projects.iter().filter(|p| p.dirty_files() > 0).count();
         let on_ticket = self.context.as_ref().map(|ctx| self.projects.iter().filter(|p| p.has_branch_for(&ctx.key)).count());
         let worktrees: usize = self.projects.iter().filter_map(|p| p.status.as_ref()).map(|s| s.worktrees.len().saturating_sub(1)).sum();
+        let unpushed = self.projects.iter().filter(|p| !p.unpushed_branches().is_empty()).count();
+        let only_unpushed = self.project_filter == ProjectFilter::Unpushed;
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
 
         let sort = |id: &'static str, label: &'static str, value: ProjectSort| {
@@ -255,7 +350,16 @@ impl Hub {
             .gap_4()
             .child(ui::stat_card(IconName::FolderGit2, "Repositories", self.projects.len().to_string(), caption(if self.scanning { "scanning…".into() } else { "found locally".into() })))
             .child(ui::stat_card(IconName::FilePen, "With changes", changed.to_string(), caption("uncommitted work".into())))
-            .child(ui::stat_card(IconName::GitFork, "Worktrees", worktrees.to_string(), caption("besides main checkouts".into())))
+            .child(ui::stat_card(IconName::GitFork, "Worktrees", worktrees.to_string(), caption("extra checkouts".into())))
+            .child(
+                ui::stat_card(IconName::CloudUpload, "Unpushed", unpushed.to_string(), caption(if only_unpushed { "only these shown".into() } else { "repos ahead of origin".into() }))
+                    .id("stat-unpushed")
+                    .cursor_pointer()
+                    .when(only_unpushed, |el| el.border_color(theme::tint(theme::accent(), 0.6)))
+                    .hover(|el| el.bg(c(theme::HOVER)))
+                    .tooltip_text(if only_unpushed { "Show all projects" } else { "Show only projects with commits no remote has: ahead of their upstream, or never pushed" })
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_project_filter(if only_unpushed { ProjectFilter::All } else { ProjectFilter::Unpushed }, cx))),
+            )
             .child(ui::stat_card(
                 IconName::Crosshair,
                 "On your ticket",
@@ -266,7 +370,7 @@ impl Hub {
         let table = ui::card()
             .flex_1()
             .min_h(px(320.))
-            .child(ui::card_header("All projects", format!("{} shown", self.visible.len())))
+            .child(ui::card_header(if only_unpushed { "With unpushed commits" } else { "All projects" }, format!("{} shown", self.visible.len())))
             .child(
                 h_flex()
                     .px_5()
@@ -274,13 +378,18 @@ impl Hub {
                     .gap_4()
                     .child(ui::th("Project").flex_1())
                     .child(ui::th("Branch").w(px(220.)))
-                    .child(ui::th("Changes").w(px(90.)))
+                    .child(ui::th("Changes").w(px(170.)))
                     .child(ui::th("Opens in").w(px(150.)))
                     .child(ui::th("Last used").w(px(90.)).text_right()),
             )
             .when(self.visible.is_empty() && !self.projects.is_empty(), |el| {
                 let query = self.project_search.read(cx).value().trim().to_string();
-                el.child(ui::no_matches(format!("No project matches “{query}” by name, path or branch."), self.clear_search_button("projects-clear-search", cx)))
+                if query.is_empty() {
+                    let all = ui::outline_button("projects-show-all", Some(IconName::X), "Show all").on_click(cx.listener(|this, _, _, cx| this.set_project_filter(ProjectFilter::All, cx)));
+                    el.child(ui::no_matches("Every commit is on origin: no project has unpushed work.", all))
+                } else {
+                    el.child(ui::no_matches(format!("No project matches “{query}” by name, path or branch."), self.clear_search_button("projects-clear-search", cx)))
+                }
             })
             .child(
                 div().flex_1().min_h_0().child(
@@ -309,6 +418,8 @@ impl Hub {
         let working_on = self.context.as_ref().filter(|c| project.has_branch_for(&c.key)).map(|c| c.key.clone());
         let ide = project.used_by.first().or(project.preferred.as_ref().map(|p| &p.0)).cloned();
         let dirty = project.dirty_files();
+        let unpushed = project.unpushed_branches();
+        let (ahead, behind) = project.status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
         ui::table_row(("project", index), self.selected == Some(index))
             .h(px(60.))
             .on_click(cx.listener(move |this, _, _, cx| this.open_project(index, cx)))
@@ -347,9 +458,30 @@ impl Hub {
                     .text_color(c(TEXT_MUTED))
                     .child(Icon::new(IconName::GitBranch).xsmall())
                     .child(div().truncate().child(branch))
+                    .when(ahead > 0 || behind > 0, |el| {
+                        el.child(
+                            h_flex()
+                                .id(("sync", index))
+                                .flex_shrink_0()
+                                .gap_1()
+                                .text_size(px(13.))
+                                .when(ahead > 0, |el| el.child(div().text_color(c(AMBER)).child(format!("↑{ahead}"))))
+                                .when(behind > 0, |el| el.child(div().text_color(c(BLUE)).child(format!("↓{behind}"))))
+                                .tooltip_text(sync_note(ahead, behind)),
+                        )
+                    })
                     .when_some(ticket, |el, key| el.child(ui::pill(key, theme::accent()).text_size(px(12.)))),
             )
-            .child(h_flex().w(px(90.)).child(if dirty > 0 { ui::pill(if dirty == 1 { "1 file".to_string() } else { format!("{dirty} files") }, AMBER).into_any_element() } else { ui::faint("clean").into_any_element() }))
+            .child(
+                h_flex()
+                    .w(px(170.))
+                    .gap_1()
+                    .child(if dirty > 0 { ui::pill(ui::count(dirty, "file"), AMBER).into_any_element() } else { ui::faint("clean").into_any_element() })
+                    .when(!unpushed.is_empty(), |el| {
+                        let tip = format!("Commits no remote has, on {}", unpushed.join(", "));
+                        el.child(div().id(("unpushed", index)).flex_shrink_0().child(ui::pill("unpushed", VIOLET)).tooltip_text(tip))
+                    }),
+            )
             .child(
                 h_flex().w(px(150.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match &ide {
                     Some(id) => el.child(ide_badge(Some(id), project.used_by.is_empty()).size(px(22.)).text_size(px(10.)).rounded(px(6.))).child(product_name(id).to_string()),
@@ -364,6 +496,7 @@ impl Hub {
                     .text_color(c(TEXT_FAINT))
                     .child(project.last_used.map(crate::tickets::ago_time).unwrap_or_else(|| "—".into())),
             )
+            .context_menu(self.project_menu(index, cx))
     }
 
     pub(crate) fn render_project_page(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -388,6 +521,7 @@ impl Hub {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide_id, path.clone(), cx))),
             );
         }
+        let header = header.child(Button::new("project-menu").ghost().icon(IconName::Ellipsis).tooltip("Finder, Terminal, fetch, pull").dropdown_menu_with_anchor(Anchor::TopRight, self.project_menu(index, cx)));
         let header = h_flex()
             .flex_shrink_0()
             .pl_5()
@@ -414,60 +548,7 @@ impl Hub {
                 if s.reason.is_empty() { button } else { button.tooltip_text(s.reason.clone()) }
             })));
 
-        let branches = ui::card()
-            .flex_shrink_0()
-            .child(ui::card_header("Branches", format!("{} local", status.branches.len())))
-            .child(
-                h_flex()
-                    .px_5()
-                    .pb_2()
-                    .gap_4()
-                    .child(ui::th("Branch").flex_1())
-                    .child(ui::th("State").w(px(300.)))
-                    .child(div().w(px(100.))),
-            )
-            .children(status.branches.iter().take(MAX_BRANCHES).enumerate().map(|(i, branch)| {
-                let current = status.branch.as_deref() == Some(branch);
-                let worktree = status.worktree_for(branch).filter(|w| !w.is_main).is_some();
-                let is_default = status.default_branch.as_deref() == Some(branch);
-                let pr = self.pr_for_branch(index, branch);
-                let ahead = self.to_push(index, branch);
-                let open_tip = self.branch_place(index, branch).1;
-                let b = branch.clone();
-                ui::table_row(("branch", i), false)
-                    .min_h(px(48.))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(Icon::new(if current { IconName::CircleDot } else { IconName::GitBranch }).small().text_color(if current { c(GREEN) } else { c(TEXT_FAINT) }))
-                            .child(div().truncate().text_size(px(14.)).when(current, |d| d.font_semibold()).child(branch.clone()))
-                            .when_some(ultira_git::issue_key(branch), |el, key| el.child(ui::pill(key, theme::accent()).text_size(px(12.)))),
-                    )
-                    .child(
-                        h_flex()
-                            .w(px(300.))
-                            .gap_1()
-                            .when(current, |el| el.child(ui::pill("current", GREEN)))
-                            .when(is_default, |el| el.child(ui::pill("default", TEXT_MUTED)))
-                            .when(worktree, |el| el.child(ui::pill("worktree", BLUE)))
-                            .when(current && status.is_dirty(), |el| el.child(ui::pill(format!("{} changed", status.dirty_files), AMBER)))
-                            .children(pr.map(|pr| crate::details::pr_pill(("branch-pr", i), pr)))
-                            .when(ahead > 0, |el| el.child(ui::pill(format!("{ahead} to push"), AMBER))),
-                    )
-                    .child(
-                        h_flex()
-                            .w(px(100.))
-                            .justify_end()
-                            .when(!is_default, |el| el.child(self.branch_actions("branch", i, index, branch, cx)))
-                            .child(
-                                ui::ghost_icon(("open-branch", i), IconName::FolderOpen)
-                                    .tooltip_text(open_tip)
-                                    .on_click(cx.listener(move |this, _, _, cx| this.open_branch(index, b.clone(), cx))),
-                            ),
-                    )
-            }));
+        let branches = self.render_branches(index, &status, cx);
 
         let worktrees = (status.worktrees.len() > 1).then(|| {
             ui::card()
@@ -477,28 +558,10 @@ impl Hub {
                     let path = wt.path.clone();
                     let ide = project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default();
                     let verdict = self.worktree_verdict(index, wt);
-                    let armed = self.confirm_remove.as_ref().filter(|a| a.path == wt.path);
                     let remove_path = wt.path.clone();
                     let suggest = verdict.as_ref().is_some_and(|v| v.cleanable);
-                    let removal = self.removals.get(&wt.path);
-                    let removing = matches!(removal, Some(crate::cleanup::Removal::Running));
-                    let refused = match removal {
-                        Some(crate::cleanup::Removal::Failed(err)) => Some(err.clone()),
-                        Some(crate::cleanup::Removal::AgentBusy) => self.busy_agent_in(&wt.path).map(crate::cleanup::busy_refusal),
-                        _ => None,
-                    };
                     let agent = self.agent_in_worktree(&wt.path);
-                    // Armed: who'd lose their folder, and whether the branch goes too.
-                    let warning = armed.and(agent).map(|a| {
-                        format!("{} {} here (“{}”); removing the worktree takes its folder away", a.tool.name(), crate::cleanup::agent_doing(a), a.title())
-                    });
-                    let offer_delete = armed.is_some() && self.branch_done(index, wt);
-                    let delete_branch = armed.is_some_and(|a| a.delete_branch);
-                    let remove_label = match (&wt.branch, delete_branch) {
-                        (None, _) => "Remove worktree",
-                        (Some(_), true) => "Remove worktree + delete branch",
-                        (Some(_), false) => "Remove worktree, keep branch",
-                    };
+                    let place = if wt.is_main { format!("primary · {}", short_home(&wt.path)) } else { short_path(&wt.path, &project.path) };
                     ui::table_row(("wt", i), false)
                         .min_h(px(48.))
                         .child(Icon::new(IconName::FolderGit2).small().text_color(c(TEXT_FAINT)))
@@ -506,64 +569,35 @@ impl Hub {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_size(px(14.)).truncate().child(wt.branch.clone().unwrap_or_else(|| "detached".into())))
-                                .child(ui::faint(short_path(&wt.path, &project.path)).truncate())
-                                .when_some(warning, |el, text| el.child(div().pt_0p5().text_size(px(13.)).text_color(c(AMBER)).child(text)))
-                                .when_some(refused, |el, err| el.child(div().pt_0p5().text_size(px(13.)).text_color(c(RED)).child(err))),
+                                .child(div().text_size(px(14.)).truncate().child(crate::cleanup::worktree_name(wt)))
+                                .child(ui::faint(place).truncate())
+                                .children(self.removal_notes(wt)),
                         )
-                        .when(wt.is_main, |el| el.child(ui::pill("main", TEXT_MUTED)))
-                        .when_some(verdict.filter(|_| armed.is_none()), |el, v| el.child(ui::pill(v.label, v.hex)))
-                        .when(armed.is_none(), |el| {
-                            el.child(
-                                ui::ghost_icon(("open-wt", i), IconName::FolderOpen)
-                                    .tooltip_text("Open worktree")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx))),
-                            )
-                        })
-                        .when(removing, |el| {
-                            el.child(
-                                h_flex()
-                                    .gap_2()
-                                    .px_2()
-                                    .text_size(px(13.))
-                                    .text_color(c(TEXT_MUTED))
-                                    .child(gpui_kit::component::spinner::Spinner::new().color(c(TEXT_MUTED)))
-                                    .child("Removing…"),
-                            )
-                        })
-                        .when(offer_delete, |el| {
-                            el.child(
-                                h_flex()
-                                    .id(("delete-branch-wt", i))
-                                    .flex_shrink_0()
-                                    .gap_2()
-                                    .px_2()
-                                    .cursor_pointer()
-                                    .text_size(px(13.))
-                                    .child(ui::checkbox(delete_branch))
-                                    .child("Delete branch")
-                                    .tooltip_text("Merged, or its remote branch is gone. Git deletes it only if it's fully merged, so no commit gets lost.")
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_delete_branch(cx))),
-                            )
-                        })
-                        .when(!wt.is_main && !removing, |el| {
-                            el.child(if armed.is_some() {
-                                ui::accent_button(("confirm-remove-wt", i), Some(IconName::Trash), remove_label)
-                                    .h(px(28.))
-                                    .text_size(px(13.))
-                                    .tooltip_text("Removes the worktree folder; git refuses if it has changes. Esc cancels.")
-                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), cx)))
-                            } else {
-                                let tip = match agent {
-                                    Some(a) => format!("{} {} in this worktree", a.tool.name(), crate::cleanup::agent_doing(a)),
-                                    None if suggest => "Done here — remove this worktree".into(),
-                                    None => "Remove this worktree (git refuses if it has changes)".into(),
-                                };
-                                ui::ghost_icon(("remove-wt", i), IconName::Trash)
-                                    .when(suggest, |el| el.text_color(c(GREEN)))
-                                    .tooltip_text(tip)
-                                    .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), cx)))
-                            })
+                        .map(|el| match self.removal_controls("wt", i, index, wt, cx) {
+                            Some(controls) => el.child(controls),
+                            None => el
+                                .when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
+                                .child(if wt.missing {
+                                    ui::ghost_icon(("open-wt", i), IconName::FolderOpen).opacity(0.35).cursor_default().tooltip_text("Its folder was deleted; nothing to open")
+                                } else {
+                                    let tip = if ide.is_empty() { "Open worktree".to_string() } else { format!("Open this worktree in {}", product_name(&ide)) };
+                                    ui::ghost_icon(("open-wt", i), IconName::FolderOpen)
+                                        .tooltip_text(tip)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx)))
+                                })
+                                .when(!wt.is_main, |el| {
+                                    let tip = match agent {
+                                        Some(a) => format!("{} {} in this worktree", a.tool.name(), crate::cleanup::agent_doing(a)),
+                                        None if suggest => "Done here — remove this worktree".into(),
+                                        None => "Remove this worktree (git refuses if it has changes)".into(),
+                                    };
+                                    el.child(
+                                        ui::ghost_icon(("remove-wt", i), IconName::Trash)
+                                            .when(suggest, |el| el.text_color(c(GREEN)))
+                                            .tooltip_text(tip)
+                                            .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), cx))),
+                                    )
+                                }),
                         })
                 }))
         });
@@ -599,7 +633,7 @@ impl Hub {
             }
         };
         // Same plan as the button's action, so the card never promises something else.
-        let (place, tip) = self.branch_place(index, &branch);
+        let (place, tip) = self.branch_place(index, &branch, true);
         Some(
             ui::card()
                 .flex_shrink_0()
@@ -657,17 +691,39 @@ pub(crate) fn base_note(base: &Base) -> String {
     }
 }
 
-/// `./sub/dir` inside the repo, `~/…` inside home, absolute otherwise.
+/// "1 commit to push · 2 commits on origin not pulled yet".
+fn sync_parts(ahead: u32, behind: u32) -> String {
+    let mut parts = Vec::new();
+    if ahead > 0 {
+        parts.push(format!("{} to push", ui::count(ahead as usize, "commit")));
+    }
+    if behind > 0 {
+        parts.push(format!("{} on origin not pulled yet", ui::count(behind as usize, "commit")));
+    }
+    parts.join(" · ")
+}
+
+/// A project row's ↑↓ arrows, said in full.
+fn sync_note(ahead: u32, behind: u32) -> String {
+    format!("{}, as of the last fetch", sync_parts(ahead, behind))
+}
+
+/// "main is 2 commits behind": where the checked-out branch stands after a fetch.
+fn standing(status: &RepoStatus) -> String {
+    let Some(branch) = status.branch.as_deref() else { return "HEAD is detached".into() };
+    match status.branch_info.get(branch) {
+        Some(info) if info.upstream_gone => format!("{branch}'s remote branch is gone"),
+        Some(info) if !info.has_upstream => format!("{branch} isn't pushed"),
+        _ if status.ahead == 0 && status.behind == 0 => format!("{branch} is up to date"),
+        _ => format!("{branch}: {}", sync_parts(status.ahead, status.behind)),
+    }
+}
+
+/// `./sub/dir` inside the repo, `~/…` otherwise.
 fn short_path(path: &Path, repo: &Path) -> String {
-    if path == repo {
-        return ".".into();
-    }
-    if let Ok(rel) = path.strip_prefix(repo) {
-        return format!("./{}", rel.display());
-    }
-    match dirs::home_dir().and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf)) {
-        Some(rel) => format!("~/{}", rel.display()),
-        None => path.display().to_string(),
+    match path.strip_prefix(repo) {
+        Ok(rel) => format!("./{}", rel.display()),
+        Err(_) => short_home(path),
     }
 }
 
@@ -701,6 +757,21 @@ pub(crate) fn ide_badge(ide_id: Option<&String>, suggested: bool) -> Div {
         base.bg(color).text_color(gpui_kit::white())
     };
     tile.child(short_label(id).to_string())
+}
+
+/// A row's "open in the IDE" button: the IDE's own icon, which can't pass for Finder.
+pub(crate) fn ide_button(id: impl Into<ElementId>, ide_id: &str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(30.))
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|el| el.bg(c(theme::HOVER)))
+        .child(ide_badge(Some(&ide_id.to_string()), false).size(px(18.)).text_size(px(9.)).rounded(px(4.)))
 }
 
 /// The project's own icon (from `.idea/`), otherwise its initials on a tinted tile.

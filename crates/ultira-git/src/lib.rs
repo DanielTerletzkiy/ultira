@@ -25,6 +25,8 @@ pub struct Worktree {
     pub dirty_files: usize,
     /// Its folder was deleted by hand; git still lists it (as "prunable") until it's removed.
     pub missing: bool,
+    /// Where a detached HEAD is: its tag (`v3.14.0`) or short commit, as a name to show.
+    pub detached_at: Option<String>,
 }
 
 /// What git knows about a local branch, for spotting finished work.
@@ -98,6 +100,14 @@ impl RepoStatus {
             None => return Plan::Switch,
         };
         Plan::NewWorktree(reason)
+    }
+
+    /// Whether `branch` has commits no remote has, as of the last fetch: it's ahead of its
+    /// upstream, or it was never pushed and has commits the default branch lacks. Without a
+    /// remote there is nowhere to push to.
+    pub fn has_unpushed(&self, branch: &str) -> bool {
+        let Some(info) = self.branch_info.get(branch).filter(|_| self.remote_url.is_some()) else { return false };
+        if info.has_upstream { info.ahead > 0 } else { !info.merged && self.default_branch.as_deref() != Some(branch) }
     }
 
     /// The worktree `branch` is checked out in. One whose folder was deleted by hand holds
@@ -337,6 +347,11 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
     for wt in status.worktrees.iter_mut().filter(|w| !w.is_main && !w.missing) {
         wt.dirty_files = git(&wt.path, &["status", "--porcelain", "--untracked-files=normal"]).map(|s| s.lines().count()).unwrap_or(0);
     }
+    for at in status.worktrees.iter_mut().filter_map(|w| w.detached_at.as_mut()) {
+        if let Ok(tag) = git(repo, &["describe", "--tags", "--exact-match", at.as_str()]) {
+            *at = tag.trim().to_string();
+        }
+    }
     Ok(status)
 }
 
@@ -380,12 +395,18 @@ fn default_branch(repo: &Path) -> Option<String> {
 pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
     let mut list = Vec::new();
     let mut current: Option<Worktree> = None;
+    let mut head = String::new();
     for line in git(repo, &["worktree", "list", "--porcelain"])?.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
             list.extend(current.take());
-            current = Some(Worktree { path: PathBuf::from(path), branch: None, is_main: list.is_empty(), dirty_files: 0, missing: false });
+            current = Some(Worktree { path: PathBuf::from(path), branch: None, is_main: list.is_empty(), dirty_files: 0, missing: false, detached_at: None });
         } else if let Some(wt) = current.as_mut() {
-            if let Some(branch) = line.strip_prefix("branch ") {
+            if let Some(sha) = line.strip_prefix("HEAD ") {
+                head = sha.chars().take(7).collect();
+            } else if line == "detached" {
+                // [`status`] looks for a tag there.
+                wt.detached_at = Some(head.clone());
+            } else if let Some(branch) = line.strip_prefix("branch ") {
                 wt.branch = Some(branch.trim_start_matches("refs/heads/").to_string());
             } else if line == "prunable" || line.starts_with("prunable ") {
                 // Also check the disk: git calls it prunable only once its gitdir pointer is gone.
@@ -598,15 +619,15 @@ pub fn exclude(repo: &Path, pattern: &str) -> Result<()> {
 }
 
 /// Removes a linked worktree. Git refuses when it has changes, so nothing unsaved is lost.
-/// With `delete_branch`, also deletes its branch if fully merged ([`delete_merged`]); returns
+/// With `and_branch`, also deletes its branch if fully merged ([`delete_branch`]); returns
 /// whether the branch was deleted.
-pub fn remove_worktree(repo: &Path, path: &Path, delete_branch: bool) -> Result<bool> {
+pub fn remove_worktree(repo: &Path, path: &Path, and_branch: bool) -> Result<bool> {
     let wt = worktrees(repo)?.into_iter().find(|w| w.path == path && !w.is_main).context("not a linked worktree of this repository")?;
     let branch = wt.branch;
     // Folder already deleted: nothing left to lose, only git's bookkeeping to drop.
     if wt.missing && !path.exists() {
         git(repo, &["worktree", "remove", &path.to_string_lossy()])?;
-        return Ok(delete_branch && branch.is_some_and(|b| delete_merged(repo, &b)));
+        return Ok(and_branch && branch.is_some_and(|b| delete_branch(repo, &b).is_ok()));
     }
     // Our own checks, independent of the user's status config: git's own check honours
     // `status.showUntrackedFiles=no` and would delete untracked files, and it always deletes
@@ -627,17 +648,63 @@ pub fn remove_worktree(repo: &Path, path: &Path, delete_branch: bool) -> Result<
     }
     // No --force: git's own check stays a second guard against changes made in the meantime.
     git(repo, &["worktree", "remove", &path.to_string_lossy()])?;
-    Ok(delete_branch && branch.is_some_and(|b| delete_merged(repo, &b)))
+    Ok(and_branch && branch.is_some_and(|b| delete_branch(repo, &b).is_ok()))
 }
 
-/// Deletes `branch` when the default branch (local or `origin`'s) or HEAD has all its commits.
-/// `git branch -d` alone compares with HEAD once the upstream is gone, so the same merged
-/// branch would go or stay depending on what the main checkout happens to be on.
-fn delete_merged(repo: &Path, branch: &str) -> bool {
+/// A branch [`delete_branch`] deleted, with what it takes to bring it back as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedBranch {
+    pub name: String,
+    /// The commit it pointed at.
+    pub tip: String,
+    /// Its `remote` and `merge` settings, so a restored branch tracks what it tracked.
+    upstream: Option<(String, String)>,
+}
+
+/// Deletes `branch` only when the default branch (local or `origin`'s) or HEAD has all its
+/// commits, so no commit gets lost. `git branch -d` alone compares with HEAD once the upstream is
+/// gone, so the same merged branch would go or stay depending on what the main checkout is on.
+/// Git itself refuses a branch that is checked out somewhere.
+pub fn delete_branch(repo: &Path, branch: &str) -> Result<DeletedBranch> {
     let default = default_branch(repo);
-    let bases = ["HEAD".to_string()].into_iter().chain(default.iter().flat_map(|d| [d.clone(), format!("origin/{d}")]));
-    let merged = bases.into_iter().any(|base| git(repo, &["merge-base", "--is-ancestor", branch, &base]).is_ok());
-    merged && git(repo, &["branch", "-D", branch]).is_ok()
+    if default.as_deref() == Some(branch) {
+        bail!("{branch} is the default branch");
+    }
+    let mut bases = ["HEAD".to_string()].into_iter().chain(default.iter().flat_map(|d| [d.clone(), format!("origin/{d}")]));
+    if !bases.any(|base| git(repo, &["merge-base", "--is-ancestor", branch, &base]).is_ok()) {
+        bail!("it has commits that aren't in {}", default.as_deref().unwrap_or("HEAD"));
+    }
+    let tip = git(repo, &["rev-parse", &format!("refs/heads/{branch}")])?.trim().to_string();
+    let config = |key: &str| git(repo, &["config", "--get", &format!("branch.{branch}.{key}")]).ok().map(|v| v.trim().to_string());
+    let upstream = config("remote").zip(config("merge"));
+    git(repo, &["branch", "-D", branch])?;
+    Ok(DeletedBranch { name: branch.to_string(), tip, upstream })
+}
+
+/// Brings back a branch [`delete_branch`] deleted, at its commit and tracking what it tracked.
+pub fn restore_branch(repo: &Path, deleted: &DeletedBranch) -> Result<()> {
+    git(repo, &["branch", &deleted.name, &deleted.tip])?;
+    if let Some((remote, merge)) = &deleted.upstream {
+        git(repo, &["config", &format!("branch.{}.remote", deleted.name), remote])?;
+        git(repo, &["config", &format!("branch.{}.merge", deleted.name), merge])?;
+    }
+    Ok(())
+}
+
+/// Fetches `origin` and forgets its deleted branches, so behind counts and "gone" branches are
+/// current.
+pub fn fetch(repo: &Path) -> Result<()> {
+    git_within(repo, &["fetch", "--quiet", "--prune", "origin"], Duration::from_secs(30))
+}
+
+/// Fetches, then fast-forwards the main checkout's branch to its upstream: never a merge commit
+/// or a rebase, and git refuses rather than touch local changes. Returns how many commits came in.
+pub fn pull(repo: &Path) -> Result<u32> {
+    fetch(repo)?;
+    let before = git(repo, &["rev-parse", "HEAD"])?;
+    git(repo, &["merge", "--ff-only", "--quiet", "@{upstream}"])?;
+    let count = git(repo, &["rev-list", "--count", &format!("{}..HEAD", before.trim())])?;
+    Ok(count.trim().parse().unwrap_or(0))
 }
 
 /// The upstream (`origin/x`) of a local branch, if it tracks one.
@@ -1059,6 +1126,76 @@ mod tests {
         assert!(remove_worktree(&repo, &wt, true).unwrap(), "merged into main, though HEAD lacks it");
         assert!(!remove_worktree(&repo, &unmerged, true).unwrap(), "unmerged commits keep their branch");
         assert!(status(&repo).unwrap().branches.contains(&"ABC-9".to_string()));
+    }
+
+    #[test]
+    fn deleting_a_branch_never_loses_commits_and_can_be_undone() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["switch", "-q", "-c", "ABC-1"]);
+        commit(&repo, "landed");
+        push(&repo, "ABC-1").unwrap();
+        sh(&repo, &["switch", "-q", "-c", "ABC-2"]);
+        commit(&repo, "unmerged");
+        sh(&repo, &["switch", "-q", "main"]);
+        sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "merge", "ABC-1"]);
+        // The remote branch is deleted on merge.
+        sh(&repo, &["push", "-q", "origin", "--delete", "ABC-1"]);
+        sh(&repo, &["fetch", "-q", "--prune", "origin"]);
+        assert!(status(&repo).unwrap().branch_info["ABC-1"].upstream_gone);
+
+        let err = delete_branch(&repo, "ABC-2").unwrap_err().to_string();
+        assert!(err.contains("aren't in main"), "{err}");
+        assert!(delete_branch(&repo, "main").is_err(), "never the default branch");
+        let tip = git(&repo, &["rev-parse", "ABC-1"]).unwrap();
+        let deleted = delete_branch(&repo, "ABC-1").unwrap();
+        assert!(!status(&repo).unwrap().branches.contains(&"ABC-1".to_string()));
+        restore_branch(&repo, &deleted).unwrap();
+        assert_eq!(git(&repo, &["rev-parse", "ABC-1"]).unwrap(), tip);
+        assert!(status(&repo).unwrap().branch_info["ABC-1"].upstream_gone, "tracks what it tracked");
+        let wt = agent_worktree(&repo, "ABC-3", None).unwrap().checkout.path().to_path_buf();
+        assert!(delete_branch(&repo, "ABC-3").is_err(), "checked out in {}", wt.display());
+    }
+
+    #[test]
+    fn unpushed_work_detached_names_fetch_and_fast_forward_pull() {
+        let (tmp, repo) = fixture();
+        assert!(!status(&repo).unwrap().has_unpushed("main"), "no remote, nowhere to push");
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["clone", "-q", "--bare", repo.to_str().unwrap(), origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["fetch", "-q", "origin"]);
+        sh(&repo, &["branch", "-q", "--set-upstream-to", "origin/main"]);
+        sh(&repo, &["branch", "-q", "fresh"]);
+        sh(&repo, &["switch", "-q", "-c", "local-work"]);
+        commit(&repo, "mine");
+        sh(&repo, &["switch", "-q", "main"]);
+        let st = status(&repo).unwrap();
+        assert!(st.has_unpushed("local-work") && !st.has_unpushed("fresh") && !st.has_unpushed("main"));
+
+        sh(&repo, &["tag", "v1.0"]);
+        sh(&repo, &["worktree", "add", "-q", "--detach", repo.with_file_name("release").to_str().unwrap(), "v1.0"]);
+        sh(&repo, &["worktree", "add", "-q", "--detach", repo.with_file_name("spike").to_str().unwrap(), "local-work"]);
+        let at = |name: &str| status(&repo).unwrap().worktrees.into_iter().find(|w| w.path.ends_with(name)).unwrap().detached_at;
+        assert_eq!(at("release").as_deref(), Some("v1.0"));
+        assert_eq!(at("spike").map(|s| s.len()), Some(7), "short commit without a tag");
+        assert_eq!(at("app"), None);
+
+        let other = tmp.path().join("other");
+        sh(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        commit(&other, "theirs 1");
+        commit(&other, "theirs 2");
+        sh(&other, &["push", "-q", "origin", "main"]);
+        fetch(&repo).unwrap();
+        assert_eq!(status(&repo).unwrap().behind, 2);
+        assert_eq!(pull(&repo).unwrap(), 2);
+        assert_eq!(pull(&repo).unwrap(), 0, "up to date");
+        commit(&repo, "ours");
+        commit(&other, "theirs 3");
+        sh(&other, &["push", "-q", "origin", "main"]);
+        assert!(pull(&repo).is_err(), "diverged: no merge commit");
     }
 
     #[test]

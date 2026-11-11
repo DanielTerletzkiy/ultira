@@ -300,7 +300,7 @@ impl Hub {
         };
         let ide = self.catalog.ide(&self.projects.get(project)?.preferred.as_ref()?.0)?;
         // Opening a branch may switch the checkout: said up front, like a branch row does.
-        let place = branch.map(|b| format!(" · {}", self.branch_place(project, &b).0)).unwrap_or_default();
+        let place = branch.map(|b| format!(" · {}", self.branch_place(project, &b, true).0)).unwrap_or_default();
         Some(format!("Open {what}in {}{place}", ide.name))
     }
 
@@ -484,7 +484,7 @@ impl Hub {
                         hex: VIOLET,
                         title: b.clone(),
                         // Where it is, or what opening it does ("switches from main"), as on its row.
-                        detail: format!("{} · {}", p.name, self.branch_place(i, b).0),
+                        detail: format!("{} · {}", p.name, self.branch_place(i, b, true).0),
                         keys: None,
                         target: Target::Branch(i, b.clone()),
                     })

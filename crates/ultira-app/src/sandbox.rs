@@ -1,7 +1,7 @@
 //! Sandboxed test runs (dev builds with the `screenshot` feature and `ULTIRA_SANDBOX=<dir>`, see
-//! scripts/sandbox): whatever would reach outside the app — IDE windows, browser tabs, system
-//! notifications, terminals and agents, Claude Code's config, the clipboard — is appended to
-//! `<dir>/actions.log` instead of happening. Outside a sandbox every helper does the real thing.
+//! scripts/sandbox): whatever would reach outside the app — IDE windows, browser tabs, Finder,
+//! system notifications, terminals and agents, Claude Code's config, the clipboard — is appended
+//! to `<dir>/actions.log` instead of happening. Outside a sandbox every helper does the real thing.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,21 @@ pub(crate) fn focus_agent(agent: &Agent) -> Result<Focused, String> {
         return Ok(Focused::Tab);
     }
     ultira_agents::focus(agent)
+}
+
+/// Shows `path` selected in a Finder window.
+pub(crate) fn reveal(cx: &App, path: &Path) {
+    if !intercept("finder", &path.display().to_string()) {
+        cx.reveal_path(path);
+    }
+}
+
+/// Opens a new window of the terminal from Settings in `folder`.
+pub(crate) fn open_terminal(terminal: Terminal, folder: &Path) -> Result<(), String> {
+    if intercept("terminal", &format!("{terminal:?} in {}", folder.display())) {
+        return Ok(());
+    }
+    ultira_agents::open_terminal(terminal, folder)
 }
 
 /// Continues an ended session in a new terminal window.

@@ -33,6 +33,7 @@ actions!(
         Next,
         Prev,
         OpenSelected,
+        SwitchBranch,
         PinTicket,
         OpenInBrowser,
         StartAgent,
@@ -66,6 +67,8 @@ struct Shortcut {
 }
 
 const LISTS: &[&str] = &["home", "tickets", "pulls", "projects", "agents"];
+/// Pages with a row cursor: the lists, and a project's branches.
+const ROWS: &[&str] = &["home", "tickets", "pulls", "projects", "project", "agents"];
 /// Lists with a filter box of their own.
 const FILTERED: &[&str] = &["tickets", "pulls", "projects"];
 
@@ -98,11 +101,12 @@ fn table() -> Vec<Shortcut> {
         // macOS delivers the produced character (Shift+/ on US, Shift+ß on German) as `?`.
         s!("?", "?", ToggleShortcuts, Scope::Anywhere, "Show these shortcuts"),
         s!("/", "/", FocusPageSearch, Scope::Pages(FILTERED), "Filter this list"),
-        s!("j", "J", Next, Scope::Pages(LISTS), "Next row"),
-        s!("down", "↓", Next, Scope::Pages(LISTS), "Next row"),
-        s!("k", "K", Prev, Scope::Pages(LISTS), "Previous row"),
-        s!("up", "↑", Prev, Scope::Pages(LISTS), "Previous row"),
+        s!("j", "J", Next, Scope::Pages(ROWS), "Next row"),
+        s!("down", "↓", Next, Scope::Pages(ROWS), "Next row"),
+        s!("k", "K", Prev, Scope::Pages(ROWS), "Previous row"),
+        s!("up", "↑", Prev, Scope::Pages(ROWS), "Previous row"),
         s!("enter", "⏎", OpenSelected, Scope::Pages(LISTS), "Open the selected row"),
+        s!("enter", "⏎", SwitchBranch, Scope::Pages(&["project"]), "Switch to the selected branch (no IDE)"),
         s!("o", "O", OpenInIde, Scope::Pages(&["projects", "project"]), "Open in the preferred IDE"),
         s!("1", "1", TabReview, Scope::Pages(&["pulls"]), "Waiting for your review"),
         s!("2", "2", TabMine, Scope::Pages(&["pulls"]), "Opened by you"),
@@ -158,7 +162,7 @@ impl Hub {
         // closes, give focus back to the page — its fields are gone with it.
         // The status menu restores focus itself when it closes, so it only counts for `Modal`.
         self.settle_status_menu(window, cx);
-        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some() || self.confirm_switch.is_some();
+        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.pr_dialog.is_some() || self.confirm_switch.is_some() || self.cleanup.open;
         if self.dialog_was_open && !dialog_open {
             window.focus(&self.focus, cx);
         }
@@ -217,6 +221,7 @@ impl Hub {
             .on_action(cx.listener(|this, _: &Next, _, cx| this.move_cursor(1, cx)))
             .on_action(cx.listener(|this, _: &Prev, _, cx| this.move_cursor(-1, cx)))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_cursor(cx)))
+            .on_action(cx.listener(|this, _: &SwitchBranch, _, cx| this.switch_to_cursor(cx)))
             .on_action(cx.listener(|this, _: &PinTicket, _, cx| {
                 let target = if this.view == View::Home {
                     this.home_cursor().cloned()
@@ -309,6 +314,8 @@ impl Hub {
             self.confirm_switch = None;
         } else if self.confirm_remove.is_some() {
             self.confirm_remove = None;
+        } else if self.cleanup.open {
+            self.cleanup.open = false;
         } else if let Some(input) = typed_in {
             self.clear_search(&input, window, cx);
         } else if !self.focus.is_focused(window) {
@@ -368,6 +375,7 @@ impl Hub {
                     self.selected_issue = Some(keys[i].clone());
                 }
             }
+            View::Projects if self.project_open => self.move_branch_cursor(by),
             View::Projects => {
                 let at = self.selected.and_then(|s| self.visible.iter().position(|v| *v == s));
                 if let Some(i) = step(at, self.visible.len()) {
@@ -498,7 +506,7 @@ pub(crate) fn palette_actions(page: &str) -> Vec<(&'static str, String, Box<dyn 
     for s in table() {
         let action = s.binding.action();
         let kind = action.as_any();
-        if kind.is::<SearchEverything>() || kind.is::<Dismiss>() || kind.is::<Next>() || kind.is::<Prev>() || kind.is::<OpenSelected>() {
+        if kind.is::<SearchEverything>() || kind.is::<Dismiss>() || kind.is::<Next>() || kind.is::<Prev>() || kind.is::<OpenSelected>() || kind.is::<SwitchBranch>() {
             continue;
         }
         if let Scope::Pages(pages) = s.scope

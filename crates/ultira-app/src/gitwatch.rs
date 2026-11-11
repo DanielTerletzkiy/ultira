@@ -84,13 +84,18 @@ impl Hub {
             move || paths.iter().map(|p| scan::project(&catalog, p)).collect::<Vec<_>>(),
             |this, fresh, cx| {
                 for project in fresh {
-                    if let Some(slot) = this.projects.iter_mut().find(|p| p.path == project.path) {
-                        *slot = project;
-                    }
+                    this.put_project(project);
                 }
                 this.apply_filter(cx);
             },
         );
+    }
+
+    /// Puts a freshly scanned project in place of its old self.
+    pub(crate) fn put_project(&mut self, project: scan::Project) {
+        if let Some(slot) = self.projects.iter_mut().find(|p| p.path == project.path) {
+            *slot = project;
+        }
     }
 }
 

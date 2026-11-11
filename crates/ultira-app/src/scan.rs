@@ -36,6 +36,12 @@ impl Project {
         self.status.as_ref().map_or(0, |s| s.dirty_files)
     }
 
+    /// Branches with commits no remote has (see [`RepoStatus::has_unpushed`]).
+    pub fn unpushed_branches(&self) -> Vec<&str> {
+        let Some(status) = self.status.as_ref() else { return Vec::new() };
+        status.branches.iter().map(String::as_str).filter(|b| status.has_unpushed(b)).collect()
+    }
+
     pub fn has_branch_for(&self, issue_key: &str) -> bool {
         self.status.as_ref().is_some_and(|s| s.branches.iter().any(|b| ultira_git::branch_mentions(b, issue_key)))
     }

@@ -108,8 +108,9 @@ impl Hub {
             .children(rows.into_iter().enumerate().map(|(n, (project, branch))| {
                 let p = &self.projects[project];
                 let name = p.name.clone();
-                let (place, tip) = self.branch_place(project, &branch);
+                let (place, tip) = self.branch_place(project, &branch, true);
                 let ahead = self.to_push(project, &branch);
+                let ide = p.preferred.as_ref().map(|i| i.0.clone());
                 let open_branch = branch.clone();
                 side_row(("local-branch", n))
                     .child(ui::icon_tile(IconName::GitBranch, theme::accent(), 30.))
@@ -122,11 +123,13 @@ impl Hub {
                     )
                     .children(self.pr_for_branch(project, &branch).map(|pr| pr_pill(SharedString::from(format!("local-pr-{n}")), pr)))
                     .child(self.branch_actions("local", n, project, &branch, cx))
-                    .child(
-                        ui::ghost_icon(("open-local", n), IconName::FolderOpen)
-                            .tooltip_text(tip)
-                            .on_click(cx.listener(move |this, _, _, cx| this.open_branch(project, open_branch.clone(), cx))),
-                    )
+                    .when_some(ide, |el, ide| {
+                        el.child(
+                            crate::projects::ide_button(("open-local", n), &ide)
+                                .tooltip_text(tip)
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_branch(project, open_branch.clone(), cx))),
+                        )
+                    })
             }))
             .into_any_element()
     }
@@ -137,10 +140,12 @@ impl Hub {
         info.filter(|i| i.has_upstream && !i.upstream_gone).map_or(0, |i| i.ahead)
     }
 
-    /// Push while commits wait for it, and Create PR unless an open, draft or merged one exists.
+    /// Push while commits wait for it, and Create PR unless an open, draft or merged one exists
+    /// or the branch is merged or its remote branch gone.
     pub(crate) fn branch_actions(&self, id: &str, n: usize, project: usize, branch: &str, cx: &mut Context<Self>) -> Div {
         let ahead = self.to_push(project, branch);
-        let creatable = self.pr_for_branch(project, branch).is_none_or(|pr| pr.state == PrState::Declined);
+        let gone = self.projects[project].status.as_ref().and_then(|s| s.branch_info.get(branch)).is_some_and(|i| i.upstream_gone);
+        let creatable = !gone && !self.branch_finished(project, branch) && self.pr_for_branch(project, branch).is_none_or(|pr| pr.state == PrState::Declined);
         let (push_branch, pr_branch) = (branch.to_string(), branch.to_string());
         h_flex()
             .when(ahead > 0, |el| {
@@ -165,26 +170,30 @@ impl Hub {
             })
     }
 
-    /// Where `branch` lives in the project, and what the open button will do about it.
-    pub(crate) fn branch_place(&self, project: usize, branch: &str) -> (String, String) {
+    /// Where `branch` lives in the project, and what opening it (`open`: in the IDE) or switching
+    /// to it will do about it.
+    pub(crate) fn branch_place(&self, project: usize, branch: &str, open: bool) -> (String, String) {
         let p = &self.projects[project];
         let ide = p.preferred.as_ref().map_or("your IDE", |(id, _)| ultira_ide::product_name(id));
+        let in_ide = if open { format!(", in {ide}") } else { String::new() };
         let Some(status) = p.status.as_ref() else { return ("".into(), format!("Open in {ide}")) };
         let current = status.branch.clone().unwrap_or_else(|| "a detached HEAD".into());
         let agents = self.main_checkout_agents(project);
         let (place, tip) = match status.checkout_plan(branch, self.switching(project)) {
-            Plan::Current => ("checked out".into(), format!("Open {} in {ide}", p.name)),
+            Plan::Current => ("checked out".into(), if open { format!("Open {} in {ide}", p.name) } else { format!("{branch} is checked out") }),
             Plan::InWorktree(path) => {
                 let place = match self.agent_in_worktree(&path) {
                     Some(a) => format!("{} works on it in a worktree", a.tool.name()),
                     None if path.components().any(|c| c.as_os_str() == ".claude") => "in a Claude Code worktree".into(),
                     None => "in a worktree".into(),
                 };
-                let tip = format!("Opens the worktree in {ide}\n{}\nRemove it to switch {} to {branch}", crate::projects::short_home(&path), p.name);
+                let what = if open { format!("Opens the worktree in {ide}") } else { "Checked out in a worktree".to_string() };
+                let tip = format!("{what}\n{}\nRemove it to switch {} to {branch}", crate::projects::short_home(&path), p.name);
                 (place, tip)
             }
             Plan::Switch => {
-                let (place, tip) = (format!("switches from {current}"), format!("Switch {} from {current} to {branch} and open it in {ide}", p.name));
+                let and_open = if open { format!(" and open it in {ide}") } else { String::new() };
+                let (place, tip) = (format!("switches from {current}"), format!("Switch {} from {current} to {branch}{and_open}", p.name));
                 // Any agent left in the main checkout is idle (a busy one keeps it as it is).
                 match agents.first() {
                     Some(a) => (format!("{place}, where {} is idle", a.tool.name()), format!("{tip}\n{} is idle there and will continue on {branch}", a.tool.name())),
@@ -194,13 +203,13 @@ impl Hub {
             Plan::NewWorktree(reason @ NewWorktreeReason::UntrackedFiles(n)) => (
                 format!("asks first: {} on {current}", ui::count(n, "untracked file")),
                 format!(
-                    "{}, which a switch would take along to {branch}\nAsks whether to switch anyway or open {branch} in a new worktree, in {ide}",
+                    "{}, which a switch would take along to {branch}\nAsks whether to switch anyway or open {branch} in a new worktree{in_ide}",
                     self.worktree_reason(project, reason)
                 ),
             ),
             Plan::NewWorktree(reason) => (
                 "opens in a new worktree".into(),
-                format!("{}, so {branch} opens in a new worktree next to it, in {ide}", self.worktree_reason(project, reason)),
+                format!("{}, so {branch} opens in a new worktree next to it{in_ide}", self.worktree_reason(project, reason)),
             ),
         };
         if status.branches.iter().any(|b| b == branch) {

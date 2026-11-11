@@ -2,6 +2,7 @@ mod adf_view;
 mod agent_dialog;
 mod agents;
 mod avatars;
+mod branches;
 mod brief;
 mod cleanup;
 mod details;

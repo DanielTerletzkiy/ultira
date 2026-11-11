@@ -35,6 +35,14 @@ pub enum ProjectSort {
     Name,
 }
 
+/// Which projects the list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectFilter {
+    All,
+    /// Those with commits no remote has.
+    Unpushed,
+}
+
 /// Ticket list order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TicketSort {
@@ -71,6 +79,9 @@ pub struct Hub {
     pub(crate) scanning: bool,
     pub(crate) project_search: Entity<InputState>,
     pub(crate) project_sort: ProjectSort,
+    pub(crate) project_filter: ProjectFilter,
+    /// Keyboard cursor in the open project's branch list (the branch's name).
+    pub(crate) branch_cursor: Option<String>,
 
     // Jira
     pub(crate) jira: Option<Arc<Jira>>,
@@ -159,6 +170,7 @@ pub struct Hub {
     pub(crate) agents_page: crate::agents::AgentsPage,
     /// Worktree whose Remove button was clicked once (asks to confirm).
     pub(crate) confirm_remove: Option<crate::cleanup::Armed>,
+    pub(crate) cleanup: crate::cleanup::CleanupSheet,
     /// A switch that would take untracked files along, waiting for an answer.
     pub(crate) confirm_switch: Option<crate::projects::ConfirmSwitch>,
     /// Worktree removals running or refused, by path.
@@ -224,6 +236,8 @@ impl Hub {
             scanning: false,
             project_search,
             project_sort: ProjectSort::LastUsed,
+            project_filter: ProjectFilter::All,
+            branch_cursor: None,
             jira: None,
             me: None,
             query: IssueQuery::Assigned,
@@ -282,6 +296,7 @@ impl Hub {
             agent_tracking: Default::default(),
             agents_page: Default::default(),
             confirm_remove: None,
+            cleanup: Default::default(),
             confirm_switch: None,
             removals: Default::default(),
             dirty_repos: Default::default(),
@@ -405,6 +420,7 @@ impl Hub {
             .projects
             .iter()
             .enumerate()
+            .filter(|(_, p)| self.project_filter == ProjectFilter::All || !p.unpushed_branches().is_empty())
             .filter(|(_, p)| {
                 q.is_empty()
                     || p.name.to_lowercase().contains(&q)
@@ -433,6 +449,11 @@ impl Hub {
 
     pub(crate) fn set_project_sort(&mut self, sort: ProjectSort, cx: &mut Context<Self>) {
         self.project_sort = sort;
+        self.apply_filter(cx);
+    }
+
+    pub(crate) fn set_project_filter(&mut self, filter: ProjectFilter, cx: &mut Context<Self>) {
+        self.project_filter = filter;
         self.apply_filter(cx);
     }
 

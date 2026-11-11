@@ -886,12 +886,15 @@ impl Hub {
         Some(ui::card().flex_shrink_0().child(ui::card_header("Left behind", "Dismissed sessions whose work isn't committed or pushed yet")).children(rows).into_any_element())
     }
 
-    /// "3 finished worktrees can be cleaned up" → opens the first project that has one.
+    /// "3 finished worktrees can be cleaned up" → the cleanup sheet, which lists them.
     fn cleanup_hint(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cleanable = self.cleanable_worktrees();
-        let (first, _) = cleanable.first().cloned()?;
+        if cleanable.is_empty() {
+            return None;
+        }
         let projects: std::collections::BTreeSet<usize> = cleanable.iter().map(|(p, _)| *p).collect();
         let n = cleanable.len();
+        let skipped = self.skipped_worktrees().len();
         Some(
             h_flex()
                 .id("cleanup-hint")
@@ -904,18 +907,19 @@ impl Hub {
                 .cursor_pointer()
                 .bg(c(crate::theme::SURFACE))
                 .hover(|el| el.bg(c(crate::theme::HOVER)))
-                .tooltip_text("Merged, remote branch deleted, or untouched for 30 days — and no changes left")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_view(View::Projects, cx);
-                    this.open_project(first, cx);
+                .tooltip_text("Merged, remote branch deleted, folder deleted or untouched for 30 days — and nothing uncommitted. Click to see them.")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.cleanup.open = true;
+                    cx.notify();
                 }))
                 .child(gpui_kit::component::Icon::new(IconName::Trash).size(px(14.)).text_color(c(GREEN)))
-                .child(div().flex_1().text_size(px(13.)).child(format!(
-                    "{n} finished worktree{} in {} project{} can be cleaned up",
-                    if n == 1 { "" } else { "s" },
-                    projects.len(),
-                    if projects.len() == 1 { "" } else { "s" }
-                )))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .text_size(px(13.))
+                        .child(format!("{} in {} can be cleaned up", ui::count(n, "finished worktree"), ui::count(projects.len(), "project")))
+                        .when(skipped > 0, |el| el.child(div().text_color(c(TEXT_FAINT)).child(format!("{skipped} more skipped: an agent is inside")))),
+                )
                 .into_any_element(),
         )
     }
@@ -1131,7 +1135,7 @@ mod tests {
 
     #[test]
     fn worktrees_inside_the_main_checkout_are_not_part_of_it() {
-        let wt = |path: &str, is_main| ultira_git::Worktree { path: PathBuf::from(path), branch: None, is_main, dirty_files: 0, missing: false };
+        let wt = |path: &str, is_main| ultira_git::Worktree { path: PathBuf::from(path), branch: None, is_main, dirty_files: 0, missing: false, detached_at: None };
         let worktrees = [wt("/p/app", true), wt("/p/app/.claude/worktrees/x", false), wt("/p/app.worktrees/y", false)];
         let main = Path::new("/p/app");
         assert!(in_main_checkout(Path::new("/p/app"), main, &worktrees));
