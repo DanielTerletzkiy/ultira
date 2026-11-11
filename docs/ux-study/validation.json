@@ -1,0 +1,2069 @@
+{
+ "study": "Ultira UX study, validation round",
+ "branch": "ux-study",
+ "build": "Sandbox binary built 2026-11-11 17:51 (after WP1-WP11 and their review fixes, before ab9c1ab)",
+ "caveats": [
+  "Baseline t-dev (6 interactions) and t-keys (14) were crippled by machine overload, so their baseline scores (5 and 5) are low-confidence; their before/after deltas are not reliable.",
+  "Re-test v-agents (66 interactions) and v-hub (72) had shorter sessions than their baselines (125 and 105) and the other re-testers (140-300).",
+  "Same six personas and missions as the baseline; testers knew nothing of the fixes. Fix checks were run separately by checkers who did.",
+  "Neither the re-test nor the fix checks saw the branch-review fixes in ab9c1ab."
+ ],
+ "summary": {
+  "baseline_mean": 5.33,
+  "retest_mean": 6.83,
+  "baseline_mean_high_confidence": 5.5,
+  "retest_mean_same_four": 6.88,
+  "approved_findings": 60,
+  "checks_fixed": 57,
+  "checks_partial": 3,
+  "checks_not_fixed": 0,
+  "reopened_by_retest": [
+   "F22",
+   "F41",
+   "F45",
+   "F60"
+  ],
+  "findings_with_regressions": [
+   "F14",
+   "F26",
+   "F29",
+   "F39",
+   "F40",
+   "F27"
+  ],
+  "new_findings_by_class": {
+   "regression": 16,
+   "still-open": 7,
+   "new": 43
+  },
+  "new_findings_total": 66
+ },
+ "testers": [
+  {
+   "persona": "v-onboard",
+   "label": "Newcomer",
+   "score": 7,
+   "baseline_score": 6,
+   "baseline_interactions": 150,
+   "interactions": 155,
+   "summary": "Ultira shows what it is for quickly. A 4-step setup checklist on Home got Jira and Bitbucket connected in about 3 minutes. After that, Home answered \"what should I work on, what's waiting on me, how are my PRs and agents\" on one screen, and the Branch > Push > PR > Merge tracker for the pinned ticket is the best part. Trust problems hold it back. The confirmation toast for an irreversible merge lets clicks fall through, and with bad Jira credentials Home says \"Nothing open is assigned to you\". The PR comments I saw were stale. After a merge the ticket is left in the wrong status. Mentions in comments are plain text only. I'd keep it in the dock, but I would double-check merges and empty states in Bitbucket and Jira for a while.",
+   "likes": [
+    "Home's first-run 'Set up Ultira · 1 of 4 done' checklist has a Connect button for each step and already lists running Claude agents before anything is connected. It's clear what to do first (shots/0001.png).",
+    "The Jira credential error is specific and useful: 'Jira rejected the credentials (401). Check email and API token.' The sidebar dot turns red too (shots/0075.png). A nonexistent scan folder gets '~/work isn't a folder on this Mac' (shots/0072.png).",
+    "The 'Working on' card with Branch > Push > PR > Merge progress, plus the next-step button (Create branch, Push, Mark ready for review), makes a ticket's path from start to merge obvious (shots/0050.png, 0103.png).",
+    "Create branch is smart. It names the branch from the ticket and branches from a freshly fetched origin/main, saying 'local main is 2 behind'. It opens a new worktree when the main checkout has uncommitted work, offers to move the ticket to In Progress, and shows an Undo toast (shots/0055.png, 0102.png, 0103.png). git confirmed exactly what it said.",
+    "Push and draft PR creation from Home worked, and git status matched afterwards (shots/0048.png, 0050.png).",
+    "The 'Needs you' sidebar on every page (agents waiting, reviews, blocked PRs) gives a constant attention list. Its hover tooltips explain who asks for what (shots/0104.png).",
+    "PR rows give a lot of information at a glance: 'Blocked: changes requested by Maria · 1 task open', build status, reviewers. The filter chips (Ready to merge, Build failing, Hide drafts) and the Review grouping (Needs you / Waiting on author / You approved) are useful (shots/0106.png).",
+    "Start agent from a ticket launches Claude Code in the ticket's worktree with a sensible prompt ('propose a plan before changing anything'). Agent states (Needs you, Stalled, Idle, Done) show the pending command and any uncommitted or unpushed work (shots/0059.png, 0113.png).",
+    "Removing a worktree uses a two-step inline confirm, and git showed only that worktree and its gone branch were removed (shots/0083.png, 0084.png).",
+    "Keyboard support is good: Cmd-1..5, Cmd-K palette, J/K, W to pin, M to merge, and a clear '?' shortcut sheet (shots/0125.png). Cmd-K finds tickets, branches, PRs and agents by key (shots/0109.png)."
+   ],
+   "top_wishes": [
+    "Make destructive confirmations reliable and explicit. Merging should use a real modal (or an inline confirm on the button) with the merge strategy and a 'close source branch' option, not a toast that clicks fall through.",
+    "Never show 'nothing assigned to you' or zero counts when a source is failing. Show the error on Home and in each list, with a 'Fix in Settings' button, and keep showing the last known data marked as stale.",
+    "Close the loop after a merge: offer to move the ticket to Done, delete the local branch or worktree, and unpin it. Also let me reply to PR comments, request changes, and see the diff inside Ultira."
+   ]
+  },
+  {
+   "persona": "v-dev",
+   "label": "Ticket-driven developer",
+   "score": 7,
+   "baseline_score": 5,
+   "baseline_interactions": 6,
+   "interactions": 150,
+   "summary": "Ultira makes the ticket → branch → pull request loop much faster than switching between Jira, Bitbucket and a terminal. From a ticket I could pin it, create a branch from fresh origin, open GoLand, change the Jira status, push, open a pull request with reviewers filled in, merge, and start a Claude agent with the ticket as context, all in one or two clicks each. Home and the sidebar are a good \"what needs me\" dashboard, and they changed in a useful way as teammates acted. Trust slips at the edges. An empty branch gets pushed and then fails with a raw HTTP 400, the same branch is labelled \"merged\" and offered for deletion, @mentions in comments are plain text that notify nobody, and the vague-memory search only finds exact words in titles.",
+   "likes": [
+    "The ticket page has everything in one place: description, Jira status dropdown with hints for each transition (\"Ready for QA\", \"Changes needed\"), local and server branches, linked pull requests and agents. The \"Work on this\" pin then follows the ticket through Branch / Push / PR / Merge on Home (shots 0094, 0124).",
+    "Creating a branch from a ticket is excellent. It suggested a ticket-prefixed name, based it on freshly fetched origin/main (not my stale local main, which was 6 behind), checked it out and opened GoLand in one click (0080-0082, git verified).",
+    "\"Check out\" on a PR I was reviewing made a separate worktree and opened WebStorm there, so my own checkout stayed untouched. On a PR whose branch was already checked out, it just opened the IDE on the existing folder (0058, 0065).",
+    "The Create pull request dialog fills in the title and a Jira link, adds the default reviewers, offers Draft, and handles push and create together (0036-0040, 0134).",
+    "Destructive git actions are careful. Cleaning up worktrees shows why each one qualifies, asks a second time before deleting the branch, and reports exactly what it removed. \"Delete merged branch\" says Undo will bring it back (0113-0115, 0098).",
+    "Strong keyboard support: Cmd-1..5, Cmd-K, j/k, Enter, Space, w to pin, single-letter PR actions (c/a/m/o/y), and a clear '?' cheat sheet for each page (0087, 0088, 0091).",
+    "Undo toasts and confirmation toasts after changing status, pinning, commenting and merging (0091, 0094, 0130).",
+    "Pull request rows show why they are blocked (changes requested by Maria, 1 task open, build failing). Quick filters and the \"Needs you\" grouping work like a better Bitbucket dashboard (0104, 0135).",
+    "Start agent dialog: choose the repo (reusing the checked-out ticket branch), Claude app or iTerm, and an editable first message that points to a ticket brief, with no leftover files in git status (0137, 0138).",
+    "Activity feed and macOS notifications for new tickets, mentions, failing builds and finished agent sessions. Clicking a build-failed item goes straight to the PR details (0117, 0118)."
+   ],
+   "top_wishes": [
+    "Make Create pull request safe and clear: check commits ahead of the target before pushing, explain an empty branch in plain words instead of a raw HTTP 400, and don't count an empty branch as \"pushed\" or \"merged\".",
+    "Real @mentions (autocomplete that turns into a Jira mention) and auto-linked ticket keys and PR references in comments and descriptions, so leaving a comment for a teammate actually reaches them.",
+    "Fuzzy, word-order-independent search over ticket text (descriptions and comments too), so \"something about webhooks retrying\" finds PAY-311 on the first try. Also more actions on my own PRs: mark ready, reply, re-run a build, offer to move the ticket after a merge."
+   ],
+   "caveat": "Baseline score is low-confidence: t-dev managed only 6 interactions on an overloaded machine."
+  },
+  {
+   "persona": "v-review",
+   "label": "Tech lead / reviewer",
+   "score": 6.5,
+   "baseline_score": 5,
+   "baseline_interactions": 115,
+   "interactions": 140,
+   "summary": "For a reviewer, Ultira's PR hub works well. The four stat cards, the \"Needs you / Waiting on author / You approved\" grouping and the one-line row status (\"Blocked: changes requested by Maria · 1 task open\") show what to review and why my own PRs are stuck, faster than Bitbucket's own dashboard. Approve, check out a PR into a worktree and merge with confirmation all worked, and so did the keyboard shortcuts. I could not run a full review day from it, though: there is no request changes, comment or diff view, and every real review action sends me to Bitbucket. I also caught the comment list missing the newest comment, and a PR left my queue without any notice. Notifications came at about the right rate and were never spammy.",
+   "likes": [
+    "The PR list groups rows into NEEDS YOU / WAITING ON AUTHOR / YOU APPROVED and shows a plain-English blocking reason on each row (e.g. 'Blocked: changes requested by Maria · 1 task open', 'Blocked: build failed'). That answers 'why is this blocked' without opening anything (0048, 0055).",
+    "Quick filter chips with live counts (Ready to merge, Blocked, Changes requested, Build failing, Open tasks, Hide drafts) plus Updated / Waiting longest / Priority sorts make triage fast. The stat cards double as filters and have helpful tooltips (0074).",
+    "Keyboard support is very good: j/k, Enter/Space preview, a approve, o open in Bitbucket, c check out, y copy branch, m merge, f cycles filters, / filters the list, 1/2 switch lists, ? shows a shortcut sheet (0083). All the ones I tried worked.",
+    "'Check out' fetched the branch, created a clean worktree (infra-ansible.worktrees/OPS-88-postgres-16) and opened VS Code. My main checkout stayed untouched, which I verified with git worktree list.",
+    "Merge asks for confirmation first, and the context menu explains why merge is disabled ('Merge (blocked: 2 tasks open)', 'Merge (waiting for review)') (0069, 0028).",
+    "Rate limiting is handled honestly. A yellow banner explained the Bitbucket 429, the app kept showing the last data, the failed approve got a clear red toast, and it recovered by itself (0064, 0066).",
+    "Notifications came at sensible moments: a new review request, changes requested on my PR, a failed build on my PR, a mention, a new ticket, agents needing input. About 9 across a 20-minute session, none duplicated. Each one also lands in Home > Activity with unread dots.",
+    "Jira ticket ↔ PR cross-links work well: the ticket shows PR status, builds and approvals inline, and moving a ticket to QA or posting a comment is one step with a clear toast (0042, 0080).",
+    "Settings explain the Bitbucket polling limits in plain language (the 5-minute 'waiting for my review' scan and the API budget) (0038)."
+   ],
+   "top_wishes": [
+    "Let me review in the app: Request changes, Unapprove, Decline, comment and reply to PR comments, and resolve tasks, ideally with at least a file list or diff summary. Today Approve is the only review verdict available.",
+    "Make the PR detail trustworthy and live: always show the newest comments (especially the one that came with 'changes requested'), refresh details when a notification for that PR arrives, and let me open a specific comment in Bitbucket.",
+    "Tell me when items leave my review queue (merged, declined, review request removed) and keep a short 'recently closed' section or make closed PRs searchable, so a PR never just disappears."
+   ]
+  },
+  {
+   "persona": "v-keys",
+   "label": "Keyboard power user",
+   "score": 6.5,
+   "baseline_score": 5,
+   "baseline_interactions": 14,
+   "interactions": 300,
+   "summary": "Ultira has better keyboard support than most hubs of this kind. It has cmd-1..5 to switch areas, a context-aware \"?\" shortcuts sheet on every page, j/k/Enter in lists, cmd-[ and cmd-] for back and forward, and a cmd-K palette that searches tickets, PRs, projects, branches and agents. On PRs a single key approves (a), checks out (c), copies the branch (y), opens Bitbucket (o) or merges (m). The keyboard model breaks down in dialogs and side panels. I could not confirm a merge, start an agent or create a branch without the mouse. Focus disappears or escapes modals, the comment box takes focus off-screen and only accepts one line, and the palette knows almost no actions (status, push, watch). As a keyboard user I would keep using it, but I would hit the mouse several times a day.",
+   "likes": [
+    "The '?' shortcuts sheet changes with the page (Home, Tickets, ticket detail, PRs, Projects, project detail, Agents) and separates 'On this page' from 'Everywhere', so shortcuts are easy to discover. The footer keyboard icon has the tooltip 'Keyboard shortcuts (?)' (shots/0200.png, 0208.png, 0213.png).",
+    "cmd-1..5 for the five areas, cmd-K search, cmd-R refresh, cmd-, for Settings, and cmd-[ / cmd-] back and forward all worked the first time, as I expected from other Mac apps (0151/0152).",
+    "Esc behaves consistently: it clears a filter, leaves a field, closes an overlay, and goes back from a detail page to its list with the selection kept (0196).",
+    "The PR list single-key verbs (a approve, c check out to a worktree and open the IDE, y copy branch, o open in Bitbucket, Space preview, f cycle quick filters, 1/2/3 switch views) make reviewing very fast. The sbx log confirmed the clipboard, browser and WebStorm side effects.",
+    "Merge with m asks first instead of merging right away (0189). Status changes and comments show clear toasts ('PAY-318 moved to QA', 'Comment added to OPS-91', 'Merged #216 …') (0198, 0229, 0193).",
+    "Status menu: s opens a transition menu labelled by intent ('Request review', 'Ready for QA'), and arrows plus Enter work inside it (0197 -> 0198).",
+    "The palette footer teaches the modifiers: 'Enter Open project / cmd-Enter Open branch in GoLand' (0221). '/' filters every list and Enter in a filter jumps to the results.",
+    "On project detail, Enter on a branch that is already in a worktree explains itself ('master: already checked out in ~/Projects/infra-ansible.worktrees/master') instead of failing silently (0210).",
+    "Creating a branch from a ticket put me on PAY-330-refund-api-… in payments-api from origin/main without touching my other worktrees (verified with git).",
+    "Home updates as things happen: the merged PR, the QA status, the new ticket PAY-330 and the review counts all changed during the session without manual work."
+   ],
+   "top_wishes": [
+    "Make every dialog keyboard-complete: focus the first meaningful field when a dialog opens, trap focus inside it, let Enter or cmd-Enter run the primary button, and allow arrows in project pickers. This covers Merge confirm, Start agent, Create branch and Clean up worktrees.",
+    "Make the cmd-K palette an action launcher for the current item (Linear/Raycast style): 'Change status…', 'Comment', 'Start agent', 'Create branch', 'Push', 'Open in IDE', 'Approve', 'Go to Watching/Reported'.",
+    "A single, visible focus model: a clear focus ring everywhere, keyboard scrolling of the page and the preview pane, and j/k that can move between sections on Home and project detail (e.g. Tab or [ / ] to jump between panels)."
+   ],
+   "caveat": "Baseline score is low-confidence: t-keys managed only 14 interactions on an overloaded machine."
+  },
+  {
+   "persona": "v-agents",
+   "label": "AI agent orchestrator",
+   "score": 7,
+   "baseline_score": 6,
+   "baseline_interactions": 125,
+   "interactions": 66,
+   "summary": "I'm Sam, an AI-agent orchestrator. Ultira gives a good read-only overview of a fleet of Claude Code agents. Status badges, the ticket and worktree for each agent, uncommitted and unpushed work, and starting a new agent from a Jira ticket all work well. Starting agents in both the Claude app and iTerm worked, and they appeared and changed state live. Cleaning up a merged worktree was safe and honest. The MCP hookup was one click. The weak spot is the actual orchestration. Agents that finished a turn and asked 'Shall I go ahead?' were labelled Idle and the notification said 'finished', so they were missing from Need you. I could not approve a pending command or reply from Ultira; every action jumps out to another app. 'Stalled' gives no reason and no remedy. Dismissing an agent makes it disappear for good. I would keep it open all day as the dashboard, but I don't yet feel fully in control of the fleet.",
+   "likes": [
+    "The agent list sorts by urgency (Needs you > Stalled > Working > Idle), each row carries ticket, repo, worktree and branch, and the header gives a clear summary such as '2 needs you · 1 stalled · 2 idle'.",
+    "Inline 'Show changes' lists uncommitted files and unpushed commits per agent, which is what I need to judge what a finished agent left behind.",
+    "Start agent from a ticket does the whole chore: worktree, branch from the fresh origin/main, a ticket brief file, the Jira transition with Undo, and a choice of Claude app or iTerm.",
+    "Guard against two agents in one checkout: it offers a -2 branch or 'Go to agent'.",
+    "Removing a worktree warns when an agent is inside and reports exactly what was removed. My repositories matched what the app said.",
+    "Cmd-K finds agents, tickets, PRs and branches together, and number shortcuts (cmd-1..5) plus j/k work.",
+    "Copy resume command gives a toast and puts the right `claude --resume` command on the clipboard."
+   ],
+   "top_wishes": [
+    "Approve or deny an agent's pending tool permission, or send a quick reply, right from the row or the notification.",
+    "Treat 'waiting for your reply or plan approval' as Need you, not Idle, and fix the 'Claude finished' notification wording.",
+    "Explain Stalled (reason, last tool call) and offer Interrupt and Restart/Resume.",
+    "A peek at each agent's recent activity, plus run time and cost.",
+    "A single cross-repo Worktrees view with bulk cleanup that also ends orphaned agent sessions."
+   ],
+   "caveat": "Shorter re-test session (66 interactions vs 125 in the baseline)."
+  },
+  {
+   "persona": "v-hub",
+   "label": "Multi-repo hub user & design critic",
+   "score": 7,
+   "baseline_score": 5,
+   "baseline_interactions": 105,
+   "interactions": 72,
+   "summary": "As a multi-repo user, I found Ultira's project launcher and git dashboard trustworthy and pleasant to use. Every git operation I ran did exactly what its toast said, and I confirmed each one with git: fast-forward pull, push, worktree removal (it deletes the branch only when merged), 'Delete merged branch' with a real Undo that even restored the upstream, the finished-worktrees cleanup that kept a branch with unpushed commits, and hide/unhide. The command palette searches projects, PRs and branches, and ⌘↵ opens the project in its own IDE. The project detail page (Open with, Agents, Branches, Worktrees) is the strongest screen. The weak spots: no list-level overview (branch counts, stale branches, leftover worktrees, 'behind'); the keyboard-selected row is almost invisible; clicking 'switch' on a dirty repo silently created a new worktree folder and didn't open it; tooltips and toasts overlap other UI; hiding and unhiding a project counts as using it. Visually the app is consistent and calm, but page templates drift: stat cards differ per page, the Settings header always says 'Settings', and the Projects sidebar wastes space on the global 'Needs you' list.",
+   "likes": [
+    "Every git action was correct and verified on disk: pull main fast-forward (toast 'pulled 2 commits into main'), push, worktree remove + delete merged branch, remove worktree but keep branch (for unpushed commits and the default branch).",
+    "Undo on branch delete really restores the branch, including its upstream tracking ('[origin/OPS-94-registry-tls: gone]' came back).",
+    "Inline two-step confirmation for removing a worktree, with a sensible pre-checked 'Delete branch' option only when the branch is merged; for 'main' the button reads 'Remove worktree, keep branch'.",
+    "Finished-worktrees dialog explains why each item qualifies ('untouched 63d') and why others are skipped ('Claude is idle inside').",
+    "Stat cards on Projects work as toggle filters, and the filter state is remembered when coming back from a project.",
+    "The command palette finds projects, PRs and branches ('chore/storybook-8 design-system · switches from main'), and its footer names the right IDE per project (⌘↵ Open in WebStorm / VS Code).",
+    "Tooltips on chips are precise and helpful ('Commits no remote has, on chore/storybook-8'; 'git deletes it only if all its commits are in master. Undo brings it back.').",
+    "Per-project 'Default: last used / pin an IDE' control with a clear toast ('web-shop opens in WebStorm from now on').",
+    "Folder validation in Settings is clear ('~/nope isn't a folder on this Mac'); Hidden list with one-click unhide and Undo toast.",
+    "The accent colour applies everywhere at once; overall calm, readable dark UI with consistent chip semantics (current/default/worktree/merged/gone/local only)."
+   ],
+   "top_wishes": [
+    "Add Worktrees, Branches and Behind columns (or chips) and a 'Needs cleanup' stat card to the Projects list, so I can find repos with many or stale branches and leftover worktrees without opening each one.",
+    "Ask before turning a branch switch into a new worktree (offer: Stash & switch / New worktree / Cancel), and when a worktree is created, open it in the IDE as the tooltip promises.",
+    "Make the keyboard-selected row clearly visible (accent bar or focus ring), and let Enter in the filter open the single or first match.",
+    "Add 'Open in…' with the IDE list to the row context menu and the palette (for example ⌥↵), so I can open a project in a different IDE once without changing its default.",
+    "Add bulk actions across repos: Fetch all, Pull all (fast-forward), and Clean up merged branches in all projects."
+   ],
+   "caveat": "Shorter re-test session (72 interactions vs 105 in the baseline)."
+  }
+ ],
+ "checks": [
+  {
+   "id": "F08",
+   "wp": "WP1",
+   "status": "fixed",
+   "note": "Create PR from OPS-91's branch after viewing PAY-311 prefilled OPS-91's title, summary and Jira link only; a GitHub branch with no ticket got its branch name and no Jira link.",
+   "evidence": [
+    "c-1/0074",
+    "c-1/0076"
+   ]
+  },
+  {
+   "id": "F09",
+   "wp": "WP1",
+   "status": "fixed",
+   "note": "OPS-91's PR panel never showed PAY-311's #217; PAY-330 showed 'Looking for pull requests…' then None; PAY-318 showed #216 and PAY-311 #217 without visiting the PR page first.",
+   "evidence": [
+    "scratchpad/co3.png",
+    "c-1/0077",
+    "scratchpad/cp318.png"
+   ]
+  },
+  {
+   "id": "F34",
+   "wp": "WP1",
+   "status": "fixed",
+   "note": "feature/PAY-311-retry-webhooks shows '#217 draft' and '↑1' and offers Push, not Create PR; PAY-318 shows '#216 open'.",
+   "evidence": [
+    "c-1/0035",
+    "c-1/0067"
+   ]
+  },
+  {
+   "id": "F28",
+   "wp": "WP1",
+   "status": "fixed",
+   "note": "With SHOP-151 pinned, web-shop's Branch chip shows SHOP-142 (HEAD) with a separate 'working on' dot.",
+   "evidence": [
+    "scratchpad/proj151.png"
+   ]
+  },
+  {
+   "id": "F58",
+   "wp": "WP1",
+   "status": "fixed",
+   "note": "The PR page's third tab reads 'Ticket: SHOP-151' when pinned; with nothing pinned it no longer follows the last-viewed ticket (open in WP1's review, now works).",
+   "evidence": [
+    "scratchpad/pr151.png",
+    "scratchpad/small.png"
+   ]
+  },
+  {
+   "id": "F37",
+   "wp": "WP1",
+   "status": "fixed",
+   "note": "Pinned PAY-311 (draft, build failing): Home card says 'Draft · 0/2 approved · build failing · 1 to push', primary button 'Fix build', sidebar 'Next up: fix build'.",
+   "evidence": [
+    "scratchpad/home311.png"
+   ]
+  },
+  {
+   "id": "F12",
+   "wp": "WP2",
+   "status": "fixed",
+   "note": "Cmd-K opens a palette; a query typed there doesn't filter any list afterwards.",
+   "evidence": [
+    "scratchpad/sc.png",
+    "c-1/0035"
+   ]
+  },
+  {
+   "id": "F46",
+   "wp": "WP2",
+   "status": "fixed",
+   "note": "First Esc clears the filter and keeps focus, second Esc leaves it; j then moves the row cursor.",
+   "evidence": [
+    "c-1/0032",
+    "c-1/0033",
+    "c-1/0034"
+   ]
+  },
+  {
+   "id": "F17",
+   "wp": "WP2",
+   "status": "fixed",
+   "note": "Cmd-2 / the Tickets icon / Cmd-4 from a detail page open the list, not the old detail page. Back was not tested.",
+   "evidence": [
+    "scratchpad/sa.png",
+    "scratchpad/sb.png",
+    "c-1/0073"
+   ]
+  },
+  {
+   "id": "F45",
+   "wp": "WP2",
+   "status": "fixed",
+   "note": "Palette has a focused input; page filter fields show an accent focus ring.",
+   "evidence": [
+    "c-1/0051",
+    "c-1/0033"
+   ],
+   "retest": "Re-test (v-keys, v-hub): the focus ring disappears after a few Tabs, and the j/k-selected row in Projects is nearly invisible. See N07."
+  },
+  {
+   "id": "F57",
+   "wp": "WP2",
+   "status": "fixed",
+   "note": "Sidebar search placeholder reads 'Search…' plus the ⌘K hint, not cut off.",
+   "evidence": [
+    "c-1/0031"
+   ]
+  },
+  {
+   "id": "F16",
+   "wp": "WP2",
+   "status": "partial",
+   "note": "Fixed: j/k on Projects and Home, the ? sheet lists page keys, tooltips carry key hints. Left: per-item list actions; right-clicking a ticket row opens nothing.",
+   "evidence": [
+    "c-1/0031",
+    "c-1/0039",
+    "c-1/0037"
+   ],
+   "retest": "Re-test (v-keys, v-agents) confirms the gaps: dialogs without a submit key, no keyboard scrolling of the PR preview or Home, Home j/k stops at My tickets, no ticket-row menu. See N06."
+  },
+  {
+   "id": "F20",
+   "wp": "WP2",
+   "status": "fixed",
+   "note": "Cmd-, opened Settings via the sandbox driver. A real keyboard and the app-menu item can't be checked in the sandbox (no menu bar); three re-testers also saw 'cmd-comma' return handled:false, which looks like a driver key-name issue.",
+   "evidence": [
+    "c-1/0036"
+   ]
+  },
+  {
+   "id": "F22",
+   "wp": "WP3",
+   "status": "fixed",
+   "note": "With Bitbucket rate-limited: review cards show '—' and 'Bitbucket unavailable · retrying', Home PR panel shows the 429 warning and 'No answer yet'; no 0 and no 'Inbox zero' anywhere.",
+   "evidence": [
+    "c-1/0047",
+    "c-1/0049",
+    "c-1/0050"
+   ],
+   "retest": "Re-test (v-onboard): the Jira side has the same problem. With a rejected Jira token Home says 'Nothing open is assigned to you' and every ticket count is 0. See N08."
+  },
+  {
+   "id": "F30",
+   "wp": "WP3",
+   "status": "fixed",
+   "note": "Fresh profile: Home shows 'Set up Ultira · 2 of 4 done' with a one-line explanation; stat cards say 'Jira not connected'; no 'All caught up'.",
+   "evidence": [
+    "c-1f/0001"
+   ]
+  },
+  {
+   "id": "F01",
+   "wp": "WP3",
+   "status": "fixed",
+   "note": "PR pill moved to the metadata line; titles show ~33 characters; Home PR chips lead with the most severe state.",
+   "evidence": [
+    "c-1/0041",
+    "c-1/0046"
+   ]
+  },
+  {
+   "id": "F33",
+   "wp": "WP3",
+   "status": "fixed",
+   "note": "Switching Tickets to Watching leaves Home's 'My tickets' and the rail badge (8) unchanged.",
+   "evidence": [
+    "c-1/0040",
+    "c-1/0041"
+   ]
+  },
+  {
+   "id": "F31",
+   "wp": "WP3",
+   "status": "fixed",
+   "note": "'My tickets' is headed 'In progress first, by priority'; the empty Working-on card opens a picker that explains pinning.",
+   "evidence": [
+    "c-1/0043"
+   ]
+  },
+  {
+   "id": "F06",
+   "wp": "WP3",
+   "status": "fixed",
+   "note": "Tickets page is headed 'Tickets · Assigned', no greeting or review tile; views live only in the sidebar.",
+   "evidence": [
+    "c-1/0037",
+    "c-1/0040"
+   ]
+  },
+  {
+   "id": "F43",
+   "wp": "WP3",
+   "status": "fixed",
+   "note": "Tickets rail badge is neutral grey with the tooltip 'Tickets · 8 in progress ⌘2'.",
+   "evidence": [
+    "c-1/0041"
+   ]
+  },
+  {
+   "id": "F21",
+   "wp": "WP3",
+   "status": "partial",
+   "note": "Plurals and 'You approved' fixed. The Home PR panel scroll jump on Mine/Review was outside WP3 and not checked.",
+   "evidence": [
+    "c-1/0044",
+    "c-1/0046"
+   ]
+  },
+  {
+   "id": "F03",
+   "wp": "WP3",
+   "status": "fixed",
+   "note": "Needs you has headed groups with counts, keys on every row, reason tooltips, no duplicates, pinned ticket not repeated.",
+   "evidence": [
+    "c-1/0042",
+    "c-1/0055"
+   ]
+  },
+  {
+   "id": "F03-inclusion",
+   "wp": "WP10",
+   "status": "partial",
+   "note": "Own blocked PRs and New for you groups appear; one row per ticket. Left: @mentions only for tickets you're assigned, reported or watch; sidebar 'Your PRs blocked 1' vs Home '2 of yours blocked' because of the one-row rule.",
+   "evidence": [
+    "c-3/0014",
+    "c-3/0036"
+   ],
+   "retest": "Re-test (v-review) hit the same 1-vs-2 mismatch and called it confusing. See N29."
+  },
+  {
+   "id": "F10",
+   "wp": "WP4",
+   "status": "fixed",
+   "note": "Create branch for PAY-330 says 'new branch from origin/main (local main is 2 behind)'; git confirms HEAD = origin/main, local main untouched.",
+   "evidence": [
+    "c-1/0053",
+    "c-1/0054"
+   ]
+  },
+  {
+   "id": "F11",
+   "wp": "WP4",
+   "status": "fixed",
+   "note": "Worktree removal shows a 'Delete branch' checkbox and the button text follows it; unticked, the toast says the branch was kept and it is.",
+   "evidence": [
+    "c-1/0068",
+    "c-1/0069",
+    "c-1/0070"
+   ]
+  },
+  {
+   "id": "F26",
+   "wp": "WP4",
+   "status": "fixed",
+   "note": "With 2 untracked files, switch opens 'Take 2 untracked files to OPS-94-registry-tls?' (Cancel / Switch anyway / New worktree).",
+   "evidence": [
+    "c-1/0058",
+    "c-1/0059",
+    "c-1/0057"
+   ],
+   "retest": "Re-test (v-hub): with modified tracked files in web-shop, switch skipped that question and silently created a new worktree folder, and did not open it. See N04."
+  },
+  {
+   "id": "F23",
+   "wp": "WP4",
+   "status": "fixed",
+   "note": "SHOP-149 worktree tagged 'Claude idle'; removal warns in orange; afterwards the agent reads 'Done · worktree removed', no ghost.",
+   "evidence": [
+    "c-1/0062",
+    "c-1/0064",
+    "c-1/0065"
+   ]
+  },
+  {
+   "id": "F25",
+   "wp": "WP4",
+   "status": "fixed",
+   "note": "Start agent on PAY-311 warns 'Claude is waiting for you in …', offers 'Go to agent', defaults to the other branch in a new worktree.",
+   "evidence": [
+    "c-1/0072"
+   ]
+  },
+  {
+   "id": "F05",
+   "wp": "WP5",
+   "status": "fixed",
+   "note": "Full-text toasts for push, PR create, delete, dismiss, switch, fetch, several with Undo; the footer only shows sync state. Push and PR create have no Undo by design.",
+   "evidence": [
+    "c-2/0045",
+    "c-2/0043",
+    "c-2/0013"
+   ]
+  },
+  {
+   "id": "F41",
+   "wp": "WP5",
+   "status": "fixed",
+   "note": "Refresh sets 'Refreshing…' and the cards' 'updated …' captions move to 'just now'.",
+   "evidence": [
+    "c-2/0046",
+    "c-2/0047"
+   ],
+   "retest": "Re-test (v-hub): 'Rescan folders' still gives almost no feedback and there is no Fetch all. See N30."
+  },
+  {
+   "id": "F32",
+   "wp": "WP5",
+   "status": "fixed",
+   "note": "New Jira site with empty token shows 'A new site needs its API token'; status and header keep the applied site.",
+   "evidence": [
+    "c-2/0049"
+   ]
+  },
+  {
+   "id": "F35",
+   "wp": "WP5",
+   "status": "fixed",
+   "note": "Wrong Bitbucket token gives a plain red message; the saved token stays in use; footer doesn't hang on 'Connecting…'; no Disconnect when not connected.",
+   "evidence": [
+    "c-2/0051",
+    "c-2f/0003",
+    "c-2/0053"
+   ]
+  },
+  {
+   "id": "F49",
+   "wp": "WP5",
+   "status": "fixed",
+   "note": "After 'Add to Claude Code' the MCP card shows 'Registered for Claude Code (user scope)' with Remove, also after leaving and coming back.",
+   "evidence": [
+    "c-2/0055",
+    "c-2/0057"
+   ]
+  },
+  {
+   "id": "F02",
+   "wp": "WP6",
+   "status": "fixed",
+   "note": "Cmd-K is a modal palette with grouped results; tickets, PRs and projects open by Enter, Cmd-Enter opens the IDE; Esc leaves the page unchanged.",
+   "evidence": [
+    "c-2/0002",
+    "c-2/0003",
+    "c-2/0005",
+    "c-2/0007",
+    "c-2/0008",
+    "c-2/0009"
+   ]
+  },
+  {
+   "id": "F04",
+   "wp": "WP7",
+   "status": "fixed",
+   "note": "Clicking a terminal agent logs terminal-focus (Agents page, ticket panel, sidebar); ⋯ menu offers Bring to front, Copy resume command, Show changes, Dismiss. Real-terminal focus can't be checked in the sandbox.",
+   "evidence": [
+    "c-2/0029",
+    "c-2/0033",
+    "c-2/0039"
+   ]
+  },
+  {
+   "id": "F24",
+   "wp": "WP7",
+   "status": "fixed",
+   "note": "Waiting rows show the ask in plain words ('Asks to run `go test …`'); tooltips use plain words, no raw requires_action. Markdown backticks show literally.",
+   "evidence": [
+    "c-2/0031",
+    "c-2/0032",
+    "c-2/0030"
+   ]
+  },
+  {
+   "id": "F47",
+   "wp": "WP7",
+   "status": "fixed",
+   "note": "Cmd-5 opens an Agents page with state filters, per-project filters and a rail icon with badge.",
+   "evidence": [
+    "c-2/0028",
+    "c-2/0036"
+   ]
+  },
+  {
+   "id": "F48",
+   "wp": "WP7",
+   "status": "fixed",
+   "note": "Dismissing a Done agent with leftover work shows a toast with Undo, and Undo restores it.",
+   "evidence": [
+    "c-2/0034",
+    "c-2/0037",
+    "c-2/0038"
+   ]
+  },
+  {
+   "id": "F15",
+   "wp": "WP8",
+   "status": "fixed",
+   "note": "Ahead/behind on HEAD, ↑/↓, 'local only', 'merged', 'gone' on branch rows; Unpushed stat card filters the list. The 'N files' chip on the list isn't clickable.",
+   "evidence": [
+    "c-2/0009",
+    "c-2/0011",
+    "c-2/0021",
+    "c-2/0023",
+    "c-2/0027"
+   ]
+  },
+  {
+   "id": "F29",
+   "wp": "WP8",
+   "status": "fixed",
+   "note": "Merged/gone OPS-94 can be deleted with Undo and offers no Create PR; an unmerged gone branch is refused ('Kept DP-1-unmerged-test …').",
+   "evidence": [
+    "c-2/0012",
+    "c-2/0013",
+    "c-2/0019",
+    "c-2/0021"
+   ],
+   "retest": "Re-test (v-dev): 'merged' also means 'no commits of its own', so a fresh working branch is labelled merged and targeted by 'Delete 1 merged branch'. See N02."
+  },
+  {
+   "id": "F19",
+   "wp": "WP8",
+   "status": "fixed",
+   "note": "Home cleanup hint opens a 'Finished worktrees' sheet with reasons and Keep/Remove, and lists what it leaves alone. The hint's tooltip stays on top of the sheet.",
+   "evidence": [
+    "c-2/0026"
+   ]
+  },
+  {
+   "id": "F53",
+   "wp": "WP8",
+   "status": "fixed",
+   "note": "Worktrees read 'primary · ~/Projects/<repo>', 'detached at v3.14.0', 'folder deleted' with Open greyed out.",
+   "evidence": [
+    "c-2/0024",
+    "c-2/0025",
+    "c-2/0021"
+   ]
+  },
+  {
+   "id": "F50",
+   "wp": "WP8",
+   "status": "fixed",
+   "note": "Switch and Open in IDE are separate icons; double-click switches without opening the IDE.",
+   "evidence": [
+    "c-2/0020"
+   ]
+  },
+  {
+   "id": "F59",
+   "wp": "WP8",
+   "status": "fixed",
+   "note": "Branch lists say 'current and default first, then latest commit'; Projects header says \"7 shown · SHOP-151's first\".",
+   "evidence": [
+    "c-2/0010",
+    "c-2/0058"
+   ]
+  },
+  {
+   "id": "F56",
+   "wp": "WP8",
+   "status": "fixed",
+   "note": "Project ⋯ menu has Reveal in Finder, Open in Terminal, Copy path, Fetch origin, Pull main (ff-only), Hide; four tested and logged. Pull not clicked by the checker (v-hub pulled successfully).",
+   "evidence": [
+    "c-2/0015",
+    "c-2/0016"
+   ]
+  },
+  {
+   "id": "F36",
+   "wp": "WP9",
+   "status": "fixed",
+   "note": "'Create a branch' on PAY-330 opens a dialog with the project preselected, base named, IDE and 'Move to In Progress' options; HEAD lands on origin/main.",
+   "evidence": [
+    "c-3/0015",
+    "c-3/0016"
+   ]
+  },
+  {
+   "id": "F18",
+   "wp": "WP9",
+   "status": "fixed",
+   "note": "Create branch moves PAY-330 to In Progress with an Undo toast; 'Work on this' explains itself and names the ticket it replaces, with Undo.",
+   "evidence": [
+    "c-3/0017",
+    "c-3/0019",
+    "c-3/0020"
+   ]
+  },
+  {
+   "id": "F13",
+   "wp": "WP10",
+   "status": "fixed",
+   "note": "'Needs your review' shows 4 of 7; approved and changes-requested PRs sit in their own groups, drafts separately; Home, rail and sidebar agree. 'Updated since your review' not checked.",
+   "evidence": [
+    "c-3/0002",
+    "c-3/0003"
+   ]
+  },
+  {
+   "id": "F38",
+   "wp": "WP10",
+   "status": "fixed",
+   "note": "One status badge per PR (Ready to merge / Blocked / Waiting for review / Draft) with the reason; summaries read '1 ready · 2 blocked · 1 draft'.",
+   "evidence": [
+    "c-3/0008"
+   ]
+  },
+  {
+   "id": "F14",
+   "wp": "WP10",
+   "status": "fixed",
+   "note": "Selecting a PR opens a preview pane with status, blocker, reviewers, named builds with links and latest comments.",
+   "evidence": [
+    "c-3/0004",
+    "c-3/0005"
+   ],
+   "retest": "Re-test (v-onboard, v-review): the comments in that pane can be stale and miss the newest one. See N03."
+  },
+  {
+   "id": "F40",
+   "wp": "WP10",
+   "status": "fixed",
+   "note": "Check out makes a worktree and opens the IDE; Copy branch works; right-click menu has Open, Check out, Copy, Approve, Merge (disabled with reason). Approve not supported on Bitbucket Data Center.",
+   "evidence": [
+    "c-3/0006",
+    "c-3/0007"
+   ],
+   "retest": "Re-test (v-onboard, v-keys): the merge confirmation is a toast that clicks fall through and keys can't confirm. See N01."
+  },
+  {
+   "id": "F42",
+   "wp": "WP10",
+   "status": "fixed",
+   "note": "Stat cards filter the list with tooltips; avatars have 'Name – state' tooltips.",
+   "evidence": [
+    "c-3/0009",
+    "c-3/0010"
+   ]
+  },
+  {
+   "id": "F39",
+   "wp": "WP10",
+   "status": "fixed",
+   "note": "Sort control (Updated / Waiting longest / Priority) and a 'Hide drafts' chip work. A chip chosen on Mine stays on in Review.",
+   "evidence": [
+    "c-3/0011"
+   ],
+   "retest": "Re-test (v-review): Hide drafts set in Review hid the user's own failing draft under Mine. See N23."
+  },
+  {
+   "id": "F44",
+   "wp": "WP10",
+   "status": "fixed",
+   "note": "Home Activity card with unread dots, 'N new', 'Mark all read', filling live. An event 25 s after start produced no entry (before the first baseline check).",
+   "evidence": [
+    "c-3/0012",
+    "c-3/0038"
+   ]
+  },
+  {
+   "id": "F07",
+   "wp": "WP11",
+   "status": "fixed",
+   "note": "Per-kind notification toggles; developer text gone; plurals right; agent tooltip in plain words.",
+   "evidence": [
+    "c-3/0024",
+    "c-3/0037"
+   ]
+  },
+  {
+   "id": "F27",
+   "wp": "WP11",
+   "status": "fixed",
+   "note": "Rescan left Last used alone; Ultira's own IDE opens update it.",
+   "evidence": [
+    "c-3/0028",
+    "c-3/0030"
+   ],
+   "retest": "Re-test (v-hub): hiding and unhiding a project does update Last used. See N26."
+  },
+  {
+   "id": "F51",
+   "wp": "WP11",
+   "status": "fixed",
+   "note": "mobile-app offers only matching IDEs as chips, the rest under More…; 'Default: last used' menu works.",
+   "evidence": [
+    "c-3/0034",
+    "c-3/0035"
+   ]
+  },
+  {
+   "id": "F52",
+   "wp": "WP11",
+   "status": "fixed",
+   "note": "Cut-off branch names show the full name in a tooltip. A ticket-title tooltip stayed on screen after scrolling Home.",
+   "evidence": [
+    "c-3/0029",
+    "c-3/0038"
+   ]
+  },
+  {
+   "id": "F54",
+   "wp": "WP11",
+   "status": "fixed",
+   "note": "'With changes' card filters; empty search shows 'No matches' + 'Clear search'; Esc clears the filter.",
+   "evidence": [
+    "c-3/0031",
+    "c-3/0032",
+    "c-3/0033"
+   ]
+  },
+  {
+   "id": "F55",
+   "wp": "WP11",
+   "status": "fixed",
+   "note": "Settings › Projects is editable: add a root, hide a project with Undo, remove roots, 'Choose…'.",
+   "evidence": [
+    "c-3/0025",
+    "c-3/0026"
+   ]
+  },
+  {
+   "id": "F60",
+   "wp": "WP11",
+   "status": "fixed",
+   "note": "Settings has no Needs you section; status dots only on integrations; each section has its own subtitle.",
+   "evidence": [
+    "c-3/0022",
+    "c-3/0023",
+    "c-3/0027"
+   ],
+   "retest": "Re-test (v-hub): every Settings page is still titled 'Settings', and page templates drift across the app. See N59."
+  }
+ ],
+ "review": {
+  "found": 23,
+  "confirmed": 22,
+  "fixed": 22,
+  "not_confirmed": [
+   "An older PR-comment response can overwrite a newer one in the preview cache"
+  ],
+  "confirmed_by_severity": {
+   "high": 2,
+   "medium": 10,
+   "low": 10
+  },
+  "confirmed_by_lens": {
+   "code-quality": 4,
+   "git-safety": 6,
+   "state": 5,
+   "ui-keys": 7
+  },
+  "confirmed_titles": [
+   "medium · git-safety · Merge from Ultira can merge commits pushed after the PR was judged \"Ready\"; WP10 records the head commit but merge ignores it",
+   "medium · git-safety · A finished checkout or push writes its result into a stale project index after Hide or roots changes rescan the list; this can panic or show the wrong project",
+   "medium · git-safety · Pull (fast-forward) and the review checkout's fast-forward silently overwrite ignored files such as .env",
+   "low · git-safety · Check out on a PR fast-forwards the worktree where an agent is working",
+   "low · git-safety · Check out on a fork PR opens origin's branch of the same name, or the user's own main, instead of the PR's code",
+   "low · git-safety · Branches created from origin/<default> show as \"unpushed / commits only on this machine\" while the local default is behind",
+   "high · state · Push and checkout callbacks write the refreshed project by an index captured before a rescan, which can panic or overwrite another project",
+   "medium · state · Dialogs keep project indices across a rescan, so the action runs in a different repository",
+   "medium · state · The mention baseline depends on `watch.is_some()`, so a later Jira connect or a failed first lookup sends notifications for every mention of the past 7 days",
+   "medium · state · The WP1 Server-tab clear is skipped after j/k: a ticket opened from the keyboard cursor shows the previous ticket's server branches and commits",
+   "low · state · Pinning a ticket that wasn't opened this session looks up its PRs without Jira's development panel, and the incomplete result is never redone",
+   "medium · ui-keys · The ? shortcuts sheet is taller than a 1280x821 window on the Pull requests page and cannot scroll",
+   "medium · ui-keys · PR keys A, C, Y, M and the palette's 'Approve it' act on a cursor row that a filter has hidden",
+   "low · ui-keys · Home's 'View all N' pull requests link can land on another tab, or on a list a leftover filter shortens",
+   "low · ui-keys · Opening a draft PR from Cmd-K or Needs you leaves its row hidden while Hide drafts is on",
+   "low · ui-keys · Esc doesn't clear the PR page's stat-card or chip filter, though the help says 'Clear the search or filter'",
+   "low · ui-keys · Choosing a branch in Cmd-K opens its project with no cursor on that branch, so Enter does nothing",
+   "low · ui-keys · The PR tab is called 'Opened by me' in the sidebar and 'Opened by you' or 'Mine' everywhere else",
+   "high · code-quality · Push and checkout still write their refreshed project back by index; the path-based put_project helper (WP8) is skipped",
+   "medium · code-quality · Two 'open the PR page on this PR' paths reset different state; neither resets WP10's Hide drafts, so the cursor and keys land on a hidden row",
+   "medium · code-quality · progress.rs works out the PR's next step separately from PullRequest::standing, so Home's 'Next up' and the PR badge disagree",
+   "low · code-quality · Start agent still reads current_issue() instead of the ticket WP9 stores in the dialog"
+  ],
+  "skipped": [
+   "#12 (part): the palette's PR action labels still don't name the PR; hidden rows can no longer be targeted, which covers the core issue",
+   "#8 (part): no freshness check for Mentioned events; the separate baseline flag fixes the replay",
+   "#15 (part): Esc doesn't clear the Agents page's per-project filter, only the state filter",
+   "open_pr clears a typed search only when a window is available (not from a notification click)"
+  ],
+  "commits": [
+   "ab9c1ab Branch review fixes: safe merge and pull, stable projects, PR keys"
+  ],
+  "tests": "cargo test --workspace and cargo clippy --all-targets clean; new tests pull_never_overwrites_ignored_files and next_up_agrees_with_where_the_pr_stands; two existing tests extended",
+  "behaviour_changes": [
+   "Merge requires the PR head commit the user saw and refuses if it moved or is unknown",
+   "Bitbucket merges make one extra request to read the PR first",
+   "A teammate's PR on a ticket that is neither pinned nor open now opens on the provider's site",
+   "The palette opens PRs the same way as other paths, so a ticket page keeps its Ticket tab",
+   "A draft with changes requested shows 'mark ready for review' as Next up"
+  ],
+  "note": "The re-test sandboxes and fix checks ran a binary built at 17:51 (all eleven packages, before ab9c1ab at 22:45), so none of these 22 fixes was seen by testers. One re-test finding (shortcut sheet clipping) is already fixed by ab9c1ab and one (Hide drafts) partly."
+ },
+ "new_findings": [
+  {
+   "title": "Merge confirmation is an unreliable toast: clicks fall through, M stacks copies, no key confirms",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "blocker",
+   "area": "Pull requests › Merge",
+   "description": "Merge (added in WP10) asks for confirmation in a bottom-right toast. On #216 the toast sat over the 'Pipeline #1022' row: clicking its X and twice its Merge button closed it without merging and opened the build log in the browser each time (the click reached the row underneath). A fast click later did merge. Pressing M again stacks a second identical toast instead of confirming, and neither Enter nor M confirms; only a mouse click can. For the one irreversible action in the app, this is the most serious problem in the round.",
+   "suggestion": "Confirm in a real modal or an inline two-step button next to Merge (like worktree removal), focus its confirm button, accept Enter/Cmd-Enter and show the key; never stack a second prompt; make toasts capture pointer events for their whole lifetime.",
+   "reporters": [
+    "v-onboard",
+    "v-keys"
+   ],
+   "evidence": [
+    "v-onboard shots/0089.png, 0090.png, 0095.png, 0096.png, 0099.png",
+    "v-onboard sbx log: pipeline 1022 opened at 17:59:14, 18:10:39, 18:11:32",
+    "v-keys shots/0189.png, 0191.png-0193.png"
+   ],
+   "id": "N01"
+  },
+  {
+   "title": "A fresh working branch is labelled 'merged' and is what 'Delete N merged branches' would delete, without naming it",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP8",
+   "severity": "major",
+   "area": "Project page › Branches",
+   "description": "'merged' means 'all its commits are in main', which is also true of a branch with no commits of its own (ultira-git counts it as merged on purpose). WP8 turned that label into a bulk action. In payments-api the pinned, just-pushed working branch PAY-322-rotate-adyen-creds was badged 'merged' ('Its work is in main') and was the one branch 'Delete 1 merged branch' would remove. v-hub found the same button deletes immediately without naming the branches (Undo exists).",
+   "suggestion": "Call a branch merged only when it had its own commits that reached the base, or a merged PR exists. Exclude the current and pinned branches and branches created in the last few days. Name the branches in the button tooltip or a small confirm when N > 1.",
+   "reporters": [
+    "v-dev",
+    "v-hub"
+   ],
+   "evidence": [
+    "v-dev shots/0098.png, 0099.png",
+    "v-hub shots/0019.png, 0020.png"
+   ],
+   "id": "N02"
+  },
+  {
+   "title": "PR preview misses the newest comments, including the one that came with 'changes requested'",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "major",
+   "area": "Pull requests › preview pane",
+   "description": "The in-app PR preview is new in WP10 (F14). After notifications '2 new comments — #216' (v-onboard) and 'Changes requested by Maria' (v-review, #87), the preview kept showing the old list ('Latest comments · 5', newest 21h ago), even after Cmd-R, opening it from Activity, or waiting 15 minutes. The row's comment count went up; the list didn't. v-onboard nearly merged without reading them. The branch review also noted (not confirmed) that an older comment response can overwrite a newer one in the preview cache.",
+   "suggestion": "Refetch comments when a PR's comment count or review state changes and when a notification for it fires; mark unread comments and pin the comment that came with a review verdict.",
+   "reporters": [
+    "v-onboard",
+    "v-review"
+   ],
+   "evidence": [
+    "v-onboard shots/0087.png, 0088.png; sbx log 18:03:31",
+    "v-review shots/0049.png, 0052.png, 0073.png"
+   ],
+   "id": "N03"
+  },
+  {
+   "title": "Switching branch on a repo with modified files silently creates a worktree, and doesn't open it",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP4",
+   "severity": "major",
+   "area": "Project page › Branches",
+   "description": "WP4 replaced 'switch carries your changes' (F26) with a choice when the tree has untracked files. With modified tracked files (web-shop, 3 files on SHOP-142) the switch icon on 'main' went straight to `git worktree add` (~/Projects/web-shop.worktrees/main) with only an after-the-fact toast. The tooltip promises it 'opens in a new worktree', but no IDE opened. The user is left with a folder they didn't ask for.",
+   "suggestion": "Ask in every dirty case: Stash & switch / New worktree / Cancel. If a worktree is created, open it in the project's IDE as promised. Use a different icon for 'switch' and 'new worktree'.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0021.png, 0022.png, 0027.png",
+    "git worktree list shows web-shop.worktrees/main; no IDE event in sbx log"
+   ],
+   "id": "N04"
+  },
+  {
+   "title": "Focus escapes the 'Clean up worktrees' sheet; Enter acts on the page behind it",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP8",
+   "severity": "major",
+   "area": "Agents / Home › Finished worktrees sheet",
+   "description": "The cleanup sheet is new in WP8. One Tab moved focus to a control behind it, and Enter then opened a menu behind the overlay; two Esc presses were needed to get out. A modal that lets keys reach the page under it can trigger the wrong action.",
+   "suggestion": "Trap focus in all modals and return it to the opener on close.",
+   "reporters": [
+    "v-keys"
+   ],
+   "evidence": [
+    "v-keys shots/0158.png-0161.png"
+   ],
+   "id": "N05"
+  },
+  {
+   "title": "Keyboard still can't reach dialogs' submit buttons, Home cards, the PR preview or row menus",
+   "class": "still-open",
+   "baseline_id": "F16",
+   "wp": "WP2",
+   "severity": "major",
+   "area": "Keyboard",
+   "description": "F16 was partly fixed (j/k on more lists, page-aware ? sheet, key hints). Still mouse-only: the Start agent dialog has nothing focused and no key submits it; Create branch has no 'b' key and no Cmd-Enter; the PR preview and Home can't be scrolled by keys; Home j/k stop at My tickets (Agents, PRs, Activity unreachable); Agents rows offer only j/k/Enter; Tickets views and Agents filters have no keys (PRs have 1/2/3); project detail j/k cover only branches; right-clicking a ticket row opens nothing.",
+   "suggestion": "Make every dialog keyboard-complete (autofocus, arrows in pickers, Enter/Cmd-Enter runs the primary button); one list grammar on every page (j/k, Enter, a row-menu key, number keys for views); preview scrolling keys; context menus on ticket, agent and worktree rows.",
+   "reporters": [
+    "v-keys",
+    "v-agents"
+   ],
+   "evidence": [
+    "v-keys shots/0088.png, 0096.png, 0098.png, 0232.png (Start agent)",
+    "v-keys shots/0176.png, 0182.png (Create branch)",
+    "v-keys shots/0146.png, 0147.png, 0202.png, 0203.png (preview, Home)",
+    "v-keys shots/0101.png, 0123.png, 0129.png, 0208.png",
+    "v-agents shots/0013.png (no ticket context menu)"
+   ],
+   "id": "N06"
+  },
+  {
+   "title": "You can't see where keyboard focus is: the ring disappears after a few Tabs, and the j/k row in Projects is nearly invisible",
+   "class": "still-open",
+   "baseline_id": "F45",
+   "wp": "WP2",
+   "severity": "major",
+   "area": "Keyboard › focus",
+   "description": "F45's fix covers the palette and filter fields. On Home, ticket detail and the project list the ring disappears after 1-3 Tabs and Enter triggers something unseen. In Projects, after two j presses two rows had the same faint tint; 'o' opened dotfiles, which v-hub only learned from the log.",
+   "suggestion": "A clear focus ring on rows, chips, segment controls and links; a distinct selected-row style (accent left bar plus stronger fill) separate from hover; scroll the selection into view.",
+   "reporters": [
+    "v-keys",
+    "v-hub"
+   ],
+   "evidence": [
+    "v-keys shots/0108.png, 0165.png, 0205.png",
+    "v-hub shots/0040.png, 0073.png"
+   ],
+   "id": "N07"
+  },
+  {
+   "title": "With a rejected Jira token, Home says nothing is assigned to you",
+   "class": "still-open",
+   "baseline_id": "F22",
+   "wp": "WP3",
+   "severity": "major",
+   "area": "Home / Tickets error states",
+   "description": "F22 was fixed for Bitbucket, not for Jira. After saving a wrong Jira token, Home showed 'Tickets in progress 0 · of 0 assigned to you' and 'Nothing open is assigned to you' with no error; Tickets showed the 401 line but also 'No tickets match this view' and zero tiles. The Working-on card kept showing PAY-330 as if live.",
+   "suggestion": "Use the same 'unavailable' treatment as Bitbucket: '—' instead of 0, an error state instead of the empty state, last known data marked stale, and a 'Fix in Settings' link.",
+   "reporters": [
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-onboard shots/0075.png, 0076.png, 0077.png"
+   ],
+   "id": "N08"
+  },
+  {
+   "title": "PRs can only be approved: no request changes, comment, reply, decline, unapprove, mark ready or re-run",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "major",
+   "area": "Pull requests › preview",
+   "description": "The preview (WP10) offers Check out, Copy branch, Approve, Merge and Open in Bitbucket. Reviewers can't request changes, comment, reply, decline, unapprove or tick tasks (task checkboxes do nothing); authors can't mark a draft ready, re-run a build, see the failing step or add a reviewer. No diff or file list. After approving someone else's PR, the primary button becomes Merge.",
+   "suggestion": "Add Request changes (with comment), a comment composer, Unapprove and task toggling for reviewers; Ready for review, Re-run and the failing step's log tail for authors; a changed-files list; don't make Merge primary on others' PRs.",
+   "reporters": [
+    "v-review",
+    "v-onboard",
+    "v-dev"
+   ],
+   "evidence": [
+    "v-review shots/0027.png, 0068.png, 0069.png",
+    "v-onboard shots/0031.png, 0032.png, 0105.png",
+    "v-dev shots/0108.png, 0118.png"
+   ],
+   "id": "N09"
+  },
+  {
+   "title": "No way to approve, deny or answer an agent from Ultira",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "major",
+   "area": "Agents › Need you rows",
+   "description": "Ultira now says exactly what an agent wants ('Asks to run `npm test -- CouponField`'), but the only actions are Bring to front, Copy resume command, Show changes and Dismiss. Every approval is a switch to a terminal or the Claude app.",
+   "suggestion": "Allow once / Deny buttons for permission prompts and a quick-reply field on waiting rows; an Approve action on the notification.",
+   "reporters": [
+    "v-agents",
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-agents shots/0041.png, 0043.png",
+    "v-onboard shots/0034.png, 0035.png, 0113.png"
+   ],
+   "id": "N10"
+  },
+  {
+   "title": "Merging (or opening) a PR doesn't offer to move the ticket or clean up",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP9",
+   "severity": "major",
+   "area": "PR merge → Jira",
+   "description": "After 'Merged #216', PAY-318 stayed 'In Code Review' on Home and its ticket page; nothing offered Done/QA, deleting the merged branch or worktree, or unpinning. Creating PR #90 didn't offer 'In Code Review' for SHOP-151. Start of work does this (F18); end of work doesn't.",
+   "suggestion": "Add post-merge and post-create suggestions to the success toast or Working-on card (transition, delete branch/worktree, unpin), with a setting to make them automatic.",
+   "reporters": [
+    "v-dev",
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-dev shots/0040.png, 0092.png, 0094.png",
+    "v-onboard shots/0099.png, 0114.png, 0127.png"
+   ],
+   "id": "N11"
+  },
+  {
+   "title": "@mentions in ticket comments are plain text: no picker, nobody is notified",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "major",
+   "area": "Ticket page › comments",
+   "description": "Typing '@Mar' or '@Pri' opens no people picker; the posted comment shows plain '@Maria Lopez' while teammates' mentions render as real mentions, so the teammate is probably never notified. 'web-shop#90' stays plain text while older 'web-shop#87' is a link.",
+   "suggestion": "Mention autocomplete backed by Jira user search that inserts mention nodes; auto-link ticket keys and repo#PR references.",
+   "reporters": [
+    "v-dev",
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-dev shots/0120.png, 0129.png, 0130.png",
+    "v-onboard shots/0119.png, 0120.png, 0121.png"
+   ],
+   "id": "N12"
+  },
+  {
+   "title": "The palette promises 'actions' but has none: no status, push, create branch, start agent, views or settings pages",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP6",
+   "severity": "major",
+   "area": "Cmd-K palette",
+   "description": "The placeholder reads 'Search tickets, pull requests, projects, branches, agents, actions'. 'push', 'status', 'mark', 'watch', 'create', 'github' give 'Nothing matches'; Tickets views and Settings sections can't be reached. The Working-on card's next step (Push) has no key or command either. The palette (WP6, F02) is a good finder but not yet a command runner.",
+   "suggestion": "Index context actions for the current ticket/PR/project/agent (Change status, Comment, Create branch, Push, Create PR, Start agent, Approve) and 'Go to' entries for every view and settings page; or drop 'actions' from the placeholder until then.",
+   "reporters": [
+    "v-keys",
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-keys shots/0115.png, 0199.png, 0217.png, 0218.png, 0224.png",
+    "v-onboard shots/0110.png, 0111.png, 0112.png"
+   ],
+   "id": "N13"
+  },
+  {
+   "title": "Agents that end with a question ('Shall I go ahead?') show as Idle, and the notification says 'finished'",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "major",
+   "area": "Agents › status model",
+   "description": "SHOP-151 and SHOP-144 ended their turn asking for plan approval. Ultira showed grey Idle, left them out of Need you and the sidebar 'Agents waiting', and notified 'Claude finished — SHOP-151', which reads as done.",
+   "suggestion": "Add a 'Your turn' state for agents waiting on your next message, counted with Need you; word the notification 'Claude is waiting for your reply'.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0053.png, 0067.png; sbx log 22:39:45"
+   ],
+   "id": "N14"
+  },
+  {
+   "title": "Create PR on a branch with no commits pushes it, then fails with a raw HTTP 400; progress still ticks Push",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP1",
+   "severity": "major",
+   "area": "Create PR / Working on",
+   "description": "PAY-322-rotate-adyen-creds had no commits beyond main. Create pull request pushed it, then failed in the dialog with 'HTTP 400: There are no changes to be pulled'; the dialog had said 'Branch is up to date with origin.' Working on now shows Branch ✓ Push ✓ and keeps saying 'Next up: create pull request', which can never succeed. (Same branch as N02.)",
+   "suggestion": "Show 'N commits ahead of main' in the dialog and disable Create at 0; translate provider errors; tick Push only when the branch is ahead of the base.",
+   "reporters": [
+    "v-dev"
+   ],
+   "evidence": [
+    "v-dev shots/0020.png, 0124.png, 0125.png, 0126.png"
+   ],
+   "id": "N15"
+  },
+  {
+   "title": "'Stalled' gives no reason and no remedy",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "major",
+   "area": "Agents › Stalled",
+   "description": "OPS-91 showed red 'Stalled' for 29-36 minutes and counted under Need you, but nothing says why (hung, waiting on network, context limit) or what to do; its menu matches a healthy agent's, and clicking just focused iTerm.",
+   "suggestion": "Show the stall reason and last tool call, the threshold in a tooltip, and Interrupt / Restart with resume actions.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0032.png, 0062.png"
+   ],
+   "id": "N16"
+  },
+  {
+   "title": "Ticket comments are single-line, and 'c' focuses a comment box that is off-screen",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "major",
+   "area": "Ticket page › comments",
+   "description": "Shift-Enter is swallowed ('notes.Will push' posted as one line), Enter posts at once and Cmd-Enter does nothing, so lists or code blocks are impossible. On long tickets 'c' focuses the box below the fold without scrolling, so you type blind.",
+   "suggestion": "Multi-line composer (Enter newline, Cmd-Enter send, or configurable) with the hint shown; scroll into view on focus or make the composer sticky.",
+   "reporters": [
+    "v-keys"
+   ],
+   "evidence": [
+    "v-keys shots/0012.png, 0225.png-0229.png"
+   ],
+   "id": "N17"
+  },
+  {
+   "title": "A PR disappears from the review queue without notice",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "major",
+   "area": "Pull requests › notifications",
+   "description": "SHOP-137 #84 (waiting for review) left 'Asking for your review' between two checks (8 → 7) with no notification or Activity entry, and Cmd-K no longer finds the PR. It was presumably merged without the review; the user only noticed the number change.",
+   "suggestion": "Add a 'Review request closed' event (merged, declined, removed, by whom), a 'Recently closed' group for a day, and closed PRs in search.",
+   "reporters": [
+    "v-review"
+   ],
+   "evidence": [
+    "v-review shots/0086.png, 0087.png"
+   ],
+   "id": "N18"
+  },
+  {
+   "title": "The Projects list can't show branch counts, stale branches, leftover worktrees or 'behind'",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP8",
+   "severity": "major",
+   "area": "Projects list",
+   "description": "F15 put sync state on branch rows, but the list shows only the current branch, changes, IDE and last used. That payments-api had 6 branches, a prunable worktree and a merged/gone branch only shows on its page; '↓2' sits next to the branch name with no card or filter.",
+   "suggestion": "Chips or columns ('6 branches · 2 merged', '2 worktrees · 1 stale', '↓2'), a 'Needs cleanup' stat card, and Fetch/Pull/Clean up across all repos.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0002.png, 0006.png, 0008.png"
+   ],
+   "id": "N19"
+  },
+  {
+   "title": "Search only matches literal title words; a half-remembered ticket isn't found",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP6",
+   "severity": "major",
+   "area": "Cmd-K search",
+   "description": "'webhooks retrying' didn't find PAY-311 'Retry failed webhooks with exponential backoff'; only 'webhook retry' did, after several tries. No stemming, word order or description search.",
+   "suggestion": "Tokenise and stem, match words in any order, include descriptions and comments (or Jira text~ JQL), and show which field matched.",
+   "reporters": [
+    "v-dev"
+   ],
+   "evidence": [
+    "v-dev shots/0023.png, 0028.png, 0068.png, 0069.png"
+   ],
+   "id": "N20"
+  },
+  {
+   "title": "Tooltips linger: over dialogs and menus they open, after scrolling, and with stale text after a list re-renders",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP2, WP8, WP11",
+   "severity": "minor",
+   "area": "Global › tooltips",
+   "description": "Reported by five of six testers and three fix checkers. Examples: the Home cleanup hint's tooltip stays over the sheet it opened and hides its Remove/Keep buttons; 'Create pull request's tooltip stays over its modal; a PR row tooltip covers the first item of its context menu; rail tooltips cover the first sidebar item after clicking; a ticket tooltip floats over empty space after scrolling Home; 'Switch dotfiles from main to starship-prompt' stays after the rows reorder; 'Pin it … instead of PAY-330' stays after pinning. The tooltip mechanism isn't new, but this round added many tooltips (key hints in WP2, cleanup hint in WP8, explanations in WP3/WP11), so it now shows up everywhere.",
+   "suggestion": "Close any open tooltip on mousedown, on context menu, on scroll and on data refresh or re-render; render tooltips below modals and popovers.",
+   "reporters": [
+    "v-dev",
+    "v-review",
+    "v-keys",
+    "v-agents",
+    "v-hub"
+   ],
+   "evidence": [
+    "v-dev shots/0123.png, 0125.png",
+    "v-review shots/0028.png, 0065.png",
+    "v-keys shots/0233.png",
+    "v-agents shots/0039.png",
+    "v-hub shots/0030.png, 0031.png, 0045.png, 0065.png, 0067.png, 0068.png",
+    "fix checks F05, F19, F52"
+   ],
+   "id": "N21"
+  },
+  {
+   "title": "Shortcut sheet on the Pull requests page is taller than the window and gets cut off",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP2, WP10",
+   "severity": "minor",
+   "area": "Keyboard › ? sheet",
+   "description": "The '?' sheet grew with WP2's 'On this page' section and WP10's PR keys. At 1280x821 its title and last line are clipped and it can't scroll. The branch review found the same (#11) and ab9c1ab fixed it (max height 94%, scrolling body); the re-test build predates that commit, so the fix hasn't been seen in the app yet.",
+   "suggestion": "Already fixed in ab9c1ab; confirm in the app. Two columns would also help.",
+   "reporters": [
+    "v-review",
+    "v-keys"
+   ],
+   "evidence": [
+    "v-review shots/0083.png",
+    "v-keys shots/0213.png, 0135.png"
+   ],
+   "id": "N22"
+  },
+  {
+   "title": "'Hide drafts' and filter chips carry over between Review and Mine, hiding your own failing draft",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "minor",
+   "area": "Pull requests › filters",
+   "description": "Hide drafts (WP10) set in the review list stayed on under 'Opened by you' and hid the user's own draft #217 while its build failed ('2 of 3', no row). The fix checker saw a Blocked chip chosen on Mine stay on in Review. ab9c1ab resets Hide drafts when a PR is opened from elsewhere, but the filter is still shared between the lists.",
+   "suggestion": "Keep filters per list, or apply Hide drafts only to the review list; when a filter hides a PR with a fresh failure, say so ('1 hidden draft has a failing build').",
+   "reporters": [
+    "v-review"
+   ],
+   "evidence": [
+    "v-review shots/0072.png, 0077.png",
+    "fix check F39 (c-3/0011)"
+   ],
+   "id": "N23"
+  },
+  {
+   "title": "PRs that need your review carry a red 'Blocked' badge, so reviewers skip them",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "minor",
+   "area": "Pull requests › status badges",
+   "description": "WP10's single status badge (F38) is author-centric. #212 and SHOP-137 sit under NEEDS YOU but read 'Blocked: 2 tasks open', which a reviewer reads as 'nothing for me to do'. The 'Blocked 3' quick filter mixes these with PRs blocked for other reasons.",
+   "suggestion": "Make the wording role-aware in the review list (e.g. 'Needs your review · 2 tasks open') and keep red Blocked for 'Waiting on author'.",
+   "reporters": [
+    "v-review"
+   ],
+   "evidence": [
+    "v-review shots/0046.png, 0068.png"
+   ],
+   "id": "N24"
+  },
+  {
+   "title": "Clicking an agent row jumps to another app with no visible cue",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "minor",
+   "area": "Agents list",
+   "description": "F04's fix made a row click bring the agent's host to the front. A click on SHOP-142 opened the Claude app, a click on OPS-91 focused iTerm, and a click on the changes area expands in place, so one row surface does three things. Only the hover tooltip hints at it, and Enter on a j/k row also leaves the app.",
+   "suggestion": "Plain click selects or expands; a 'Jump' button with a host icon (Claude app / iTerm) and Enter leave the app.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0042.png; sbx log 22:33:47 claude://code/continue, 22:34:21 terminal-focus OPS-91"
+   ],
+   "id": "N25"
+  },
+  {
+   "title": "Hiding and unhiding a project marks it as 'Last used'",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP11",
+   "severity": "minor",
+   "area": "Projects list › Last used",
+   "description": "WP11 made Ultira record its own opens (F27) and added hide/unhide in Settings (F55). data-pipeline, last used 22 Oct, was hidden from the row menu and unhidden in Settings without being opened; it then showed '8m ago' and jumped up the sort.",
+   "suggestion": "Update last-used only when a project is actually opened (IDE, terminal, Finder), never on list management.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0040.png, 0066.png, 0073.png"
+   ],
+   "id": "N26"
+  },
+  {
+   "title": "Toasts cover row actions and don't name the project",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP5",
+   "severity": "minor",
+   "area": "Toasts",
+   "description": "WP5 moved results into bottom-right toasts (F05). They sit on top of the Worktrees rows' action buttons and the Home 'Pull requests' header for several seconds; the merge confirmation toast covering a build row is what caused N01's fall-through. 'main: switched' doesn't say which repo; v-hub saw it on mobile-app's page though it was about dotfiles.",
+   "suggestion": "Reserve a bottom margin or stack toasts above content; prefix the repo ('dotfiles: switched to main').",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0013.png, 0016.png, 0032.png, 0064.png"
+   ],
+   "id": "N27"
+  },
+  {
+   "title": "Branch-row icons are hard to tell apart; delete doesn't look like delete; rows shift under the cursor",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP8",
+   "severity": "minor",
+   "area": "Project page › Branches / Worktrees",
+   "description": "WP8 added delete and WP8/F50 a separate switch icon, so branch rows now carry three similar grey glyphs (create PR, delete as a branch-with-minus, switch). After deleting OPS-94 the next row moved under the cursor and the same spot became 'Create pull request'. In Worktrees, 'open in IDE' uses a folder icon and the primary row's icon is in a different column.",
+   "suggestion": "Fixed action columns (switch · push · PR · IDE · ⋯), delete inside ⋯ or as a red trash icon, the IDE logo for open, aligned rows.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0033.png, 0053.png, 0054.png"
+   ],
+   "id": "N28"
+  },
+  {
+   "title": "Sidebar 'Your PRs blocked 1' disagrees with Home's 'Blocked 2'",
+   "class": "still-open",
+   "baseline_id": "F03",
+   "wp": "WP10",
+   "severity": "minor",
+   "area": "Sidebar › Needs you",
+   "description": "The one-row-per-ticket rule from F03 hides SHOP-142 #87 (changes requested, the most urgent) under 'Agents waiting', so the sidebar says 1 while the card and Home say 2. The fix check already flagged this as the open part of F03.",
+   "suggestion": "Use one blocked set everywhere, or add '1 more under Agents waiting'.",
+   "reporters": [
+    "v-review",
+    "fix check F03-inclusion"
+   ],
+   "evidence": [
+    "v-review shots/0070.png, 0076.png",
+    "c-3/0036"
+   ],
+   "id": "N29"
+  },
+  {
+   "title": "Rescan gives almost no feedback and there's no Fetch all",
+   "class": "still-open",
+   "baseline_id": "F41",
+   "wp": "WP5",
+   "severity": "minor",
+   "area": "Projects › Rescan (⌘R)",
+   "description": "F41 added 'updated …' captions, but Rescan folders only shows a tiny 'Refreshing…' in the sidebar footer: the button doesn't spin and nothing confirms the end. Ahead/behind depend on the last fetch and fetch is per project only.",
+   "suggestion": "Spin the icon, toast 'Rescanned 7 repos', add 'Fetch all' and an auto-fetch option in Settings.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0038.png, 0069.png, 0070.png"
+   ],
+   "id": "N30"
+  },
+  {
+   "title": "Saving a wrong Jira token drops the working connection",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP5",
+   "severity": "minor",
+   "area": "Settings › Jira",
+   "description": "Save & connect with a bad token replaced the working credentials, so Home and Tickets emptied until the right token was re-entered. The field is cleared after the failure and 'Leave empty to keep the saved token' leaves unclear which token is now saved. (Bitbucket already keeps the saved token, F35.)",
+   "suggestion": "Validate before saving; keep the last good credentials on failure and say which are active.",
+   "reporters": [
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-onboard shots/0075.png, 0076.png, 0078.png"
+   ],
+   "id": "N31"
+  },
+  {
+   "title": "While rate-limited, the PR page still says 'Connected: Bitbucket', and a failed approve leaves no trace",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP3",
+   "severity": "minor",
+   "area": "Pull requests › error state",
+   "description": "Cards and banner said 'Bitbucket unavailable · retrying' but the subtitle kept 'Connected: Bitbucket'. The red 'Couldn't approve #89' toast disappeared by itself and nothing on the PR showed the approval hadn't gone through.",
+   "suggestion": "Subtitle 'Bitbucket: rate limited, retrying at hh:mm'; keep failed-action toasts until dismissed with a Retry.",
+   "reporters": [
+    "v-review"
+   ],
+   "evidence": [
+    "v-review shots/0064.png, 0065.png"
+   ],
+   "id": "N32"
+  },
+  {
+   "title": "'Use the GitHub CLI login' fails silently, then shows Disconnect for a connection that never existed",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP5",
+   "severity": "minor",
+   "area": "Settings › GitHub",
+   "description": "After Save & connect with the CLI option, status stayed 'Not connected' with no error; a Disconnect button appeared and reported 'GitHub disconnected'.",
+   "suggestion": "Show the gh auth lookup result inline; show Disconnect only when connected.",
+   "reporters": [
+    "v-review"
+   ],
+   "evidence": [
+    "v-review shots/0060.png, 0061.png, 0062.png"
+   ],
+   "id": "N33"
+  },
+  {
+   "title": "A newly assigned Highest-priority incident vanishes from Home once viewed",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP3",
+   "severity": "minor",
+   "area": "Home › My tickets",
+   "description": "PAY-330 (Highest, incident) appeared under 'New for you', which cleared once opened. 'My tickets' (in progress first) doesn't list it because it's 'Selected for Development', while a Low in-progress ticket shows.",
+   "suggestion": "Rank Highest/incident tickets above in-progress Low ones, or keep 'New for you' until triaged.",
+   "reporters": [
+    "v-review"
+   ],
+   "evidence": [
+    "v-review shots/0075.png, 0085.png"
+   ],
+   "id": "N34"
+  },
+  {
+   "title": "Review-queue data can be minutes old without saying so",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "minor",
+   "area": "Pull requests › freshness",
+   "description": "Notifications run every 60 s but the review scan every 5 min ('updated 4 min ago'); only Settings explains it.",
+   "suggestion": "Show 'checked every 5 min · next in 1:20' by the count, and refresh a PR when a notification about it fires.",
+   "reporters": [
+    "v-review"
+   ],
+   "evidence": [
+    "v-review shots/0038.png, 0076.png"
+   ],
+   "id": "N35"
+  },
+  {
+   "title": "Activity leaves out your own actions",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "minor",
+   "area": "Home › Activity",
+   "description": "Approvals, merges, status moves and comments made in Ultira don't appear, so the feed can't serve as a review log.",
+   "suggestion": "Add own actions, muted or behind a filter.",
+   "reporters": [
+    "v-review"
+   ],
+   "evidence": [
+    "v-review shots/0078.png"
+   ],
+   "id": "N36"
+  },
+  {
+   "title": "Single-key approve and status changes have no Undo",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "minor",
+   "area": "Pull requests (a), ticket status (s)",
+   "description": "'a' approves immediately and a status change applies on Enter with only a toast; Cmd-Z is unhandled. A stray key is a public review action.",
+   "suggestion": "Undo on approve and transition toasts, and Cmd-Z for the last reversible action.",
+   "reporters": [
+    "v-keys"
+   ],
+   "evidence": [
+    "v-keys shots/0040.png, 0078.png, 0079.png"
+   ],
+   "id": "N37"
+  },
+  {
+   "title": "Ticket keys in descriptions aren't links",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "minor",
+   "area": "Ticket page › description",
+   "description": "PAY-305 in the PAY-300 epic's table and 'Related: PAY-318.' on PAY-330 are plain text.",
+   "suggestion": "Render known project keys as internal links with a hover preview.",
+   "reporters": [
+    "v-dev"
+   ],
+   "evidence": [
+    "v-dev shots/0029.png, 0030.png, 0136.png"
+   ],
+   "id": "N38"
+  },
+  {
+   "title": "The ticket Branches panel keeps the Local/Server tab across tickets and says 'No branches'",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP1",
+   "severity": "minor",
+   "area": "Ticket page › Branches",
+   "description": "After choosing Server on PAY-322, PAY-330 opened on Server with 'No branches linked in Jira yet' though its branch was checked out locally.",
+   "suggestion": "Pick the tab per ticket from its content, or merge both into one list with local/remote badges.",
+   "reporters": [
+    "v-dev"
+   ],
+   "evidence": [
+    "v-dev shots/0122.png, 0136.png"
+   ],
+   "id": "N39"
+  },
+  {
+   "title": "'In progress' counts In Code Review and QA tickets",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP3",
+   "severity": "minor",
+   "area": "Tickets › stat cards",
+   "description": "Recent shows 'In progress 12 of 12' including QA and Code Review; Assigned shows 9 while about 5 rows say In Progress.",
+   "suggestion": "Rename the card or break it down by status category.",
+   "reporters": [
+    "v-dev"
+   ],
+   "evidence": [
+    "v-dev shots/0089.png, 0132.png"
+   ],
+   "id": "N40"
+  },
+  {
+   "title": "Acceptance-criteria checkboxes look interactive but do nothing",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "minor",
+   "area": "Ticket page › description",
+   "description": "Clicking an unchecked criterion on PAY-311 gave no feedback; checked items are struck through like a live checklist.",
+   "suggestion": "Toggle and write back to Jira, or render static with 'Edit in Jira'.",
+   "reporters": [
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-onboard shots/0122.png, 0123.png"
+   ],
+   "id": "N41"
+  },
+  {
+   "title": "No way to create a ticket, and lists only filter by key or title",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "minor",
+   "area": "Tickets",
+   "description": "No 'New ticket', no JQL or saved filters, no project/sprint/status/assignee filters.",
+   "suggestion": "Quick create (project, type, summary) and a custom JQL view.",
+   "reporters": [
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-onboard shots/0061.png, 0124.png"
+   ],
+   "id": "N42"
+  },
+  {
+   "title": "Agent rows show no progress, run time or history",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "minor",
+   "area": "Agents list",
+   "description": "Only a cut-off last message that changes every few seconds; two agents showed the same text. No recent tool calls, run time or cost.",
+   "suggestion": "Expandable 'Recent activity' (last 5 tool calls), a run-time chip, optionally tokens/cost.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0032.png, 0035.png, 0036.png"
+   ],
+   "id": "N43"
+  },
+  {
+   "title": "Start agent: 'you press send' (Claude app) vs 'starts now' (iTerm) is easy to miss, and the first message is below the fold",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP9",
+   "severity": "minor",
+   "area": "Start agent dialog",
+   "description": "The behaviour difference sits in small grey helper text; the prompt is below the fold, so agents were started without reading it. WP9's extra 'Also' options added height.",
+   "suggestion": "Name the hosts by behaviour ('Claude app (you press send)', 'Terminal (starts now)'); keep the first message visible.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0061.png, 0064.png"
+   ],
+   "id": "N44"
+  },
+  {
+   "title": "Removing a worktree leaves its idle agent session running against a deleted folder",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP4",
+   "severity": "minor",
+   "area": "Project page › Worktrees",
+   "description": "The warning (F23) works, but the SHOP-149 Claude process wasn't offered for ending; it had been dismissed, so nothing in Ultira tracks it any more.",
+   "suggestion": "An 'Also end the Claude session' option, or at least say it's still running.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0057.png, 0058.png, 0059.png"
+   ],
+   "id": "N45"
+  },
+  {
+   "title": "Worktree cleanup is split across two places, and there's no cross-repo Worktrees view",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP8",
+   "severity": "minor",
+   "area": "Agents / Finished worktrees",
+   "description": "The cleanup banner sits below the fold on Agents; worktrees skipped because an agent is idle inside can only be removed per project. No list of all worktrees with age, agent and state.",
+   "suggestion": "One Worktrees view across projects with bulk remove, or a 'Cleanup' filter on Agents.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0035.png, 0039.png, 0066.png"
+   ],
+   "id": "N46"
+  },
+  {
+   "title": "Dismiss hides an agent everywhere once the Undo toast is gone",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "minor",
+   "area": "Agents › Dismiss",
+   "description": "A dismissed idle agent appeared under no filter, not even Ended, though its process may still be alive.",
+   "suggestion": "A Hidden/Dismissed filter, or list dismissed agents under Ended.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0037.png, 0038.png"
+   ],
+   "id": "N47"
+  },
+  {
+   "title": "MCP connect works, but doesn't say what agents gain or that running agents need a restart",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP5",
+   "severity": "minor",
+   "area": "Settings › MCP",
+   "description": "After 'Add to Claude Code' (user scope) there's no list of exposed tools, no test, no scope choice, and no note that running agents won't see it.",
+   "suggestion": "Show the tool list, a Test connection button, a scope choice and which running agents need a restart.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0025.png, 0026.png, 0027.png"
+   ],
+   "id": "N48"
+  },
+  {
+   "title": "Two branches for one ticket, with no hint which is canonical",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "minor",
+   "area": "Ticket page › Branches",
+   "description": "PAY-311 has feature/PAY-311-retry-webhooks (#217) and the agent's claude/PAY-311-backoff-jitter, both cut off; the agent branch only offers 'Create pull request'.",
+   "suggestion": "Show each branch's base and ahead/behind; default Create PR to target the existing PR branch.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0051.png, 0052.png"
+   ],
+   "id": "N49"
+  },
+  {
+   "title": "Enter in the Projects filter doesn't open the only match",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP2",
+   "severity": "minor",
+   "area": "Projects list › filter",
+   "description": "'pay' leaves only payments-api, but Enter only leaves the field (WP2's 'Enter goes to the results'); one more key is needed for the most common action.",
+   "suggestion": "Enter opens the top result, Cmd-Enter opens it in its IDE; highlight the top result while typing.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0003.png, 0004.png, 0072.png"
+   ],
+   "id": "N50"
+  },
+  {
+   "title": "The project context menu has no 'Open in IDE / Open with…', and a one-off open changes the default",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP8",
+   "severity": "minor",
+   "area": "Projects list › context menu",
+   "description": "The ⋯ menu (WP8) lacks the launcher's main action. Opening once in another IDE from the detail page reorders the chips and changes the 'last used' default.",
+   "suggestion": "Add 'Open in <IDE>' and 'Open with ▸' to the row menu and palette (e.g. ⌥↵); make a one-off open not change the default.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0024.png, 0059.png"
+   ],
+   "id": "N51"
+  },
+  {
+   "title": "No delete for unmerged or local branches, and no commit age or subject",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP8",
+   "severity": "minor",
+   "area": "Project page › Branches",
+   "description": "spike/vault-agent and PAY-322 can't be deleted, renamed or compared; rows show no last-commit date or message though sorted by it; the '2 changed' chip does nothing (the checker found the list's 'N files' chip inert too).",
+   "suggestion": "Last-commit age and subject per row; ⋯ with force-delete (confirm + Undo), Rename, Compare; a file list behind the changed chip.",
+   "reporters": [
+    "v-hub",
+    "fix check F15"
+   ],
+   "evidence": [
+    "v-hub shots/0052.png, 0056.png"
+   ],
+   "id": "N52"
+  },
+  {
+   "title": "The Projects sidebar shows nothing about projects",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "minor",
+   "area": "Projects page › sidebar",
+   "description": "Other pages have their own sidebar section (Views, Filters, Show + Projects); Projects shows only the global 'Needs you', which gets clipped next to the Working-on card.",
+   "suggestion": "Pinned projects, scanned folders and quick filters (dirty, unpushed, behind, worktrees); let 'Needs you' collapse.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0002.png, 0062.png, 0068.png"
+   ],
+   "id": "N53"
+  },
+  {
+   "title": "Home has no projects section, and the Working-on card has no 'Open in IDE'",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "minor",
+   "area": "Home",
+   "description": "No recent projects or repos needing attention; the Working-on card knows the repo and branch but can't open them.",
+   "suggestion": "A compact Projects card (top 5 with chips) and 'Open in <IDE>' on the Working-on card.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0001.png, 0074.png"
+   ],
+   "id": "N54"
+  },
+  {
+   "title": "The palette's Cmd-Enter hint for tickets is unclear",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP6",
+   "severity": "minor",
+   "area": "Cmd-K palette",
+   "description": "'⌘↵ Open branch in GoLand · Claude works on it in a worktree' doesn't say whether it opens the IDE, starts an agent, or both.",
+   "suggestion": "One action per shortcut, one action per hint.",
+   "reporters": [
+    "v-dev"
+   ],
+   "evidence": [
+    "v-dev shots/0119.png"
+   ],
+   "id": "N55"
+  },
+  {
+   "title": "Agent counts disagree: header '2 needs you · 1 stalled', sidebar 'Need you 3', rail '3 need you'",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "polish",
+   "area": "Agents page",
+   "description": "The Agents page (WP7) counts Stalled under 'Need you' in the filter and rail badge but not in the header summary.",
+   "suggestion": "Use one definition everywhere, or label the badge 'needs attention' and explain it.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0068.png"
+   ],
+   "id": "N56"
+  },
+  {
+   "title": "Expanding an agent on the Agents page also expands it on Home",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "polish",
+   "area": "Agents / Home",
+   "description": "'Show changes' expanded on the Agents page (WP7) also appears in Home's compact Agents card and pushes Home down.",
+   "suggestion": "Keep expansion state per page, or collapse it when leaving the Agents page.",
+   "reporters": [
+    "v-dev"
+   ],
+   "evidence": [
+    "v-dev shots/0116.png, 0133.png"
+   ],
+   "id": "N57"
+  },
+  {
+   "title": "Agent asks show Markdown backticks literally",
+   "class": "regression",
+   "baseline_id": null,
+   "wp": "WP7",
+   "severity": "polish",
+   "area": "Agents list",
+   "description": "The plain-words ask added in WP7 (F24) shows 'Asks to run `go test …`' with raw backticks.",
+   "suggestion": "Render inline code as code, or strip the backticks.",
+   "reporters": [
+    "v-agents",
+    "fix check F24"
+   ],
+   "evidence": [
+    "c-2/0031",
+    "v-agents shots/0041.png"
+   ],
+   "id": "N58"
+  },
+  {
+   "title": "Page templates drift: every Settings page is titled 'Settings', stat-card rows differ per page",
+   "class": "still-open",
+   "baseline_id": "F60",
+   "wp": "WP11",
+   "severity": "polish",
+   "area": "Global layout",
+   "description": "F60's subtitle part is fixed, but each Settings section is still titled 'Settings' in a ~720px box. Home has 4 stat cards, Projects 5, PRs 4, Tickets 3, Agents none; a pinned ticket wraps a Projects card and makes the row taller; the shortcut sheet has a very wide gap.",
+   "suggestion": "Title Settings pages by section, one stat-card height and count rule, a summary row on Agents.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0034.png, 0037.png, 0066.png, 0068.png, 0072.png"
+   ],
+   "id": "N59"
+  },
+  {
+   "title": "Appearance has only an accent colour; its preview uses a ticket key that isn't yours",
+   "class": "still-open",
+   "baseline_id": "F61",
+   "wp": null,
+   "severity": "polish",
+   "area": "Settings › Appearance",
+   "description": "Same as baseline F61 (rejected by vote then): no theme, text size or density. The preview chip shows 'FFMTF-1523'.",
+   "suggestion": "Theme and density options; use one of the user's own ticket keys in the preview.",
+   "reporters": [
+    "v-hub"
+   ],
+   "evidence": [
+    "v-hub shots/0037.png"
+   ],
+   "id": "N60"
+  },
+  {
+   "title": "Review counts 4 and 8 side by side are confusing",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP10",
+   "severity": "polish",
+   "area": "Pull requests › header",
+   "description": "Tab 'Review · 4', tile 'Needs your review 4 · of 8 asking you', list header 'Asking for your review 8'; only the groups below explain it.",
+   "suggestion": "'4 need you · 8 requested in total', or only the actionable count in tab and header.",
+   "reporters": [
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-onboard shots/0030.png, 0106.png"
+   ],
+   "id": "N61"
+  },
+  {
+   "title": "Rail icons have no labels, and badges need hovering to understand",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP3",
+   "severity": "polish",
+   "area": "Left rail",
+   "description": "A newcomer had to click each icon to learn the areas; badge counts (8, 4, 3) don't say what they count without the tooltip added in F43.",
+   "suggestion": "Labels under icons or an expandable rail.",
+   "reporters": [
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-onboard shots/0012.png, 0103.png"
+   ],
+   "id": "N62"
+  },
+  {
+   "title": "Comment order differs between tickets (oldest first) and PRs (newest first)",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "polish",
+   "area": "Ticket activity / PR comments",
+   "description": "Switching between them, the newest comment was misread.",
+   "suggestion": "One order, or label it.",
+   "reporters": [
+    "v-onboard"
+   ],
+   "evidence": [
+    "v-onboard shots/0087.png, 0119.png"
+   ],
+   "id": "N63"
+  },
+  {
+   "title": "'Recent' tickets open sorted by priority, not last viewed",
+   "class": "new",
+   "baseline_id": null,
+   "wp": null,
+   "severity": "polish",
+   "area": "Tickets › Recent",
+   "description": "'Tickets you looked at lately' doesn't put the latest one on top.",
+   "suggestion": "Natural sort per view, with a remembered override.",
+   "reporters": [
+    "v-dev"
+   ],
+   "evidence": [
+    "v-dev shots/0132.png"
+   ],
+   "id": "N64"
+  },
+  {
+   "title": "Second-agent guard: primary button and base branch are unclear",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP4",
+   "severity": "polish",
+   "area": "Start agent dialog",
+   "description": "The WP4 guard ('Claude is waiting for you in SHOP-142-coupon-codes … this one gets …-2') was praised, but the button still says 'Start agent' and the '-2' branch's base is cut off.",
+   "suggestion": "Show 'new branch …-2 from SHOP-142-coupon-codes' in full; 'Start a second agent'; default to 'Go to agent'.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0061.png"
+   ],
+   "id": "N65"
+  },
+  {
+   "title": "Branch and folder names are cut mid-word ('…-for-partially') and can't be edited in Start agent",
+   "class": "new",
+   "baseline_id": null,
+   "wp": "WP9",
+   "severity": "polish",
+   "area": "Start agent / Create branch",
+   "description": "Otherwise the ticket-to-agent flow was rated strong: worktree, origin/main base, ticket brief, Jira transition.",
+   "suggestion": "Cut slugs at word boundaries and keep them short; make the branch name editable.",
+   "reporters": [
+    "v-agents"
+   ],
+   "evidence": [
+    "v-agents shots/0064.png, 0065.png, 0066.png"
+   ],
+   "id": "N66"
+  }
+ ]
+}
