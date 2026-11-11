@@ -15,6 +15,7 @@ use ultira_forge::dev_status;
 use crate::adf_view;
 use crate::hub::{Hub, TicketSort, View};
 use crate::shell::{page_body, page_header};
+use crate::toast::{ToastAction, ToastKind};
 use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, RED, SURFACE, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
 
@@ -23,16 +24,18 @@ impl Hub {
     pub(crate) fn connect_saved(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.config.jira.clone() else { return };
         let Some(token) = ultira_atlassian::load_token(&config) else { return };
-        self.connect(&config, &token, cx);
+        self.connect(&config, &token, false, cx);
     }
 
-    pub(crate) fn connect(&mut self, config: &JiraConfig, token: &str, cx: &mut Context<Self>) {
+    /// `announce`: a toast says who it connected as (after Save & connect, not on every start).
+    pub(crate) fn connect(&mut self, config: &JiraConfig, token: &str, announce: bool, cx: &mut Context<Self>) {
         let jira = Arc::new(Jira::new(config, token));
         jira.set_dormant_days(self.config.dormant_days);
         self.jira = Some(jira.clone());
         self.me = None;
         self.jira_error = None;
         let context_key = self.config.context_issue.clone();
+        let site = config.site.trim_start_matches("https://").to_string();
         self.background(
             cx,
             move || {
@@ -40,9 +43,11 @@ impl Hub {
                 let context = context_key.and_then(|k| jira.issue(&k).ok());
                 (me, context)
             },
-            |this, (me, context), cx| match me {
+            move |this, (me, context), cx| match me {
                 Ok(me) => {
-                    this.set_message(format!("Connected to Jira as {}", me.name));
+                    if announce {
+                        this.toast(ToastKind::Done, format!("Connected to {site} as {}", me.name), None);
+                    }
                     this.me = Some(me);
                     this.fetch_avatars(cx);
                     if let Some(issue) = context {
@@ -54,10 +59,8 @@ impl Hub {
                     }
                     this.load_issues(cx);
                 }
-                Err(err) => {
-                    this.jira_error = Some(format!("{err:#}").into());
-                    this.set_message(format!("Jira: {err:#}"));
-                }
+                // The footer and Settings show it for as long as it lasts.
+                Err(err) => this.jira_error = Some(format!("{err:#}").into()),
             },
         );
     }
@@ -120,10 +123,11 @@ impl Hub {
         }
         self.selected_issue = Some(key.clone());
         self.issue_loading = true;
+        let wanted = key.clone();
         self.background(
             cx,
             move || (jira.issue(&key), jira.transitions(&key).unwrap_or_default()),
-            |this, (issue, transitions), cx| {
+            move |this, (issue, transitions), cx| {
                 this.issue_loading = false;
                 match issue {
                     Ok(issue) if this.selected_issue.as_deref() == Some(issue.summary.key.as_str()) => {
@@ -140,20 +144,39 @@ impl Hub {
                         this.load_dev(cx);
                     }
                     Ok(_) => {}
-                    Err(err) => this.set_message(format!("Could not load ticket: {err:#}")),
+                    Err(err) if this.selected_issue.as_deref() == Some(wanted.as_str()) => {
+                        this.toast(ToastKind::Failed, format!("Couldn't load {wanted}: {err:#}"), None)
+                    }
+                    Err(_) => {}
                 }
             },
         );
     }
 
+    /// Moves ticket `key` by transition `id` to the status `name`.
     pub(crate) fn run_transition(&mut self, key: String, id: String, name: String, cx: &mut Context<Self>) {
         let Some(jira) = self.jira.clone() else { return };
-        self.set_message(format!("{key} → {name}…"));
+        let busy = format!("{key} → {name}…");
+        self.set_message(busy.clone());
+        let previous = self.current_issue().filter(|i| i.summary.key == key).map(|i| i.summary.status.name.clone());
         let k = key.clone();
-        self.background(cx, move || jira.transition(&k, &id), move |this, result, cx| {
+        // Undo is the workflow's way back to the status it had, when there is one.
+        let work = move || {
+            jira.transition(&k, &id)?;
+            let back = previous.and_then(|previous| jira.transitions(&k).ok()?.into_iter().find(|t| t.to.name == previous));
+            anyhow::Ok(back)
+        };
+        self.background(cx, work, move |this, result, cx| {
+            this.settle_message(&busy);
             match result {
-                Ok(()) => this.set_message(format!("{key} moved to {name}")),
-                Err(err) => this.set_message(format!("Transition failed: {err:#}")),
+                Ok(back) => {
+                    let undo = back.map(|back| {
+                        let key = key.clone();
+                        ToastAction::new("Undo", move |this, cx| this.run_transition(key.clone(), back.id.clone(), back.to.name.clone(), cx))
+                    });
+                    this.toast(ToastKind::Done, format!("{key} moved to {name}"), undo);
+                }
+                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't move {key} to {name}: {err:#}"), None),
             }
             this.select_issue(key, cx);
             this.load_issues(cx);
@@ -170,8 +193,8 @@ impl Hub {
         let k = key.clone();
         self.background(cx, move || jira.add_comment(&k, &text), move |this, result, cx| {
             match result {
-                Ok(()) => this.set_message(format!("Comment added to {key}")),
-                Err(err) => this.set_message(format!("Comment failed: {err:#}")),
+                Ok(()) => this.toast(ToastKind::Done, format!("Comment added to {key}"), None),
+                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't comment on {key}: {err:#}"), None),
             }
             this.select_issue(key, cx);
         });
@@ -287,7 +310,7 @@ impl Hub {
 
         // Named like the other sections; the views switch in the sidebar.
         let header = page_header(format!("Tickets · {}", self.query.label()), query_note(self.query))
-            .child(ui::icon_button("refresh-tickets", IconName::RefreshCw).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))));
+            .child(ui::refresh_button("refresh-tickets", self.issues_loading).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))));
 
         let stat_caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
         let stats = h_flex()

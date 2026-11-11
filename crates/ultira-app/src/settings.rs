@@ -14,6 +14,7 @@ use crate::hub::Hub;
 use crate::shell::{page_body, page_header};
 use crate::pulls::status_line;
 use crate::theme::{AMBER, BORDER, GREEN, RED, TEXT, TEXT_FAINT, c};
+use crate::toast::ToastKind;
 use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,18 @@ impl SettingsSection {
 const ATLASSIAN_TOKENS: &str = "https://id.atlassian.com/manage-profile/security/api-tokens";
 const GITHUB_TOKENS: &str = "https://github.com/settings/tokens";
 
+/// A form field; its error shows right under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Field {
+    Site,
+    Email,
+    Token,
+    Login,
+    ServerUrl,
+    ForgeToken(Provider),
+    Accent,
+}
+
 pub struct SettingsForm {
     site: Entity<InputState>,
     email: Entity<InputState>,
@@ -80,6 +93,10 @@ pub struct SettingsForm {
     server_token: Entity<InputState>,
     github_token: Entity<InputState>,
     accent: Entity<InputState>,
+    /// What the last Save or Apply refused, and at which field.
+    pub(crate) error: Option<(Field, SharedString)>,
+    /// A provider whose typed login is being checked before it is saved.
+    checking: Option<Provider>,
 }
 
 fn input(window: &mut Window, cx: &mut App, placeholder: &str, value: Option<String>, masked: bool) -> Entity<InputState> {
@@ -108,6 +125,8 @@ impl SettingsForm {
             server_token: input(window, cx, "HTTP access token", None, true),
             github_token: input(window, cx, "Personal access token (optional with gh CLI)", None, true),
             accent: input(window, cx, "#dcfa00", config.accent.clone(), false),
+            error: None,
+            checking: None,
         }
     }
 }
@@ -117,34 +136,44 @@ fn value(input: &Entity<InputState>, cx: &App) -> String {
 }
 
 impl Hub {
+    /// Shows why a Save or Apply was refused, under the field to fix.
+    fn field_error(&mut self, field: Field, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.settings.error = Some((field, text.into()));
+        cx.notify();
+    }
+
     fn save_jira(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.error = None;
         let site = value(&self.settings.site, cx);
         let email = value(&self.settings.email, cx);
         let typed = value(&self.settings.token, cx);
-        if site.is_empty() || email.is_empty() {
-            self.set_message("Enter your Jira site and email");
-            cx.notify();
-            return;
+        if site.is_empty() {
+            return self.field_error(Field::Site, "Enter your Jira site, like acme.atlassian.net", cx);
+        }
+        if email.is_empty() {
+            return self.field_error(Field::Email, "Enter the email you log in to Jira with", cx);
         }
         let config = JiraConfig::new(&site, &email);
-        // An empty token field keeps the token already in the keychain.
+        // An empty token field keeps the token already in the keychain, which is kept per site
+        // and email: another site or email has none yet.
         let token = if typed.is_empty() { ultira_atlassian::load_token(&config) } else { Some(typed) };
         let Some(token) = token else {
-            self.set_message("Paste an API token");
-            cx.notify();
-            return;
+            let missing = match &self.config.jira {
+                Some(saved) if saved.site != config.site => "A new site needs its API token",
+                Some(saved) if saved.email != config.email => "A new email needs its API token",
+                _ => "Paste an API token",
+            };
+            return self.field_error(Field::Token, missing, cx);
         };
         if let Err(err) = ultira_atlassian::store_token(&config, &token) {
-            self.set_message(format!("{err:#}"));
-            cx.notify();
-            return;
+            return self.field_error(Field::Token, format!("Couldn't keep the token in the keychain: {err:#}"), cx);
         }
         self.settings.token.update(cx, |input, cx| input.set_value("", window, cx));
         self.config.jira = Some(config.clone());
         self.save_config();
         self.issues.clear();
         self.assigned.clear();
-        self.connect(&config, &token, cx);
+        self.connect(&config, &token, true, cx);
     }
 
     fn disconnect_jira(&mut self, cx: &mut Context<Self>) {
@@ -159,76 +188,87 @@ impl Hub {
         self.assigned.clear();
         self.issue = None;
         self.context = None;
-        self.set_message("Jira disconnected, token removed from the keychain");
+        self.toast(ToastKind::Done, "Jira disconnected, its token removed from the keychain", None);
         self.apply_filter(cx);
     }
 
     pub(crate) fn save_config(&mut self) {
         if let Err(err) = self.config.save() {
-            self.set_message(format!("Could not save config: {err:#}"));
+            self.toast(ToastKind::Failed, format!("Couldn't save your settings: {err:#}"), None);
         }
     }
 
-    /// Stores `typed` under `account` unless it's empty (which keeps the saved token).
-    fn store_typed(&mut self, account: &str, typed: &str) -> bool {
-        if typed.is_empty() {
-            return load_secret(account).is_some();
-        }
-        match store_secret(account, typed) {
-            Ok(()) => true,
-            Err(err) => {
-                self.set_message(format!("{err:#}"));
-                false
-            }
-        }
-    }
-
+    /// Checks the typed login with the provider first and saves it only if the provider didn't
+    /// turn it down, so a wrong token never looks connected. One that couldn't be checked (rate
+    /// limit, outage) is saved: it may well be right, and the status line says what happened.
     fn save_forge(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
-        let ok = match provider {
+        self.settings.error = None;
+        let (field, account, login) = match provider {
             Provider::BitbucketCloud => {
                 let login = value(&self.settings.cloud_login, cx);
-                let typed = value(&self.settings.cloud_token, cx);
                 if login.is_empty() {
-                    self.set_message("Enter the Atlassian account email for Bitbucket");
-                    false
-                } else if self.store_typed(&secret::bitbucket_cloud(&login), &typed) {
-                    self.config.bitbucket_cloud_login = Some(login);
-                    self.settings.cloud_token.update(cx, |i, cx| i.set_value("", window, cx));
-                    true
-                } else {
-                    self.set_message("Paste a Bitbucket API token");
-                    false
+                    return self.field_error(Field::Login, "Enter the Atlassian account email you use for Bitbucket", cx);
                 }
+                (&self.settings.cloud_token, secret::bitbucket_cloud(&login), login)
             }
             Provider::BitbucketServer => {
                 let url = value(&self.settings.server_url, cx).trim_end_matches('/').to_string();
-                let typed = value(&self.settings.server_token, cx);
                 if url.is_empty() {
-                    self.set_message("Enter the Bitbucket server URL");
-                    false
-                } else if self.store_typed(&secret::bitbucket_server(&url), &typed) {
-                    self.config.bitbucket_server_url = Some(url);
-                    self.settings.server_token.update(cx, |i, cx| i.set_value("", window, cx));
-                    true
-                } else {
-                    self.set_message("Paste an HTTP access token");
-                    false
+                    return self.field_error(Field::ServerUrl, "Enter the Bitbucket server URL", cx);
                 }
+                (&self.settings.server_token, secret::bitbucket_server(&url), url)
             }
-            Provider::GitHub => {
-                let typed = value(&self.settings.github_token, cx);
-                if !typed.is_empty() {
-                    self.store_typed(secret::GITHUB, &typed);
-                    self.settings.github_token.update(cx, |i, cx| i.set_value("", window, cx));
-                }
-                true
-            }
+            Provider::GitHub => (&self.settings.github_token, secret::GITHUB.to_string(), String::new()),
         };
-        if ok {
-            self.save_config();
-            self.set_message(format!("Connecting {}…", provider.label()));
-            self.connect_forges(cx);
-        }
+        let field = field.clone();
+        let typed = value(&field, cx);
+        // An empty field keeps the saved token; GitHub can do without one (the gh CLI login).
+        let token = if typed.is_empty() { load_secret(&account) } else { Some(typed.clone()) };
+        let Some(token) = token else {
+            if provider == Provider::GitHub {
+                self.save_config();
+                self.connect_forges(cx);
+                return;
+            }
+            let missing = if provider == Provider::BitbucketCloud { "Paste a Bitbucket API token" } else { "Paste an HTTP access token" };
+            return self.field_error(Field::ForgeToken(provider), missing, cx);
+        };
+        self.settings.checking = Some(provider);
+        let busy = format!("Connecting {}…", provider.label());
+        self.set_message(busy.clone());
+        let work = move || {
+            let result = crate::pulls::try_login(provider, &login, &token);
+            (login, result)
+        };
+        self.background_in(window, cx, work, move |this, (login, result), window, cx| {
+            this.settings.checking = None;
+            this.settle_message(&busy);
+            let name = match result {
+                Ok(name) => Some(name),
+                Err(err) if err.downcast_ref::<ultira_forge::Rejected>().is_some() => {
+                    let connected = this.forge_status.iter().any(|s| s.provider == provider && s.ok);
+                    let text = format!("{}{}", rejected(provider), if connected { " The saved one stays in use." } else { "" });
+                    return this.field_error(Field::ForgeToken(provider), text, cx);
+                }
+                Err(_) => None,
+            };
+            if !typed.is_empty() {
+                if let Err(err) = store_secret(&account, &typed) {
+                    return this.field_error(Field::ForgeToken(provider), format!("Couldn't keep the token in the keychain: {err:#}"), cx);
+                }
+                field.update(cx, |i, cx| i.set_value("", window, cx));
+            }
+            match provider {
+                Provider::BitbucketCloud => this.config.bitbucket_cloud_login = Some(login),
+                Provider::BitbucketServer => this.config.bitbucket_server_url = Some(login),
+                Provider::GitHub => {}
+            }
+            this.save_config();
+            if let Some(name) = name {
+                this.toast(ToastKind::Done, format!("Connected to {} as {name}", provider.label()), None);
+            }
+            this.connect_forges(cx);
+        });
         cx.notify();
     }
 
@@ -250,7 +290,7 @@ impl Hub {
             }
         }
         self.save_config();
-        self.set_message(format!("{} disconnected", provider.label()));
+        self.toast(ToastKind::Done, format!("{} disconnected", provider.label()), None);
         self.connect_forges(cx);
     }
 
@@ -298,6 +338,7 @@ impl Hub {
 
     /// Applies and saves an accent colour.
     fn apply_accent(&mut self, hex: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.error = None;
         crate::theme::set_accent(cx, hex);
         self.config.accent = Some(crate::theme::hex_string(hex));
         self.save_config();
@@ -317,7 +358,6 @@ impl Hub {
                 ui::segment(SharedString::from(format!("interval-{secs}")), *label, current == secs).on_click(cx.listener(move |this, _, _, cx| {
                     this.config.refresh_secs = secs;
                     this.save_config();
-                    this.set_message(format!("Checking every {}", crate::notify::INTERVALS.iter().find(|(s, _)| *s == secs).map(|(_, l)| *l).unwrap_or("")));
                     cx.notify();
                 }))
             }))))
@@ -396,10 +436,7 @@ impl Hub {
                         let text = value(&this.settings.accent, cx);
                         match crate::theme::parse_hex(&text) {
                             Some(hex) => this.apply_accent(hex, window, cx),
-                            None => {
-                                this.set_message("Use a colour like #dcfa00");
-                                cx.notify();
-                            }
+                            None => this.field_error(Field::Accent, "Use a colour like #dcfa00", cx),
                         }
                     })))
                     .child(ui::outline_button("reset-accent", None, "Reset").on_click(cx.listener(|this, _, window, cx| {
@@ -418,21 +455,25 @@ impl Hub {
 
     pub(crate) fn render_settings_page(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section;
-        let field = |label: &'static str, input: &Entity<InputState>| v_flex().gap_2().child(ui::label(label)).child(Input::new(input));
+        let error = |which: Field| self.settings.error.as_ref().filter(|(f, _)| *f == which).map(|(_, text)| field_error(text.clone()));
+        let field = |label: &'static str, input: &Entity<InputState>, which: Field| v_flex().gap_2().child(ui::label(label)).child(Input::new(input)).children(error(which));
+        let checking = self.settings.checking;
         let save_row = |provider: Option<Provider>, connected: bool, status: AnyElement| {
+            let busy = provider.is_some() && provider == checking;
             h_flex()
                 .gap_3()
                 .pt_2()
                 .child(
                     Button::new("save-section")
                         .primary()
-                        .label("Save & connect")
+                        .label(if busy { "Connecting…" } else { "Save & connect" })
+                        .loading(busy)
                         .on_click(cx.listener(move |this, _, window, cx| match provider {
                             Some(p) => this.save_forge(p, window, cx),
                             None => this.save_jira(window, cx),
                         })),
                 )
-                .when(connected, |el| {
+                .when(connected && !busy, |el| {
                     el.child(Button::new("disconnect-section").ghost().label("Disconnect").on_click(cx.listener(move |this, _, _, cx| {
                         match provider {
                             Some(p) => this.disconnect_forge(p, cx),
@@ -441,33 +482,35 @@ impl Hub {
                     })))
                 })
                 .child(div().flex_1())
-                .child(status)
+                .child(if busy { status_dot(AMBER, "Checking the login…".into()).into_any_element() } else { status })
         };
 
         let form = match section {
             SettingsSection::Jira => {
+                // Names the site it applies to: what the form shows may not be saved yet.
+                let site = self.config.jira.as_ref().map(|j| j.site.trim_start_matches("https://").to_string()).unwrap_or_default();
                 let (hex, text) = match (&self.jira, &self.me, &self.jira_error) {
-                    (Some(_), Some(me), _) => (GREEN, format!("Connected as {}", me.name)),
+                    (Some(_), Some(me), _) => (GREEN, format!("Connected to {site} as {}", me.name)),
                     (Some(_), None, Some(err)) => (RED, err.to_string()),
-                    (Some(_), None, None) => (AMBER, "Connecting…".to_string()),
+                    (Some(_), None, None) => (AMBER, format!("Connecting to {site}…")),
                     (None, ..) => (TEXT_FAINT, "Not connected".to_string()),
                 };
                 v_flex()
                     .gap_5()
                     .child(ui::muted("Tickets, transitions, comments, and the branches, commits and pull requests Jira links to a ticket."))
-                    .child(field("Site", &self.settings.site))
-                    .child(field("Email", &self.settings.email))
-                    .child(field("API token", &self.settings.token))
+                    .child(field("Site", &self.settings.site, Field::Site))
+                    .child(field("Email", &self.settings.email, Field::Email))
+                    .child(field("API token", &self.settings.token, Field::Token))
                     .child(
                         h_flex()
                             .gap_1()
-                            .when(self.config.jira.is_some(), |el| el.child(ui::faint("Leave empty to keep the saved token ·")))
+                            .when(self.config.jira.is_some(), |el| el.child(ui::faint("Leave empty to keep the saved token (a new site or email needs one) ·")))
                             .child(ui::link("jira-token", "Create a token", ATLASSIAN_TOKENS.into())),
                     )
                     .child(save_row(
                         None,
                         self.config.jira.is_some(),
-                        h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text).into_any_element(),
+                        status_dot(hex, text).into_any_element(),
                     ))
                     .child(ui::label("Hide spaces without activity for"))
                     .child(h_flex().child(ui::segmented().children(DORMANT_CHOICES.iter().map(|&(days, label)| {
@@ -479,8 +522,8 @@ impl Hub {
             SettingsSection::BitbucketCloud => v_flex()
                 .gap_5()
                 .child(ui::muted("Use an Atlassian API token with scopes: choose Bitbucket and grant read:pullrequest, write:pullrequest, read:repository and read:user. App passwords no longer work."))
-                .child(field("Login", &self.settings.cloud_login))
-                .child(field("API token", &self.settings.cloud_token))
+                .child(field("Login", &self.settings.cloud_login, Field::Login))
+                .child(field("API token", &self.settings.cloud_token, Field::ForgeToken(Provider::BitbucketCloud)))
                 .child(ui::link("cloud-token", "Create a token with scopes", ATLASSIAN_TOKENS.into()))
                 .child(save_row(
                     Some(Provider::BitbucketCloud),
@@ -493,7 +536,7 @@ impl Hub {
                 v_flex()
                     .gap_5()
                     .child(ui::muted("Use an HTTP access token with project and repository write permission (write lets Ultira open pull requests)."))
-                    .child(field("Server URL", &self.settings.server_url))
+                    .child(field("Server URL", &self.settings.server_url, Field::ServerUrl))
                     .when_some(detected, |el, host| {
                         let fill = host.clone();
                         el.child(
@@ -512,7 +555,7 @@ impl Hub {
                             ),
                         )
                     })
-                    .child(field("HTTP access token", &self.settings.server_token))
+                    .child(field("HTTP access token", &self.settings.server_token, Field::ForgeToken(Provider::BitbucketServer)))
                     .when_some(token_page, |el, url| el.child(ui::link("server-token", "Create a token", format!("{url}/plugins/servlet/access-tokens/manage"))))
                     .child(save_row(
                         Some(Provider::BitbucketServer),
@@ -545,7 +588,7 @@ impl Hub {
                                 .child(ui::faint("Reuses `gh auth token` when no token is saved below.")),
                         ),
                 )
-                .child(field("Personal access token", &self.settings.github_token))
+                .child(field("Personal access token", &self.settings.github_token, Field::ForgeToken(Provider::GitHub)))
                 .child(ui::link("github-token", "Create a token", GITHUB_TOKENS.into()))
                 .child(save_row(
                     Some(Provider::GitHub),
@@ -569,7 +612,7 @@ impl Hub {
                 .child(ui::faint(format!("{} · {} installed", ui::count(self.projects.len(), "project"), ui::count(self.catalog.installed.len(), "IDE")))),
             SettingsSection::Updates => self.render_updates(cx),
             SettingsSection::Agents => self.render_agent_settings(cx),
-            SettingsSection::Appearance => self.render_appearance(cx),
+            SettingsSection::Appearance => self.render_appearance(cx).children(error(Field::Accent)),
         };
 
         v_flex()
@@ -591,6 +634,25 @@ impl Hub {
             )
             .into_any_element()
     }
+}
+
+/// Why Save & connect refused a login the provider turned down, in words that say what to fix.
+fn rejected(provider: Provider) -> &'static str {
+    match provider {
+        Provider::BitbucketCloud => "Bitbucket didn't accept this email and token. Use your Atlassian account email and an API token with the Bitbucket scopes listed above.",
+        Provider::BitbucketServer => "The server didn't accept this token. Use an HTTP access token with project and repository write permission.",
+        Provider::GitHub => "GitHub didn't accept this token. Paste another one, or leave it empty to use the GitHub CLI login.",
+    }
+}
+
+/// A red line under a form field: what to change there.
+fn field_error(text: SharedString) -> Div {
+    h_flex().gap_2().items_start().text_size(px(13.)).text_color(c(RED)).child(Icon::new(IconName::CircleX).xsmall().mt(px(2.))).child(div().flex_1().min_w_0().child(text))
+}
+
+/// A connection status: coloured dot and text.
+fn status_dot(hex: u32, text: String) -> Div {
+    h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text)
 }
 
 /// Choices for hiding quiet Jira spaces, in days (0: only archived spaces).

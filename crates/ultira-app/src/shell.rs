@@ -149,6 +149,7 @@ impl Hub {
                             .child(ui::dot(self.section_hex(section), 7.))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings_section = section;
+                                this.settings.error = None;
                                 cx.notify();
                             }))
                             .into_any_element(),
@@ -343,13 +344,21 @@ impl Hub {
         )
     }
 
+    /// The footer: who you are and the sync state (what runs now, else how the connection is).
+    /// What an action did is a toast, so nothing here goes stale.
     fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (name, role) = match (&self.jira, &self.me) {
-            (Some(_), Some(me)) => (me.name.clone(), "Jira connected".to_string()),
-            (Some(_), None) => ("Connecting…".to_string(), "Jira".to_string()),
-            (None, _) => ("Ultira".to_string(), "Jira not connected".to_string()),
+        let (name, role) = match (&self.jira, &self.me, &self.jira_error) {
+            (Some(_), Some(me), _) => (me.name.clone(), "Jira connected".to_string()),
+            (Some(_), None, Some(err)) => ("Ultira".to_string(), format!("Jira: {err}")),
+            (Some(_), None, None) => ("Connecting…".to_string(), "Jira".to_string()),
+            (None, ..) => ("Ultira".to_string(), "Jira not connected".to_string()),
         };
-        let status = self.message.clone().map(|m| m.to_string()).unwrap_or(role);
+        let refreshing = self.scanning || self.issues_loading || self.prs_refreshing();
+        let status = match &self.message {
+            Some(message) => message.to_string(),
+            None if refreshing => "Refreshing…".to_string(),
+            None => role,
+        };
         h_flex()
             .flex_shrink_0()
             .mt_2()
@@ -364,7 +373,7 @@ impl Hub {
                     .flex_1()
                     .min_w_0()
                     .child(div().text_size(px(14.)).font_semibold().truncate().child(name))
-                    .child(div().text_size(px(12.)).text_color(c(TEXT_MUTED)).truncate().child(status)),
+                    .child(div().id("account-status").text_size(px(12.)).text_color(c(TEXT_MUTED)).truncate().tooltip_text(status.clone()).child(status)),
             )
             .child(ui::ghost_icon("shortcuts", IconName::Keyboard).tooltip_text("Keyboard shortcuts (?)").on_click(cx.listener(|this, _, _, cx| {
                 this.shortcuts_open = true;
@@ -457,6 +466,7 @@ impl Render for Hub {
 
         self.record_page();
         self.refocus_on_page_change(window, cx);
+        self.time_toasts(cx);
         let page = match self.view {
             View::Home => self.render_home_page(cx),
             View::Tickets if self.ticket_open && self.current_issue().is_some() => self.render_ticket_page(cx),
@@ -504,5 +514,6 @@ impl Render for Hub {
             .when_some(self.render_agent_dialog(cx), |el, dialog| el.child(dialog))
             .when_some(self.render_switch_dialog(cx), |el, dialog| el.child(dialog))
             .when_some(self.render_shortcuts(cx), |el, sheet| el.child(sheet))
+            .when_some(self.render_toasts(cx), |el, toasts| el.child(toasts))
     }
 }

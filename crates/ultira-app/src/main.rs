@@ -23,6 +23,7 @@ mod shortcuts;
 mod status_select;
 mod theme;
 mod tickets;
+mod toast;
 mod ui;
 mod watch;
 #[cfg(feature = "screenshot")]

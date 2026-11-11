@@ -205,7 +205,7 @@ impl Hub {
                 }
                 (assigned, mine, reviewing, me)
             },
-            |this, (assigned, mut mine, mut reviewing, mut me), cx| {
+            move |this, (assigned, mut mine, mut reviewing, mut me), cx| {
                 // A failed lookup must not look like "everything disappeared" next time.
                 let assigned = match assigned {
                     Some(list) => list,
@@ -225,6 +225,7 @@ impl Hub {
                 this.mine = mine;
                 this.reviewing = reviewing;
                 this.overview_loaded = true;
+                this.mark_synced(full);
                 this.recheck_logins(cx);
                 this.fetch_avatars(cx);
                 if this.jira.is_some() {

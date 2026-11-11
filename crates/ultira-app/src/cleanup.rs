@@ -12,6 +12,7 @@ use ultira_git::Worktree;
 
 use crate::hub::Hub;
 use crate::theme::{AMBER, GREEN, TEXT_FAINT, TEXT_MUTED};
+use crate::toast::ToastKind;
 
 /// Worktrees untouched this long are suggested for cleanup.
 const STALE_DAYS: i64 = 30;
@@ -152,13 +153,14 @@ impl Hub {
                     Ok(_) => this.removals.remove(&key),
                     Err(err) => this.removals.insert(key.clone(), Removal::Failed(format!("Not removed: {err}"))),
                 };
-                this.set_message(match (result, branch) {
-                    (Ok(true), Some(branch)) => format!("Removed {shown} and deleted the merged branch {branch}"),
-                    (Ok(false), Some(branch)) if delete_branch => format!("Removed {shown}; kept {branch} (git doesn't see it as merged)"),
-                    (Ok(false), Some(branch)) => format!("Removed {shown}; kept the branch {branch}"),
-                    (Ok(_), None) => format!("Removed {shown}"),
-                    (Err(err), _) => format!("Couldn't remove {shown}: {err}"),
-                });
+                let (kind, text) = match (result, branch) {
+                    (Ok(true), Some(branch)) => (ToastKind::Done, format!("Removed the worktree {shown} and deleted the merged branch {branch}")),
+                    (Ok(false), Some(branch)) if delete_branch => (ToastKind::Done, format!("Removed the worktree {shown}; kept the branch {branch}, git doesn't see it as merged")),
+                    (Ok(false), Some(branch)) => (ToastKind::Done, format!("Removed the worktree {shown}; kept the branch {branch}")),
+                    (Ok(_), None) => (ToastKind::Done, format!("Removed the worktree {shown}")),
+                    (Err(err), _) => (ToastKind::Failed, format!("Couldn't remove {shown}: {err}")),
+                };
+                this.toast(kind, text, None);
                 this.refresh_projects(vec![repo.clone()], cx);
                 // An agent still in there has nothing left to work in.
                 this.refresh_agents(cx);

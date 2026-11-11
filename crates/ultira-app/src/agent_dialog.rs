@@ -14,6 +14,7 @@ use ultira_git::{Plan, Switching};
 use crate::brief;
 use crate::hub::Hub;
 use crate::theme::{self, AMBER, BORDER, CARD, GREEN, RED, SIDEBAR, TEXT_FAINT, TEXT_MUTED, c};
+use crate::toast::ToastKind;
 use crate::ui;
 
 const LIST_ROWS: usize = 6;
@@ -139,10 +140,10 @@ impl Hub {
                 Ok((folder, created, started)) => {
                     this.agent_dialog = None;
                     let created = created.map(|base| format!(" · new branch {}", crate::projects::base_note(&base))).unwrap_or_default();
-                    this.set_message(match started {
+                    this.toast(ToastKind::Done, match started {
                         Started::Opened => format!("Started Claude in {}{created}", crate::projects::short_home(&folder)),
-                        Started::CommandCopied => "Warp opened — the start command is on your clipboard, paste it".to_string(),
-                    });
+                        Started::CommandCopied => "Warp opened: the start command is on your clipboard, paste it there".to_string(),
+                    }, None);
                     this.refresh_projects(vec![repo_path.clone()], cx);
                     this.refresh_agents(cx);
                     cx.notify();

@@ -269,7 +269,6 @@ impl Hub {
             }
             _ => {}
         }
-        self.set_message("Refreshing…".to_string());
         cx.notify();
     }
 

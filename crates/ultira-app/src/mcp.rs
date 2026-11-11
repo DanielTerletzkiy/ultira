@@ -4,6 +4,7 @@
 //! logins. Socket threads hand each call to the UI thread and wait for the answer.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -14,6 +15,7 @@ use ultira_forge::{NewPullRequest, PullRequest, RepoRef};
 
 use crate::brief;
 use crate::hub::Hub;
+use crate::toast::ToastKind;
 
 const POLL: Duration = Duration::from_millis(100);
 /// While another Ultira holds the socket, check this often whether it went away.
@@ -44,6 +46,7 @@ impl Hub {
         if crate::pulls::demo_mode() && std::env::var_os("ULTIRA_MCP_SOCKET").is_none() {
             return;
         }
+        self.check_mcp_registration(cx);
         let (tx, rx) = mpsc::channel::<McpCall>();
         self.mcp_bridge = listen(tx.clone()).unwrap_or_else(Bridge::Failed);
         cx.spawn(async move |this, cx| {
@@ -315,10 +318,55 @@ impl Hub {
     }
 }
 
+fn current_exe() -> String {
+    std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "ultira".into())
+}
+
 /// `claude mcp add` arguments registering this executable (user scope: every project).
 pub(crate) fn claude_add_args() -> Vec<String> {
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "ultira".into());
-    ["mcp", "add", "--scope", "user", "ultira", "--", &exe, "mcp"].map(String::from).to_vec()
+    ["mcp", "add", "--scope", "user", "ultira", "--", &current_exe(), "mcp"].map(String::from).to_vec()
+}
+
+const CLAUDE_REMOVE_ARGS: [&str; 5] = ["mcp", "remove", "--scope", "user", "ultira"];
+
+/// Whether Claude Code knows Ultira's MCP server, at user scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Registration {
+    Missing,
+    /// With this executable.
+    Current,
+    /// With another one (an older build, another copy of the app): its path.
+    Elsewhere(String),
+}
+
+/// Claude Code's user config, where `claude mcp add --scope user` writes: `~/.claude.json`, or
+/// `.claude.json` in `$CLAUDE_CONFIG_DIR`.
+pub(crate) fn claude_config() -> Option<PathBuf> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) => Some(PathBuf::from(dir).join(".claude.json")),
+        None => Some(dirs::home_dir()?.join(".claude.json")),
+    }
+}
+
+/// Reads the registration from Claude Code's config; `None` when that can't be read (Settings
+/// then claims nothing).
+fn registration() -> Option<Registration> {
+    let path = claude_config()?;
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Registration::Missing),
+        Err(_) => return None,
+    };
+    parse_registration(&raw, &current_exe())
+}
+
+fn parse_registration(config: &str, exe: &str) -> Option<Registration> {
+    let config: Value = serde_json::from_str(config).ok()?;
+    Some(match config["mcpServers"]["ultira"]["command"].as_str() {
+        None => Registration::Missing,
+        Some(command) if command == exe => Registration::Current,
+        Some(command) => Registration::Elsewhere(command.to_string()),
+    })
 }
 
 pub(crate) fn claude_add_command() -> String {
@@ -335,15 +383,33 @@ fn claude_cli() -> Option<std::path::PathBuf> {
 }
 
 impl Hub {
+    /// Re-reads whether Claude Code has Ultira registered (Settings shows it).
+    pub(crate) fn check_mcp_registration(&mut self, cx: &mut Context<Self>) {
+        self.background(cx, registration, |this, registration, _| this.mcp_registration = registration);
+    }
+
     /// Registers Ultira with Claude Code (replacing an older registration, e.g. another path).
     pub(crate) fn add_to_claude(&mut self, cx: &mut Context<Self>) {
-        if crate::sandbox::intercept("claude", &format!("claude {}", claude_add_args().join(" "))) {
-            self.set_message("Added to Claude Code — new sessions can use Ultira's tools".to_string());
-            cx.notify();
+        self.run_claude_mcp(true, cx);
+    }
+
+    pub(crate) fn remove_from_claude(&mut self, cx: &mut Context<Self>) {
+        self.run_claude_mcp(false, cx);
+    }
+
+    /// `claude mcp remove`, then with `add` `claude mcp add`; a toast says how it went and
+    /// Settings shows the registration as Claude Code now has it.
+    fn run_claude_mcp(&mut self, add: bool, cx: &mut Context<Self>) {
+        let done = if add { "Added to Claude Code: new sessions can use Ultira's tools" } else { "Removed from Claude Code" };
+        let command = if add { claude_add_args() } else { CLAUDE_REMOVE_ARGS.map(String::from).to_vec() };
+        if crate::sandbox::intercept("claude", &format!("claude {}", command.join(" "))) {
+            crate::sandbox::fake_mcp_registration(add.then(|| (current_exe(), vec!["mcp".to_string()])));
+            self.toast(ToastKind::Done, done, None);
+            self.check_mcp_registration(cx);
             return;
         }
         let Some(cli) = claude_cli() else {
-            self.set_message("Claude Code CLI not found — copy the command and run it in a terminal".to_string());
+            self.toast(ToastKind::Failed, "Claude Code's CLI isn't installed where Ultira looks: copy the command and run it in a terminal", None);
             cx.notify();
             return;
         };
@@ -354,16 +420,16 @@ impl Hub {
                 let dir = cli.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                 let path = format!("{dir}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}", std::env::var("PATH").unwrap_or_default());
                 let run = |args: &[String]| std::process::Command::new(&cli).args(args).env("PATH", &path).output();
-                let _ = run(&["mcp", "remove", "--scope", "user", "ultira"].map(String::from));
-                let out = run(&claude_add_args()).map_err(|e| e.to_string())?;
+                let removed = run(&CLAUDE_REMOVE_ARGS.map(String::from)).map_err(|e| e.to_string())?;
+                let out = if add { run(&command).map_err(|e| e.to_string())? } else { removed };
                 if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
             },
-            |this, result, cx| {
-                this.set_message(match result {
-                    Ok(()) => "Added to Claude Code — new sessions can use Ultira's tools".to_string(),
-                    Err(err) => format!("Couldn't add to Claude Code: {err}"),
-                });
-                cx.notify();
+            move |this, result, cx| {
+                match result {
+                    Ok(()) => this.toast(ToastKind::Done, done, None),
+                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't change Claude Code's MCP servers: {err}"), None),
+                }
+                this.check_mcp_registration(cx);
             },
         );
     }
@@ -434,5 +500,20 @@ fn serve(stream: std::os::unix::net::UnixStream, tx: Sender<McpCall>) {
         if writer.write_all(ultira_mcp::encode_reply(&result).as_bytes()).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Registration, parse_registration};
+
+    #[test]
+    fn registration_is_read_from_claude_codes_user_config() {
+        let config = r#"{"projects": {}, "mcpServers": {"ultira": {"type": "stdio", "command": "/Applications/Ultira.app/Contents/MacOS/ultira", "args": ["mcp"]}}}"#;
+        assert_eq!(parse_registration(config, "/Applications/Ultira.app/Contents/MacOS/ultira"), Some(Registration::Current));
+        assert_eq!(parse_registration(config, "/tmp/ultira"), Some(Registration::Elsewhere("/Applications/Ultira.app/Contents/MacOS/ultira".into())));
+        assert_eq!(parse_registration(r#"{"mcpServers": {"other": {"command": "x"}}}"#, "/tmp/ultira"), Some(Registration::Missing));
+        assert_eq!(parse_registration("{}", "/tmp/ultira"), Some(Registration::Missing));
+        assert_eq!(parse_registration("not json", "/tmp/ultira"), None);
     }
 }

@@ -84,7 +84,8 @@ impl Hub {
             "Checking what needs you…".to_string()
         };
 
-        let header = page_header(self.greeting(), subtitle).child(ui::icon_button("refresh-home", IconName::RefreshCw).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| {
+        let refreshing = self.issues_loading || self.prs_refreshing();
+        let header = page_header(self.greeting(), subtitle).child(ui::refresh_button("refresh-home", refreshing).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| {
             if this.jira.is_some() {
                 this.load_issues(cx);
             }
@@ -107,7 +108,11 @@ impl Hub {
                 IconName::Eye,
                 "Needs your review",
                 self.overview_count(&self.reviewing),
-                pr_caption(&self.reviewing, if review == Some(0) { "nothing waiting".into() } else { "pull requests".into() }),
+                pr_caption(&self.reviewing, match (review, self.reviews_age()) {
+                    (_, Some(age)) => format!("Updated {age}"),
+                    (Some(0), None) => "nothing waiting".into(),
+                    _ => "pull requests".into(),
+                }),
             ))
             .child(ui::stat_card(
                 IconName::GitPullRequest,

@@ -65,6 +65,26 @@ pub(crate) fn start_agent(start: &Start, target: Target, terminal: Terminal) -> 
     fake_session(start, target).map(|()| Started::Opened)
 }
 
+/// Edits Claude Code's user config in the sandbox's home as the intercepted `claude mcp add`
+/// (`server`: command and arguments) or `claude mcp remove` would, so Settings sees the result.
+pub(crate) fn fake_mcp_registration(server: Option<(String, Vec<String>)>) {
+    let (Some(dir), Some(path)) = (dir(), crate::mcp::claude_config()) else { return };
+    // Never the real home's config.
+    if !path.starts_with(&dir) {
+        return;
+    }
+    let mut config: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default();
+    match server {
+        Some((command, args)) => config["mcpServers"]["ultira"] = serde_json::json!({ "type": "stdio", "command": command, "args": args, "env": {} }),
+        None => {
+            if let Some(servers) = config["mcpServers"].as_object_mut() {
+                servers.remove("ultira");
+            }
+        }
+    }
+    let _ = std::fs::write(&path, config.to_string());
+}
+
 fn fake_session(start: &Start, target: Target) -> Result<(), String> {
     let home = dirs::home_dir().ok_or("no home")?.join(".claude");
     let child = std::process::Command::new("/bin/sleep").arg("86400").spawn().map_err(|e| e.to_string())?;

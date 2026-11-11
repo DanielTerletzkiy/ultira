@@ -56,7 +56,9 @@ pub struct Hub {
     pub(crate) search: Entity<InputState>,
     /// The view the sidebar search belongs to; leaving it clears the search.
     pub(crate) search_view: View,
+    /// What is running right now ("Pushing PAY-311…"), in the footer; results are toasts.
     pub(crate) message: Option<SharedString>,
+    pub(crate) toasts: crate::toast::Toasts,
 
     // Projects
     pub(crate) catalog: Arc<Catalog>,
@@ -146,6 +148,8 @@ pub struct Hub {
     /// Your names on the PR providers (plus Jira's), to tell your own activity apart.
     pub(crate) my_names: Vec<String>,
     pub(crate) mcp_bridge: crate::mcp::Bridge,
+    /// Whether Claude Code has Ultira's MCP server; `None` until known.
+    pub(crate) mcp_registration: Option<crate::mcp::Registration>,
     /// Running AI agents, refreshed live (see `agents.rs`).
     pub(crate) agents: Vec<ultira_agents::Agent>,
     pub(crate) agent_sources: Arc<ultira_agents::Agents>,
@@ -209,6 +213,7 @@ impl Hub {
             search,
             search_view: View::Home,
             message: None,
+            toasts: Default::default(),
             catalog: Arc::default(),
             roots: scan::default_roots(),
             projects: Vec::new(),
@@ -268,6 +273,7 @@ impl Hub {
             notified: crate::watch::Ledger::load(),
             my_names: Vec::new(),
             mcp_bridge: crate::mcp::Bridge::Off,
+            mcp_registration: None,
             agents: Vec::new(),
             agent_sources: Arc::new(ultira_agents::Agents::detect()),
             agent_watch: None,
@@ -318,8 +324,36 @@ impl Hub {
         cx.notify();
     }
 
+    /// Like [`Hub::background`], for a `done` that needs the window (to change a text field).
+    pub(crate) fn background_in<T: Send + 'static>(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            this.update_in(cx, |this, window, cx| {
+                done(this, result, window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Shows what is running in the footer, until [`Hub::settle_message`] with the same text.
     pub(crate) fn set_message(&mut self, message: impl Into<SharedString>) {
         self.message = Some(message.into());
+    }
+
+    /// Clears the footer unless another job has put its own message there meanwhile.
+    pub(crate) fn settle_message(&mut self, message: &str) {
+        if self.message.as_deref() == Some(message) {
+            self.message = None;
+        }
     }
 
     pub(crate) fn rescan(&mut self, cx: &mut Context<Self>) {
@@ -338,7 +372,6 @@ impl Hub {
             if crate::pulls::demo_mode() {
                 this.agents = crate::agents::demo_agents(this);
             }
-            this.set_message(crate::ui::count(this.projects.len(), "project"));
             this.apply_filter(cx);
             this.selected = selected_path
                 .and_then(|path| this.projects.iter().position(|p| p.path == path))
@@ -442,7 +475,12 @@ impl Hub {
     }
 
     pub(crate) fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        if view == View::Settings && self.view != View::Settings {
+            // Registered from a terminal meanwhile? Settings shows it.
+            self.check_mcp_registration(cx);
+        }
         self.view = view;
+        self.settings.error = None;
         if view == View::Tickets && self.issues.is_empty() && self.jira.is_some() {
             self.load_issues(cx);
         }
@@ -454,9 +492,7 @@ impl Hub {
 
     pub(crate) fn set_context(&mut self, issue: Option<IssueSummary>, cx: &mut Context<Self>) {
         self.config.context_issue = issue.as_ref().map(|i| i.key.clone());
-        if let Err(err) = self.config.save() {
-            self.set_message(format!("Could not save config: {err:#}"));
-        }
+        self.save_config();
         // No footer message: the Working-on card shows the change, a third copy is only noise.
         let key = issue.as_ref().map(|i| i.key.clone());
         self.context = issue;

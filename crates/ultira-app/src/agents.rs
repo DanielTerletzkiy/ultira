@@ -18,6 +18,7 @@ use ultira_agents::{Agent, State, Surface, Tool};
 use crate::hub::{Hub, View};
 use crate::notify::Link;
 use crate::theme::{AMBER, BLUE, GREEN, RED, TEXT_FAINT, c};
+use crate::toast::ToastKind;
 use crate::ui::{self, TooltipText};
 
 const TICK: Duration = Duration::from_secs(2);
@@ -549,37 +550,65 @@ impl Hub {
             ))
             .child(ui::label("Let agents use Ultira (MCP)"))
             .child(ui::muted(match &self.mcp_bridge {
-                crate::mcp::Bridge::Listening => "Running — agents registered below can read your tickets, pull requests, projects and agents, and comment, move tickets or open PRs when you ask them to.".to_string(),
+                crate::mcp::Bridge::Listening => "Running. Claude Code sessions can read your tickets, pull requests, projects and agents once Ultira is registered with Claude Code, and comment, move tickets or open PRs when you ask them to.".to_string(),
                 crate::mcp::Bridge::Elsewhere => "Another Ultira window already serves agents.".to_string(),
                 crate::mcp::Bridge::Failed(err) => format!("Couldn't start: {err}"),
                 crate::mcp::Bridge::Off => "Off in this build.".to_string(),
             }))
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .bg(c(crate::theme::SURFACE))
-                    .font_family("JetBrains Mono")
-                    .text_size(px(12.))
-                    .child(crate::mcp::claude_add_command()),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(ui::accent_button("mcp-add-claude", Some(IconName::Plus), "Add to Claude Code").on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))))
-                    .child(ui::outline_button("mcp-copy", Some(IconName::Copy), "Copy command").on_click(cx.listener(|this, _, _, cx| {
-                        crate::sandbox::copy(cx, crate::mcp::claude_add_command());
-                        this.set_message("Copied".to_string());
-                        cx.notify();
-                    }))),
-            )
-            .child(ui::faint("Registers Ultira for all your Claude Code sessions (CLI and desktop app). Tool calls go to this running app — agents get no credentials of their own."))
+            .child(self.render_mcp_registration(cx))
+            .child(ui::faint("The registration covers all your Claude Code sessions (CLI and desktop app). Tool calls go to this running app — agents get no credentials of their own."))
             .child(ui::label("Notify me"))
             .child(h_flex().child(notify))
             .child(ui::faint(
                 "When an agent needs you, seems stuck, finishes a turn longer than two minutes, or ends with uncommitted or unpushed work. The Claude app already notifies about its own sessions, hence terminal agents only by default.",
             ))
+    }
+}
+
+impl Hub {
+    /// Whether Claude Code has Ultira registered, with Remove; while it hasn't, the command and
+    /// Add to Claude Code.
+    fn render_mcp_registration(&self, cx: &mut Context<Self>) -> Div {
+        use crate::mcp::Registration;
+        let remove = || ui::outline_button("mcp-remove-claude", Some(IconName::Trash), "Remove").on_click(cx.listener(|this, _, _, cx| this.remove_from_claude(cx)));
+        let registered = |hex: u32, text: String| h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text);
+        match &self.mcp_registration {
+            Some(Registration::Current) => v_flex()
+                .gap_3()
+                .child(registered(GREEN, "Registered for Claude Code (user scope)".into()))
+                .child(h_flex().gap_2().child(remove())),
+            Some(Registration::Elsewhere(command)) => v_flex()
+                .gap_3()
+                .child(registered(AMBER, format!("Registered for Claude Code, but with another Ultira: {command}")))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(ui::accent_button("mcp-add-claude", Some(IconName::RefreshCw), "Register this Ultira").on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))))
+                        .child(remove()),
+                ),
+            Some(Registration::Missing) | None => v_flex()
+                .gap_3()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(c(crate::theme::SURFACE))
+                        .font_family("JetBrains Mono")
+                        .text_size(px(12.))
+                        .child(crate::mcp::claude_add_command()),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(ui::accent_button("mcp-add-claude", Some(IconName::Plus), "Add to Claude Code").on_click(cx.listener(|this, _, _, cx| this.add_to_claude(cx))))
+                        .child(ui::outline_button("mcp-copy", Some(IconName::Copy), "Copy command").on_click(cx.listener(|this, _, _, cx| {
+                            crate::sandbox::copy(cx, crate::mcp::claude_add_command());
+                            this.toast(ToastKind::Info, "Command copied: paste it in a terminal", None);
+                            cx.notify();
+                        }))),
+                ),
+        }
     }
 }
 

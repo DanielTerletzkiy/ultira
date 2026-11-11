@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -109,6 +110,8 @@ pub struct ForgeStatus {
     pub provider: Provider,
     pub message: String,
     pub ok: bool,
+    /// When its review requests last came in complete ("updated 12 s ago").
+    pub synced: Option<Instant>,
 }
 
 /// Screenshot demos must not hit real accounts.
@@ -122,14 +125,16 @@ pub(crate) fn demo_mode() -> bool {
 fn check_logins(config: &ultira_atlassian::Config) -> (Forges, Vec<ForgeStatus>) {
     let mut forges = Forges::default();
     let mut status = Vec::new();
-    let mut report = |provider, result: anyhow::Result<String>| match result {
+    let mut report = |provider: Provider, result: anyhow::Result<String>| match result {
         Ok(name) => {
-            status.push(ForgeStatus { provider, message: format!("Connected as {name}"), ok: true });
+            status.push(ForgeStatus { provider, message: format!("Connected as {name}"), ok: true, synced: None });
             true
         }
         Err(err) => {
-            status.push(ForgeStatus { provider, message: format!("{err:#}"), ok: false });
-            err.downcast_ref::<ultira_forge::Rejected>().is_none()
+            let rejected = err.downcast_ref::<ultira_forge::Rejected>().is_some();
+            let message = if rejected { format!("{} doesn't accept the saved token any more (401): paste a new one", provider.label()) } else { format!("{err:#}") };
+            status.push(ForgeStatus { provider, message, ok: false, synced: None });
+            !rejected
         }
     };
     if let Some(login) = &config.bitbucket_cloud_login
@@ -162,6 +167,19 @@ fn check_logins(config: &ultira_atlassian::Config) -> (Forges, Vec<ForgeStatus>)
     (forges, status)
 }
 
+/// Logs in with credentials typed in Settings, before they are saved: who they belong to.
+/// `login` is the Bitbucket Cloud email or the Bitbucket Server URL.
+pub(crate) fn try_login(provider: Provider, login: &str, token: &str) -> anyhow::Result<String> {
+    match provider {
+        Provider::BitbucketCloud => BitbucketCloud::new(login, token).me().map(|(_, name)| name),
+        Provider::BitbucketServer => {
+            let client = BitbucketServer::new(login, token);
+            client.me().map(|_| client.host().to_string())
+        }
+        Provider::GitHub => GitHub::new(token).me(),
+    }
+}
+
 impl Hub {
     /// (Re)builds every provider client from config + keychain (+ `gh`), checking each login.
     pub(crate) fn connect_forges(&mut self, cx: &mut Context<Self>) {
@@ -172,8 +190,11 @@ impl Hub {
         self.background(
             cx,
             move || check_logins(&config),
-            |this, (forges, status), cx| {
+            |this, (forges, mut status), cx| {
                 this.forges = forges;
+                for s in &mut status {
+                    s.synced = this.forge_status.iter().find(|old| old.provider == s.provider).and_then(|old| old.synced);
+                }
                 this.forge_status = status;
                 this.forges_checked = true;
                 this.load_pr_overview(cx);
@@ -194,7 +215,7 @@ impl Hub {
             // Only settle what still fails: a reconnect from Settings meanwhile has the last word.
             for fresh in status {
                 if let Some(s) = this.forge_status.iter_mut().find(|s| s.provider == fresh.provider && !s.ok) {
-                    *s = fresh;
+                    *s = ForgeStatus { synced: s.synced, ..fresh };
                 }
             }
             cx.notify();
@@ -273,6 +294,26 @@ impl Hub {
         if self.overview_known(found) { found.pull_requests.len().to_string() } else { "—".into() }
     }
 
+    /// Notes which providers just answered the review requests in full. `scanned_cloud`: whether
+    /// Bitbucket Cloud's per-repository scan ran (light checks reuse its last answer).
+    pub(crate) fn mark_synced(&mut self, scanned_cloud: bool) {
+        let now = Instant::now();
+        for s in &mut self.forge_status {
+            let asked = scanned_cloud || s.provider != Provider::BitbucketCloud;
+            if asked && self.forges.supports(s.provider) && !self.reviewing.failed.contains(&s.provider) {
+                s.synced = Some(now);
+            }
+        }
+    }
+
+    /// "12 s ago": how old the review requests are, going by the provider that answered longest
+    /// ago. `None` until every connected provider answered once.
+    pub(crate) fn reviews_age(&self) -> Option<String> {
+        let connected = self.forge_status.iter().filter(|s| self.forges.supports(s.provider));
+        let oldest = connected.map(|s| s.synced).collect::<Option<Vec<_>>>()?.into_iter().min()?;
+        Some(ui::since(oldest.elapsed()))
+    }
+
     /// Your names on Jira and the providers, so your own reviews read "you".
     pub(crate) fn me_names(&self) -> Vec<String> {
         self.me.iter().map(|u| u.name.clone()).chain(self.my_names.iter().cloned()).collect()
@@ -314,6 +355,7 @@ impl Hub {
                 this.reviewing = reviewing;
                 this.overview_loading = false;
                 this.overview_loaded = true;
+                this.mark_synced(true);
                 this.recheck_logins(cx);
                 this.fetch_avatars(cx);
                 // The first full load is the baseline later checks are compared with.
@@ -417,7 +459,7 @@ impl Hub {
         }
         let header = page_header("Pull requests", self.provider_summary())
             .child(segmented)
-            .child(ui::icon_button("refresh-prs", IconName::RefreshCw).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| {
+            .child(ui::refresh_button("refresh-prs", self.prs_refreshing()).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| {
                 this.load_pr_overview(cx);
                 this.load_prs(cx);
             })));
@@ -431,7 +473,7 @@ impl Hub {
                 self.overview_count(&self.reviewing),
                 match unavailable(&self.reviewing) {
                     Some(note) => caption(note).text_color(c(theme::AMBER)),
-                    None => caption("review requested".into()),
+                    None => caption(self.reviews_age().map_or("review requested".into(), |age| format!("Updated {age}"))),
                 },
             ))
             .child(ui::stat_card(
@@ -545,6 +587,11 @@ impl Hub {
             .child(list);
 
         v_flex().size_full().child(header).child(page_body("prs-page").child(stats).child(table)).into_any_element()
+    }
+
+    /// The PR lists are being fetched on request (background checks don't count).
+    pub(crate) fn prs_refreshing(&self) -> bool {
+        self.overview_loading || !self.prs_looking.is_empty()
     }
 
     /// "Bitbucket ✓ · GitHub ✓" style connection summary.

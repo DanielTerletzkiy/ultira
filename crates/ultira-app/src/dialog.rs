@@ -12,6 +12,7 @@ use ultira_forge::{NewPullRequest, Provider, RepoRef};
 
 use crate::hub::Hub;
 use crate::theme::{self, BORDER, CARD, RED, SIDEBAR, TEXT, TEXT_MUTED, c};
+use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
 
 pub struct PrDialog {
@@ -33,7 +34,7 @@ impl Hub {
         let Some(p) = self.projects.get(project) else { return };
         let server_host = self.forges.bitbucket_server.as_ref().map(|s| s.host().to_string());
         let Some(repo) = p.status.as_ref().and_then(|s| s.remote_url.as_deref()).and_then(|u| RepoRef::parse(u, server_host.as_deref())) else {
-            self.set_message(format!("{} has no Bitbucket or GitHub remote", p.name));
+            self.toast(ToastKind::Failed, format!("Can't open a pull request: {} has no Bitbucket or GitHub remote", p.name), None);
             cx.notify();
             return;
         };
@@ -110,7 +111,8 @@ impl Hub {
             },
             |this, result, cx| match result {
                 Ok(pr) => {
-                    this.set_message(format!("Opened #{} in {}", pr.number, pr.repo));
+                    let what = if pr.state == ultira_forge::PrState::Draft { "Draft PR" } else { "PR" };
+                    this.toast(ToastKind::Done, format!("{what} #{} opened in {}: {}", pr.number, pr.repo, pr.title), Some(ToastAction::open_url("View", pr.url.clone())));
                     this.pr_dialog = None;
                     // Yours and open: every view that reads `mine` knows it right away.
                     this.mine.merge([pr]);

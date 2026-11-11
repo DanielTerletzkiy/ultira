@@ -149,7 +149,7 @@ impl Hub {
         self.set_status_menu(false, cx);
         // The ticket open *now*, not when the menu was drawn.
         if let Some(key) = self.current_issue().map(|i| i.summary.key.clone()) {
-            self.run_transition(key, transition.id, transition.name, cx);
+            self.run_transition(key, transition.id, transition.to.name, cx);
         }
     }
 

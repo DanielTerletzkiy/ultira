@@ -12,6 +12,7 @@ use ultira_git::{NewWorktreeReason, Plan, RepoStatus};
 use crate::hub::{BranchTab, Hub, View};
 use crate::theme::{self, BLUE, BORDER, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::tickets::ago;
+use crate::toast::ToastKind;
 use crate::ui::{self, TooltipText};
 
 impl Hub {
@@ -270,7 +271,7 @@ impl Hub {
                                     cx.stop_propagation();
                                     match &create_url {
                                         Some(url) => crate::sandbox::open_url(cx, url),
-                                        None => this.set_message("Clone the repository to create a PR from Ultira"),
+                                        None => this.toast(ToastKind::Info, "Clone the repository to create a pull request from Ultira", None),
                                     }
                                 },
                             )))

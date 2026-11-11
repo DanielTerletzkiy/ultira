@@ -263,6 +263,17 @@ pub fn accent_button(id: impl Into<ElementId>, icon: Option<IconName>, label: im
 
 /// Square outlined icon button (the bell in the header).
 pub fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
+    icon_button_frame(id).child(Icon::new(icon).small())
+}
+
+/// The page's refresh button; it spins while the page's data is being fetched.
+pub fn refresh_button(id: impl Into<ElementId>, busy: bool) -> Stateful<Div> {
+    let icon = Icon::new(IconName::RefreshCw);
+    let frame = icon_button_frame(id);
+    if busy { frame.child(gpui_kit::component::spinner::Spinner::new().icon(icon).small()) } else { frame.child(icon.small()) }
+}
+
+fn icon_button_frame(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(34.))
@@ -276,7 +287,6 @@ pub fn icon_button(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
         .cursor_pointer()
         .text_color(c(TEXT_MUTED))
         .hover(|el| el.bg(c(HOVER)).text_color(c(TEXT)))
-        .child(Icon::new(icon).small())
 }
 
 /// Borderless icon button for dense rows.
@@ -319,6 +329,16 @@ pub fn progress(done: usize, total: usize, hex: u32) -> Div {
 /// "1 ticket", "7 tickets" (nouns with a plain plural `s`).
 pub fn count(n: usize, noun: &str) -> String {
     if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+}
+
+/// "just now", "12 s ago", "4 min ago", "2 h ago".
+pub fn since(elapsed: std::time::Duration) -> String {
+    match elapsed.as_secs() {
+        0..5 => "just now".into(),
+        s @ 5..60 => format!("{s} s ago"),
+        s @ 60..3600 => format!("{} min ago", s / 60),
+        s => format!("{} h ago", s / 3600),
+    }
 }
 
 pub fn label(text: impl Into<SharedString>) -> Div {
@@ -425,4 +445,17 @@ pub fn warning_banner(errors: &[String], carried: bool) -> Div {
             (false, false) => "Its pull requests are missing until it answers; Ultira tries again on the next refresh.",
             (false, true) => "Their pull requests are missing until they answer; Ultira tries again on the next refresh.",
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::since;
+
+    #[test]
+    fn ages_read_naturally() {
+        let ago = |secs| since(Duration::from_secs(secs));
+        assert_eq!([ago(2), ago(12), ago(150), ago(7300)], ["just now", "12 s ago", "2 min ago", "2 h ago"]);
+    }
 }

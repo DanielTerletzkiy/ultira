@@ -14,6 +14,7 @@ use crate::hub::{Hub, ProjectSort};
 use crate::scan;
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
+use crate::toast::ToastKind;
 use crate::ui::{self, TooltipText};
 
 const MAX_BRANCHES: usize = 30;
@@ -27,13 +28,22 @@ pub(crate) struct ConfirmSwitch {
 
 impl Hub {
     pub(crate) fn open_in(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(ide) = self.catalog.ide(ide_id).cloned() else { return };
-        self.count_open(&path);
-        self.message = Some(match crate::sandbox::open_in_ide(&ide, &path) {
-            Ok(()) => format!("Opening {} in {}", path.display(), ide.name).into(),
-            Err(err) => format!("Could not open {}: {err:#}", ide.name).into(),
-        });
+        match self.launch_ide(ide_id, &path) {
+            Some(Ok(ide)) => self.toast(ToastKind::Info, format!("Opening {} in {ide}", short_home(&path)), None),
+            Some(Err(err)) => self.toast(ToastKind::Failed, err, None),
+            None => {}
+        }
         cx.notify();
+    }
+
+    /// Opens `path` in the IDE: its name, or why it didn't open. `None` for an unknown IDE.
+    fn launch_ide(&mut self, ide_id: &str, path: &Path) -> Option<Result<String, String>> {
+        let ide = self.catalog.ide(ide_id).cloned()?;
+        self.count_open(path);
+        Some(match crate::sandbox::open_in_ide(&ide, path) {
+            Ok(()) => Ok(ide.name),
+            Err(err) => Err(format!("Couldn't open {} in {}: {err:#}", short_home(path), ide.name)),
+        })
     }
 
     /// Gets `branch` onto disk (switch, existing worktree or new worktree) and opens it. A switch
@@ -58,7 +68,8 @@ impl Hub {
         let Some((ide_id, _)) = project.preferred.clone() else { return };
         let repo = project.path.clone();
         let catalog = self.catalog.clone();
-        self.set_message(format!("Preparing {branch}…"));
+        let busy = format!("Preparing {branch}…");
+        self.set_message(busy.clone());
         let work_branch = branch.clone();
         self.background(
             cx,
@@ -66,7 +77,8 @@ impl Hub {
                 let result = ultira_git::checkout_branch(&repo, &work_branch, switching, None);
                 (result, scan::project(&catalog, &repo))
             },
-            move |this, (result, refreshed), cx| {
+            move |this, (result, refreshed), _| {
+                this.settle_message(&busy);
                 // Described before the refresh: the reason is about the checkout as it was.
                 let result = result.map(|opened| {
                     let how = match &opened.checkout {
@@ -79,11 +91,16 @@ impl Hub {
                 this.projects[index] = refreshed;
                 match result {
                     Ok((opened, how)) => {
-                        this.open_in(&ide_id, opened.checkout.path().to_path_buf(), cx);
                         let created = opened.created.map(|base| format!(" · new branch {}", base_note(&base))).unwrap_or_default();
-                        this.set_message(format!("{branch}: {how}{created}"));
+                        match this.launch_ide(&ide_id, opened.checkout.path()) {
+                            Some(Err(err)) => this.toast(ToastKind::Failed, format!("{branch}: {how}{created}. {err}"), None),
+                            ide => {
+                                let opening = ide.and_then(Result::ok).map(|ide| format!(" · opening in {ide}")).unwrap_or_default();
+                                this.toast(ToastKind::Done, format!("{branch}: {how}{created}{opening}"), None);
+                            }
+                        }
                     }
-                    Err(err) => this.set_message(format!("{branch}: {err:#}")),
+                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't open {branch}: {err:#}"), None),
                 }
             },
         );
@@ -176,16 +193,18 @@ impl Hub {
         let Some(project) = self.projects.get(index) else { return };
         let repo = project.path.clone();
         let catalog = self.catalog.clone();
-        self.set_message(format!("Pushing {branch}…"));
+        let busy = format!("Pushing {branch}…");
+        self.set_message(busy.clone());
         let work_branch = branch.clone();
         self.background(
             cx,
             move || (ultira_git::push(&repo, &work_branch), scan::project(&catalog, &repo)),
             move |this, (result, refreshed), cx| {
+                this.settle_message(&busy);
                 this.projects[index] = refreshed;
                 match result {
-                    Ok(()) => this.set_message(format!("Pushed {branch}")),
-                    Err(err) => this.set_message(format!("Push failed: {err:#}")),
+                    Ok(()) => this.toast(ToastKind::Done, format!("Pushed {branch}"), None),
+                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't push {branch}: {err:#}"), None),
                 }
                 this.load_pr_overview(cx);
                 this.load_prs(cx);
@@ -229,7 +248,7 @@ impl Hub {
                     .child(sort("sort-most", "Most used", ProjectSort::MostUsed))
                     .child(sort("sort-name", "Name", ProjectSort::Name)),
             )
-            .child(ui::icon_button("rescan", IconName::RefreshCw).tooltip_key("Rescan folders", "⌘R").on_click(cx.listener(|this, _, _, cx| this.rescan(cx))));
+            .child(ui::refresh_button("rescan", self.scanning).tooltip_key("Rescan folders", "⌘R").on_click(cx.listener(|this, _, _, cx| this.rescan(cx))));
 
         let stats = h_flex()
             .flex_shrink_0()
