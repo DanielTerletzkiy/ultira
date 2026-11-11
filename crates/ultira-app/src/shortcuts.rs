@@ -98,7 +98,7 @@ fn table() -> Vec<Shortcut> {
         s!("o", "O", OpenInIde, Scope::Pages(&["projects", "project"]), "Open in the preferred IDE"),
         s!("1", "1", TabReview, Scope::Pages(&["pulls"]), "Waiting for your review"),
         s!("2", "2", TabMine, Scope::Pages(&["pulls"]), "Opened by you"),
-        s!("3", "3", TabTicket, Scope::Pages(&["pulls"]), "Linked to the open ticket"),
+        s!("3", "3", TabTicket, Scope::Pages(&["pulls"]), "Linked to the pinned (or open) ticket"),
         s!("f", "F", NextFilter, Scope::Pages(&["pulls"]), "Next quick filter"),
         s!("w", "W", PinTicket, Scope::Pages(&["tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
         s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),

@@ -207,7 +207,7 @@ impl Hub {
     }
 
     /// The ticket the PR page's third tab is about: the one you work on, else the ticket whose
-    /// page is open. Never just the last ticket you looked at.
+    /// page the Tickets view still shows (the tab names it).
     pub(crate) fn pr_ticket(&self) -> Option<String> {
         self.context.as_ref().map(|c| c.key.clone()).or_else(|| self.current_issue().filter(|_| self.ticket_open).map(|i| i.summary.key.clone()))
     }
@@ -297,7 +297,8 @@ impl Hub {
             self.ticket_prs.insert(key, Found::default());
             return;
         }
-        let request = self.prs_looking.get(&key).map_or(0, |n| n + 1);
+        self.prs_request += 1;
+        let request = self.prs_request;
         self.prs_looking.insert(key.clone(), request);
         let id = self.issue_ids.get(&key).cloned().unwrap_or_default();
         let forges = self.forges.clone();

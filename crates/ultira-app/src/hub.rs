@@ -117,6 +117,8 @@ pub struct Hub {
     /// Tickets whose PR lookup is running, with the latest request's number (older answers
     /// are dropped).
     pub(crate) prs_looking: HashMap<String, u32>,
+    /// The last lookup's number; never reused, so a late answer can't pass for a newer one.
+    pub(crate) prs_request: u32,
     /// Open PRs you authored / waiting for your review, refreshed in the background.
     pub(crate) mine: Found,
     pub(crate) reviewing: Found,
@@ -240,6 +242,7 @@ impl Hub {
             pr_search,
             ticket_prs: HashMap::new(),
             prs_looking: HashMap::new(),
+            prs_request: 0,
             mine: Found::default(),
             reviewing: Found::default(),
             overview_loading: false,

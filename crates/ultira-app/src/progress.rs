@@ -70,15 +70,18 @@ impl Hub {
 
         let (next, pr_note) = match open {
             Some(pr) => {
-                let ahead = branches
-                    .iter()
-                    .find(|(project, branch)| pr.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(pr, *project))
-                    .map_or(0, |(project, branch)| self.to_push(*project, branch));
+                let local = branches.iter().find(|(project, branch)| pr.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(pr, *project));
+                let ahead = local.map_or(0, |(project, branch)| self.to_push(*project, branch));
                 let mut note = pr_note(pr);
                 if ahead > 0 {
                     note.push(format!("{ahead} to push"));
                 }
-                (Some(Next::OnPr { todo: pr_todo(pr), url: pr.url.clone() }), Some(note.join(" · ")))
+                let next = match (pr_todo(pr), local) {
+                    // Merging now would leave the local commits out.
+                    ("merge", Some((project, branch))) if ahead > 0 => Next::Push { project: *project, branch: branch.clone(), commits: ahead },
+                    (todo, _) => Next::OnPr { todo, url: pr.url.clone() },
+                };
+                (Some(next), Some(note.join(" · ")))
             }
             None if merged => (None, None),
             None => {
