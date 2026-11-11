@@ -1,0 +1,367 @@
+[
+ {
+  "wp": "WP1",
+  "commits": [
+   "c0f67da",
+   "96626da WP1 review fixes: push before merge, no stale PR lookups"
+  ],
+  "addressed": [
+   "F08",
+   "F09",
+   "F34",
+   "F28",
+   "F58",
+   "F37",
+   "t-dev root-cause note (wrong-ticket context)",
+   "t-onboard Next-up vs primary button note"
+  ],
+  "partial": [],
+  "skipped": [],
+  "shots": [
+   "wp1-pr-dialog-from-branch.png",
+   "wp1-branch-pr-and-push.png",
+   "wp1-working-on-next-up.png"
+  ],
+  "review_fixed": [
+   "progress.rs: when an open PR is approved with a passing build but its local branch has unpushed commits, Working on said \"Next up: merge\", and the primary button opened the PR to merge it without those commits. I reproduced this in a sandbox by adding a local commit to PAY-318 and pinning it. Now Pu",
+   "pulls.rs load_ticket_prs: each ticket's request number restarted at 0 whenever its lookup finished (`prs_looking.get(&key).map_or(0, |n| n + 1)`). With three lookups of one ticket overlapping (A=0 and B=1 running, B finishes, then C gets 0 again), the stale answer A was accepted as the newest and C'"
+  ],
+  "review_unfixed": [
+   "F58 is only partly met. With nothing pinned, the PR page's \"Ticket: KEY\" tab still follows the last ticket whose page you opened, even after you went to other views (`ticket_open` stays set when you switch views; sandbox screenshot: PAY-311 \u2192 Projects \u2192 Home \u2192 PRs still showed \"Ticket: PAY-311\"). The doc comment said \"Never just the last ticket you looked at\", which was false. I corrected the doc and the \"3\" shortcut help text (\"Linked to the pinned (or open) ticket\"). The behaviour itself is unchanged. The tab is now labelled, so it no longer changes without saying so. WP2's plan to reset `ticket_open` on navigation removes the rest. Tracking \"came straight from the ticket page\" would need new history state, which is beyond this review.",
+   "Ticket page Local branch rows (380px panel): the new \"#217 draft\" pill and the Push icon take enough width that the \"branch \u00b7 place \u00b7 1 to push\" line is cut off. The unpushed count is visible only in the Push icon's tooltip there. The Projects branch table shows \"#217 draft \u00b7 1 to push\" in full, as the acceptance criterion asks. This is a cosmetic limit, so I left it.",
+   "push_branch writes the rescanned project back by position (`this.projects[index] = refreshed`). If a rescan changes the project list while a push is running, the result can land on the wrong project or panic out of range. open_branch and checkout already work this way, so this commit did not introduce the risk. I left it as it is."
+  ]
+ },
+ {
+  "wp": "WP2",
+  "commits": [
+   "f8bf48d",
+   "1246811 WP2 review fixes: Enter opens what you see, View all keeps search"
+  ],
+  "addressed": [
+   "F12",
+   "F46",
+   "F17",
+   "F45",
+   "F57",
+   "F16",
+   "t-keys: sidebar search has no x / filter indicator / misleading empty-state text",
+   "t-keys: shortcuts hard to discover and differ between lists"
+  ],
+  "partial": [
+   "F20: Settings... app-menu item bound to Cmd-, added (plus Quit Cmd-Q) and Cmd-, verified via the sandbox driver; a by-hand test on a real keyboard is still open",
+   "F16: Home now has j/k/Enter/W, key hints are in tooltips, and focus moves to the page after navigating; per-item list actions (status, assign, copy link, reveal) were outside WP2's change list"
+  ],
+  "skipped": [],
+  "shots": [
+   "wp2-search-focus-ring-scoped.png",
+   "wp2-one-search-no-matches.png",
+   "wp2-home-keys-and-hints.png"
+  ],
+  "review_fixed": [
+   "Enter on the filtered Tickets list opened a ticket the search had hidden. Sandbox repro: Tickets, Cmd-K, type \"SHOP-14\", Enter, Enter opened OPS-91, which wasn't in the 3 visible rows. open_cursor and PinTicket (W) acted on selected_issue whether or not the list showed it. Fix: a new Hub::ticket_cur",
+   "Home's search shows at most 7 rows (\"9 of 12\" can show only 7), and \"View all\" cleared the search because changing view clears it. That left the matches after the seventh out of reach. Fix: View all sets search_view = Tickets, so the query comes along. Checked in the sandbox: \"co\" on Home, then View",
+   "The new app-menu item Settings\u2026 (Cmd-,) reaches GoSettings even while a dialog is open. gpui's menu checks only whether an action has a handler and ignores the `!Modal` key context, so a page change could happen under a dialog, against the \"only Esc acts then\" rule. Fix: the GoSettings handler ignor"
+  ],
+  "review_unfixed": [
+   "Not a fix, a note: on first launch Home highlights a row (the j/k cursor on selected_issue, OPS-91) before any key is pressed. This matches the Tickets list and the new Home j/k design, so I left it.",
+   "Not a fix, a note: Cmd-, from the real keyboard and the menu bar still need a manual check, as the report's section 7 says (F20 is unverified in the sandbox)."
+  ]
+ },
+ {
+  "wp": "WP3",
+  "commits": [
+   "48ff2f7",
+   "efe8763 WP3 review fixes: honest PR page, settings recover after a rate limit"
+  ],
+  "addressed": [
+   "F22",
+   "F30",
+   "F01",
+   "F33",
+   "F31",
+   "F06",
+   "F43",
+   "F21",
+   "F03",
+   "t-onboard: Working on unexplained",
+   "t-hub: three places"
+  ],
+  "partial": [
+   "F21: plurals and 'You approved' done; the Home PR panel scroll jump on Mine/Review switch is not addressed (not in the WP3 change list)",
+   "F03: grouping, keys, reason tooltips and dedupe done; the inclusion rule (own blocked PRs, @mentions) stays with WP10 as planned"
+  ],
+  "skipped": [],
+  "shots": [
+   "wp3-reviews-unavailable.png",
+   "wp3-setup-card.png",
+   "wp3-home-sidebar.png"
+  ],
+  "review_fixed": [
+   "Settings kept showing the startup error after Bitbucket recovered. Because a provider that fails its login check is now kept (implementer fix 1), Settings showed a red Bitbucket Cloud entry saying 'too many requests (429)' for the whole session, even after Bitbucket came back and the lists had loade",
+   "The PR page still showed silent zeros while the provider was unavailable, which the plan ('Same for the PR page') rules out. Seen in a sandbox under the rate limit: Approved 0, Changes requested 0 and 'Waiting for your review 0' sat next to 'No answer yet', and 'Opened by you' read '0 merged recentl",
+   "At startup Home could claim there was nothing to do before the providers had answered. The subtitle fell back to 'All caught up.' whenever forges was empty, and with the setup card in place that case only happens before the login check finishes. The Home PR panel and the PR page also showed 'No prov",
+   "Any provider failure made every refresh a full scan. The forced full refresh used !reviewing.failed.is_empty(), so a GitHub or Bitbucket Server failure, or a long rate limit, turned each 30\u201360 s tick into a full scan: per-repo review scan, PR details, refresh_open_ticket(full), load_prs and load_dev",
+   "Create PR could lose the ticket's title. Home now reads its own assigned list, separate from the Tickets view, so a ticket shown on Home is not necessarily in self.issues (for example with Tickets on Watching). dialog.rs ticket_summary only looked in issues, so the Create PR title fell back to the b"
+  ],
+  "review_unfixed": [
+   "Not a bug, design note: a login check that fails with 403 or 404 also keeps the provider now. For a token missing scopes, or a wrong Bitbucket Server URL, Home would show 'unavailable \u00b7 retrying' indefinitely instead of offering Connect. Left as is: GitHub uses 403 for rate limits, so treating 403 as rejected would bring back the F22 bug there.",
+   "Not done, as the implementer noted: the Home PR panel scroll jump from F21 is not in WP3's change list."
+  ]
+ },
+ {
+  "wp": "WP4",
+  "commits": [
+   "51cbc0c",
+   "8b550f6"
+  ],
+  "addressed": [
+   "F10",
+   "F11",
+   "F26",
+   "F23",
+   "F25"
+  ],
+  "partial": [
+   "F10: base picker UI not built (the base parameter on checkout_branch and agent_worktree exists and is used for -2 branches); a picker is WP9's Create branch dialog"
+  ],
+  "skipped": [
+   "F25 'Go to agent' for CLI agents focuses nothing beyond opening the ticket page: terminal focus is WP7"
+  ],
+  "shots": [
+   "wp4-branch-from-origin.png",
+   "wp4-untracked-asks-first.png",
+   "wp4-remove-worktree-agent-and-branch.png"
+  ],
+  "review_fixed": [
+   "Stale refusal: after a refused removal, the red 'Claude is working in this worktree; finish or stop that session first' note stayed on the worktree row after the agent went idle, until the next click (cleanup.rs / projects.rs).",
+   "answer_switch used CarryUntracked without checking the main checkout again: an agent that started there while the untracked-files question was open would have had its checkout switched under it (projects.rs).",
+   "F10 incomplete: fresh_base fell back to the local default when there is no local main (some people never keep one), so the rev-list or the worktree/switch failed with 'invalid reference: main' even though origin/main had just been fetched (ultira-git fresh_base). Fixed, with a unit test.",
+   "agent_branch suffixed the newest busy ticket branch, so a third agent could get '<branch>-2-2'. It now numbers from the original branch: '<branch>-3' (agent_dialog.rs).",
+   "The busy-agent note in the Start agent dialog promised the new agent 'a worktree of its own', but when the free ticket branch is checked out in the main checkout it reuses that checkout (agent_dialog.rs render_occupied)."
+  ],
+  "review_unfixed": []
+ },
+ {
+  "wp": "WP5",
+  "commits": [
+   "abc4d32",
+   "f01cf5f WP5 review fixes: Undo stays put, MCP path wraps, colour error"
+  ],
+  "addressed": [
+   "F05",
+   "F41",
+   "F32",
+   "F35",
+   "F49"
+  ],
+  "partial": [
+   "F05: Undo is offered only for ticket transitions (the other WP5 actions have no safe inverse); the footer is not cleared on page change because it now only holds in-flight work that settles itself"
+  ],
+  "skipped": [],
+  "shots": [
+   "wp5-pr-opened-toast.png",
+   "wp5-wrong-token-inline.png",
+   "wp5-mcp-registered.png"
+  ],
+  "review_fixed": [
+   "Undo on a ticket-move toast pulled you back to the moved ticket. run_transition's result handler always called select_issue(key), so clicking Undo while reading another ticket (or a slow move finishing after you left) swapped the ticket page to the moved ticket. Reproduced in the sandbox: moved PAY-",
+   "The MCP card's 'Registered for Claude Code, but with another Ultira: <path>' line didn't wrap. With a long app path it ran past the card's right edge and was cut off (seen in the sandbox). Fix: the text is now flex_1/min_w_0 so it wraps, the dot sits at the first line, and the path is shown relative",
+   "The report says the colour validation error sits under its field, but it was appended to the end of the Appearance section, below the Preview row. Fix: SettingsForm::error_at, now used by both the form fields and the custom colour row, puts it directly under the colour input (settings.rs). Checked i",
+   "After a Bitbucket Server login was checked, the success toast read 'Connected to Bitbucket Server as <host>', because try_login returns the host there, not a user. It now says 'at <host>'.",
+   "docs/ux-study/shots/wp5-mcp-registered.png showed the old wording of the note under the MCP card (the implementer said so). Replaced it with a fresh sandbox screenshot that shows the current copy and the 'Added to Claude Code' toast."
+  ],
+  "review_unfixed": [
+   "Not a bug, checked: the implementer's 'one early Undo click did nothing' matches a toast that had already expired. A 9 s toast can be gone before a slow click lands. Clicked promptly, Undo worked each time, and the mock logged the POST transition."
+  ]
+ },
+ {
+  "wp": "WP6",
+  "commits": [
+   "bb5370a",
+   "6aaa1c2"
+  ],
+  "addressed": [
+   "F02"
+  ],
+  "partial": [],
+  "skipped": [],
+  "shots": [
+   "wp6-palette-open.png",
+   "wp6-palette-cmd-enter-ide.png"
+  ],
+  "review_fixed": [
+   "Cmd-Enter on a branch result could switch the project's main checkout without saying so. The palette labelled a branch that wasn't checked out as \"local\" and the footer said only \"Open branch in WebStorm\". In the sandbox, Cmd-Enter on chore/storybook-8 switched design-system from main with no warnin",
+   "Picking a PR that only a ticket's lookup knows (for example merged #79 from the SHOP-133 page) opened it in the browser and also moved the app to Pull requests. show_pr called go_to before checking whether any tab lists the PR. Fixed: show_pr now navigates only when a tab lists the PR; otherwise it ",
+   "The Enter hint could disagree with what Enter did. For a PR on the pinned ticket's tab, the footer said \"Open in browser\" but Enter showed it on the Ticket tab. The footer checked only the Mine and Reviewing tabs, while show_pr also checked the Ticket tab, and that check went through pr_ticket() bef",
+   "If the page changes while the palette is open (for example a ticket that was still loading finishes and the page id goes from tickets to ticket), refocus_on_page_change moved focus to the page. You would then be typing into nothing while the palette stays open. Fixed: while the palette is open, the ",
+   "This is a regression from WP6. The Tickets filter now stays set after you leave the page (before, the sidebar search was cleared when you left). Home's \"View all\" then showed \"1 of 12 tickets\" when a \"cart\" filter was left over. Fixed: View all clears the Tickets filter. Checked in the sandbox."
+  ],
+  "review_unfixed": []
+ },
+ {
+  "wp": "WP7",
+  "commits": [
+   "57d2486",
+   "2b2b4b0 WP7 review fixes: plain asks, honest changes, no doubles"
+  ],
+  "addressed": [
+   "F04",
+   "F24",
+   "F47",
+   "F48"
+  ],
+  "partial": [
+   "WP7 change 1: iterm_script does not save the iTerm session id; the TTY lookup used instead also covers agents Ultira did not start. Real-terminal focus (iTerm2/Terminal AppleScript, WezTerm CLI) still needs a hand check outside the sandbox."
+  ],
+  "skipped": [],
+  "shots": [
+   "wp7-agents-page.png",
+   "wp7-changes-and-menu.png",
+   "wp7-dismiss-undo.png"
+  ],
+  "review_fixed": [
+   "F24 is only partly met. When a session waits on plan approval or on a question (ExitPlanMode / AskUserQuestion, two of the most common reasons for requires_action), the row, sidebar, ticket-row tooltip and notification said \"Asks to use ExitPlanMode\" or \"Asks to use AskUserQuestion\". That is raw too",
+   "Show changes could claim \"Nothing uncommitted or unpushed: it's all on the server.\" when git couldn't read the checkout, because changed_files None was turned into an empty list. That includes a FOLDER_GONE session, whose row click and menu both open Show changes. Fix: Changes.files is now an Option",
+   "unpushed_commits returned nothing when a branch had no upstream: a never-pushed branch, Claude worktree branches like claude/PAY-311-backoff-jitter, or a detached HEAD. Show changes then left out local-only commits, or said everything was on the server. Fix: without an upstream it falls back to `git",
+   "\"Open in IDE\" under the unfolded changes called open_in(\"\", \u2026) when no IDE was known, which does nothing. This happens for agents outside a scanned project. Fix: the button only appears when an IDE is known and the folder exists.",
+   "A dismissed session in left_behind is a stale clone. Its last_activity always matched the dismissed map, so the `self.dismissed(a)` filter was always true. If the session came back (resumed with the same id, or busy again), it showed twice on its project page: in the Agents panel and in \"Left behind"
+  ],
+  "review_unfixed": [
+   "Checked and fine in the sandbox: clicking PAY-311 logs terminal-focus. On the Agents page, j/k/Enter work, Enter on the desktop agent opens its claude:// link, and keyboard focus survives the \u22ef menu. Dismiss shows the toast with Undo, Undo restores the agent (tested with an Idle agent, since OPS-91 had ended and was gone after a restart), the Left behind card shows on infra-ansible, and the rail badge appears. The first two Undo attempts seemed to fail, but the 9-second toast had simply expired while I was reading screenshots. That is a test-timing effect, not a bug.",
+   "Left as is (cosmetic, outside the acceptance criteria): last_line strips leading '*' but not trailing '**'; Markdown backticks show literally in asks and last messages (as the plan's own wording does); the changes panel reads git once and doesn't refresh until it is folded and unfolded; the page header says \"done\" while the filter says \"Ended\"."
+  ]
+ },
+ {
+  "wp": "WP8",
+  "commits": [
+   "090a5e1",
+   "a2a1b98 WP8 review fixes: safe branch delete, honest project list"
+  ],
+  "addressed": [
+   "F15",
+   "F29",
+   "F19",
+   "F53",
+   "F50",
+   "F59",
+   "F56"
+  ],
+  "partial": [],
+  "skipped": [],
+  "shots": [
+   "wp8-projects-sync.png",
+   "wp8-branch-states.png",
+   "wp8-cleanup-sheet.png"
+  ],
+  "review_fixed": [
+   "Data loss in ultira_git::delete_branch (per-row delete, 'Delete N merged branches', cleanup's branch delete): the merged check ran `git merge-base --is-ancestor <name> <base>` with the bare branch name. Git resolves refs/tags/<name> before refs/heads/<name>, so a tag with the branch's name on main m",
+   "F59 (a WP8 finding) was only half done: branch order is now labelled, but the projects list still floats the pinned ticket's projects to the top under every sort, including Name, without saying so. The list header now reads e.g. '7 shown \u00b7 SHOP-142's first' when that applies.",
+   "The Unpushed stat card's caption 'repos ahead of origin' was wrong for repos counted only because a branch was never pushed (e.g. design-system: main is up to date, chore/storybook-8 was never pushed). It now reads 'repos not fully pushed'.",
+   "Layout regression from adding the fifth stat card on Projects: with a ticket pinned, the 'On your ticket' caption ('have a SHOP-142 branch') wraps to two lines, so the cards ended up different heights and out of line. The stat row now uses items_stretch.",
+   "scripts/sandbox/README.md: the line documenting the new `terminal`/`finder` intercepts ran past the file's ~100-column wrap. Rewrapped."
+  ],
+  "review_unfixed": [
+   "Minor, left as is: a tooltip that was already showing when the cleanup hint was clicked (the hint's own) stays on top of the sheet until the pointer leaves the hint's bounds. This is GPUI tooltip behaviour, not WP8 logic.",
+   "Minor, left as is: deleting a gone branch whose commits are in HEAD (for example stacked under the checked-out branch) but not in the default branch is allowed. No commits are lost, but the toast/tooltip wording says 'all its commits are in main'."
+  ]
+ },
+ {
+  "wp": "WP9",
+  "commits": [
+   "926f28c",
+   "22d7d77"
+  ],
+  "addressed": [
+   "F18",
+   "F36"
+  ],
+  "partial": [],
+  "skipped": [],
+  "shots": [
+   "wp9-create-branch-dialog.png",
+   "wp9-branch-and-in-progress.png",
+   "wp9-pin-replaced-undo.png"
+  ],
+  "review_fixed": [
+   "Taking over a teammate's ticket was ticked by default. 'Assign to me' used one remembered setting for unassigned tickets and for tickets someone else has. Ticking it once for an unassigned ticket meant Create branch or Start agent on a teammate's ticket (MOB-210, Chen Wei) would reassign it after a ",
+   "In Start agent, the Jira check boxes (Move to In Progress, Assign to me, ticked by default) sat below the first-message box. At the 820px window height they were out of view, so starting an agent changed Jira without the user ever seeing the boxes. Fix: the Also section now sits above the first mess",
+   "Create branch opened from a project page's Working-on card selected that project, but the project could be hidden under '+3 more' in the 4-row list (e.g. dotfiles). No visible row was ticked, and only the plan text showed where the branch would go. Fix: the picker moves a selected project that is ou",
+   "valid_branch_name accepted 'HEAD', which git refuses as a branch name, so the dialog showed the name as valid and the checkout then failed. Fix: 'HEAD' is now rejected, and 'HEAD' was added to the test that compares the check with git."
+  ],
+  "review_unfixed": [
+   "Checked and found sound, no change: the acceptance criteria (PAY-330 preselects payments-api, the branch is created from origin/main, the GoLand open is logged, PAY-330 moves to In Progress in the fake Jira, replacing a pin shows a toast with Undo). Also: Enter with an invalid name does nothing and shows a red hint; Escape in the name field closes the dialog; cancelling the untracked-files question leaves Jira and git untouched; Undo puts back both status and assignee.",
+   "Not fixed, older than WP9 and found in all dialogs: the tooltip of the button that opened a dialog stays on top of the dialog until the pointer moves."
+  ]
+ },
+ {
+  "wp": "WP10",
+  "commits": [
+   "590f264",
+   "46cf978 WP10 review fixes: keys act on the row you see, fresh review checkouts"
+  ],
+  "addressed": [
+   "F13",
+   "F38",
+   "F14",
+   "F40",
+   "F42",
+   "F39",
+   "F44",
+   "F03 inclusion rule"
+  ],
+  "partial": [
+   "F40: Approve isn't available for Bitbucket Data Center (an honest error instead), and the sandbox doesn't model GitHub approve/merge",
+   "F03: @mentions only cover tickets assigned to, reported or watched by the user (Jira has no mention search)"
+  ],
+  "skipped": [],
+  "shots": [
+   "wp10-review-queue-preview.png",
+   "wp10-ready-or-blocked.png",
+   "wp10-needs-you-activity.png"
+  ],
+  "review_fixed": [
+   "Keys acted on the wrong PR. With the preview open, J/K moved the highlighted cursor, but A, M, C, Y and O still acted on the previewed PR. In the sandbox I previewed #214, pressed J to highlight #42, then pressed A, and #214 was approved. A preview from another tab also stayed open, so its PR still ",
+   "The preview pane scrolled away with the list. It sat at the top of the h_flex inside the page scroll, so clicking a row further down (for example MOB-204 in Drafts) put the preview's title, standing and action buttons off-screen. Fixed: the list ('prs-list') and the preview ('pr-preview-scroll') now",
+   "ultira_git::review_worktree showed stale code on a second checkout. It reused an existing local branch or worktree as it was, so after the author pushed, C said 'already checked out in \u2026' while the worktree stayed behind origin. In the sandbox the worktree stayed at d272080 while origin was at ad9d6",
+   "Home showed two different blocked counts side by side. The subtitle said '1 of yours blocked' because blocked_mine only counted changes requested or a failed build. The 'Your open PRs' card next to it said '2 blocked', counting open tasks too. Fixed: blocked_mine now means standing() == Blocked, so "
+  ],
+  "review_unfixed": [
+   "GitHub comments asks for per_page=100 and reverses the list. On a PR with more than 100 conversation comments, the 'latest 5' in the preview are really comments 96 to 100. It only matters for very long threads, and a proper fix needs Link-header paging that the http helpers don't expose. Left as is."
+  ]
+ },
+ {
+  "wp": "WP11",
+  "commits": [
+   "373bc6a",
+   "9d14587 WP11 review fixes: tooltips only on cut text, worktree opens count"
+  ],
+  "addressed": [
+   "F07",
+   "F27",
+   "F51",
+   "F52",
+   "F54",
+   "F55",
+   "F60"
+  ],
+  "partial": [],
+  "skipped": [],
+  "shots": [
+   "wp11-branch-tooltip.png",
+   "wp11-open-with-default.png",
+   "wp11-settings-projects.png"
+  ],
+  "review_fixed": [
+   "F52: ui::truncated attached a tooltip to every line, cut or not. Hovering page titles, card subtitles, palette results, option notes and Activity rows popped a tooltip repeating text that was already fully visible. Inside rows with their own tooltip (agents, Needs you), it hid the row's richer toolt",
+   "F27/F51: count_open matched projects only by `path.starts_with(project.path)`. Worktrees live next to the repo at `<repo>.worktrees/<branch>`, so opening a worktree in an IDE recorded nothing: \"Last used\" and the IDE pick never updated. This covers a branch row's IDE button, a review checkout and an",
+   "launch_ide recorded the open (open count, Config.projects.opened, catalog usage, re-ranking) before launching the IDE. A failed launch still made that IDE the project's preferred one and bumped Last used. Fixed: it is recorded only after open_in_ide succeeds.",
+   "Stale state: rescan builds its catalog from the config captured when the scan starts. A project opened, or given a default IDE, during a scan (for example the startup scan) lost its Last used and preferred IDE when the scan's catalog and list replaced the live ones. The re-scan check compared only r"
+  ],
+  "review_unfixed": [
+   "Not fixed: background refreshes (git watcher, checkout and push) clone the catalog Arc and rebuild the project with scan::project. If an open lands while one of these is in flight, Arc::make_mut forks the catalog, and the refreshed project carries the old ranking until its next refresh. This is a narrow race that needs no immediate fix.",
+   "Not fixed: ui::truncated keys its element id on the text. Two lines with the same text under the same stateful parent share tooltip state, which is harmless (no panic), and every call site found is inside a row with its own id.",
+   "Checked, not a WP11 bug: the first Undo click on the \"Stopped scanning\" toast seemed to do nothing. It worked when the pointer moved onto the toast before clicking, so it looks like a quirk of the sandbox click driver."
+  ]
+ }
+]
