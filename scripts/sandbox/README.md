@@ -86,7 +86,8 @@ app/socket). The whole command may also be quoted as one argument: `sbx drive NA
 
 `actions.log` lines are `<rfc3339>\t<kind>\t<detail>`. The app writes kinds like `browser`,
 `notification`, `ide`, `agent`, `clipboard`, `terminal-focus` (a terminal agent's tab brought to
-the front), `terminal` (a terminal window opened in a folder) and `finder` (Reveal in Finder). Two more come from the sandbox's safety nets:
+the front), `terminal` (a terminal window opened in a folder) and `finder` (Reveal in Finder).
+Two more come from the sandbox's safety nets:
 
 - `exec`: `SBX/bin` holds stand-ins for `open`, `osascript`, `pbcopy`, `gh` (always "not logged
   in"), `claude` (also as `SBX/home/.local/bin/claude`, where Ultira looks for the CLI), `code`,

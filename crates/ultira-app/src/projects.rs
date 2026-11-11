@@ -318,6 +318,11 @@ impl Hub {
         let unpushed = self.projects.iter().filter(|p| !p.unpushed_branches().is_empty()).count();
         let only_unpushed = self.project_filter == ProjectFilter::Unpushed;
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
+        // The pinned ticket's projects float to the top under any sort (`apply_filter`): say so.
+        let shown = match self.context.as_ref().filter(|ctx| self.visible.iter().any(|&i| self.projects[i].has_branch_for(&ctx.key))) {
+            Some(ctx) => format!("{} shown · {}'s first", self.visible.len(), ctx.key),
+            None => format!("{} shown", self.visible.len()),
+        };
 
         let sort = |id: &'static str, label: &'static str, value: ProjectSort| {
             ui::segment(id, label, self.project_sort == value).on_click(cx.listener(move |this, _, _, cx| this.set_project_sort(value, cx)))
@@ -347,12 +352,14 @@ impl Hub {
 
         let stats = h_flex()
             .flex_shrink_0()
+            // Five cards: a pinned ticket's caption may take two lines, the others stay as tall.
+            .items_stretch()
             .gap_4()
             .child(ui::stat_card(IconName::FolderGit2, "Repositories", self.projects.len().to_string(), caption(if self.scanning { "scanning…".into() } else { "found locally".into() })))
             .child(ui::stat_card(IconName::FilePen, "With changes", changed.to_string(), caption("uncommitted work".into())))
             .child(ui::stat_card(IconName::GitFork, "Worktrees", worktrees.to_string(), caption("extra checkouts".into())))
             .child(
-                ui::stat_card(IconName::CloudUpload, "Unpushed", unpushed.to_string(), caption(if only_unpushed { "only these shown".into() } else { "repos ahead of origin".into() }))
+                ui::stat_card(IconName::CloudUpload, "Unpushed", unpushed.to_string(), caption(if only_unpushed { "only these shown".into() } else { "repos not fully pushed".into() }))
                     .id("stat-unpushed")
                     .cursor_pointer()
                     .when(only_unpushed, |el| el.border_color(theme::tint(theme::accent(), 0.6)))
@@ -370,7 +377,7 @@ impl Hub {
         let table = ui::card()
             .flex_1()
             .min_h(px(320.))
-            .child(ui::card_header(if only_unpushed { "With unpushed commits" } else { "All projects" }, format!("{} shown", self.visible.len())))
+            .child(ui::card_header(if only_unpushed { "With unpushed commits" } else { "All projects" }, shown))
             .child(
                 h_flex()
                     .px_5()

@@ -670,11 +670,13 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<DeletedBranch> {
     if default.as_deref() == Some(branch) {
         bail!("{branch} is the default branch");
     }
-    let mut bases = ["HEAD".to_string()].into_iter().chain(default.iter().flat_map(|d| [d.clone(), format!("origin/{d}")]));
-    if !bases.any(|base| git(repo, &["merge-base", "--is-ancestor", branch, &base]).is_ok()) {
+    // Full ref names: a tag called like the branch (or like the default branch) must not
+    // stand in for it.
+    let tip = git(repo, &["rev-parse", &format!("refs/heads/{branch}")])?.trim().to_string();
+    let mut bases = ["HEAD".to_string()].into_iter().chain(default.iter().flat_map(|d| [format!("refs/heads/{d}"), format!("refs/remotes/origin/{d}")]));
+    if !bases.any(|base| git(repo, &["merge-base", "--is-ancestor", &tip, &base]).is_ok()) {
         bail!("it has commits that aren't in {}", default.as_deref().unwrap_or("HEAD"));
     }
-    let tip = git(repo, &["rev-parse", &format!("refs/heads/{branch}")])?.trim().to_string();
     let config = |key: &str| git(repo, &["config", "--get", &format!("branch.{branch}.{key}")]).ok().map(|v| v.trim().to_string());
     let upstream = config("remote").zip(config("merge"));
     git(repo, &["branch", "-D", branch])?;
@@ -1148,6 +1150,8 @@ mod tests {
 
         let err = delete_branch(&repo, "ABC-2").unwrap_err().to_string();
         assert!(err.contains("aren't in main"), "{err}");
+        sh(&repo, &["tag", "ABC-2", "main"]);
+        assert!(delete_branch(&repo, "ABC-2").is_err(), "a merged tag of the same name doesn't count");
         assert!(delete_branch(&repo, "main").is_err(), "never the default branch");
         let tip = git(&repo, &["rev-parse", "ABC-1"]).unwrap();
         let deleted = delete_branch(&repo, "ABC-1").unwrap();
