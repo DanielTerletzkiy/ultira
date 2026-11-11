@@ -255,8 +255,11 @@ impl Hub {
         let subtitle = if self.jira.is_some() { "In progress first, by priority" } else { "" };
         let card = ui::card().child(
             ui::card_header("My tickets", subtitle).child(
-                ui::outline_button("all-tickets", None, "View all").h(px(28.)).text_size(px(13.)).on_click(cx.listener(|this, _, _, cx| {
+                ui::outline_button("all-tickets", None, "View all").h(px(28.)).text_size(px(13.)).on_click(cx.listener(|this, _, window, cx| {
                     this.ticket_open = false;
+                    // All of them: a filter left on the Tickets list would hide some.
+                    let filter = this.ticket_search.clone();
+                    this.clear_search(&filter, window, cx);
                     if this.query != ultira_atlassian::IssueQuery::Assigned {
                         this.set_query(ultira_atlassian::IssueQuery::Assigned, cx);
                     }

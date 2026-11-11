@@ -168,7 +168,12 @@ impl Hub {
             return;
         }
         self.focused_page = page;
-        window.focus(&self.focus, cx);
+        // A page that changes under the palette (a ticket finished loading) leaves you typing
+        // there; Esc then gives focus to the page, the field you came from may be gone.
+        match self.palette.as_mut() {
+            Some(palette) => palette.return_focus = None,
+            None => window.focus(&self.focus, cx),
+        }
     }
 
     /// The filter box of this view's list, if it has one.

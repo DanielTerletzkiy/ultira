@@ -31,7 +31,7 @@ pub struct Palette {
     /// Tickets asked of Jira by exact key, because no loaded list has them.
     lookups: HashMap<String, Lookup>,
     /// Where focus was before the palette opened; Esc gives it back.
-    return_focus: Option<FocusHandle>,
+    pub(crate) return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
     _input_events: Subscription,
 }
@@ -258,17 +258,25 @@ impl Hub {
         cx.notify();
     }
 
+    /// The tab of the Pull requests page that lists the PR. That page shows no open ticket, so
+    /// the Ticket tab counts only for the pinned one.
+    fn pr_tab(&self, id: &str) -> Option<PrTab> {
+        [PrTab::Mine, PrTab::Reviewing, PrTab::Ticket]
+            .into_iter()
+            .filter(|&tab| tab != PrTab::Ticket || self.context.is_some())
+            .find(|&tab| self.prs_for(tab).pull_requests.iter().any(|p| p.identity() == id))
+    }
+
     /// The PR on its page: the tab that lists it, with the cursor on it.
     fn show_pr(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.go_to(View::PullRequests, cx);
-        let tab = [PrTab::Mine, PrTab::Reviewing, PrTab::Ticket].into_iter().find(|&tab| self.prs_for(tab).pull_requests.iter().any(|p| p.identity() == id));
-        let Some(tab) = tab else {
-            // Only another ticket's lookup has it: its page is the provider's.
+        let Some(tab) = self.pr_tab(id) else {
+            // Only another ticket's lookup has it: its page is the provider's, and you stay here.
             if let Some(url) = self.known_prs().find(|p| p.identity() == id).map(|p| p.url.clone()) {
                 crate::sandbox::open_url(cx, &url);
             }
             return;
         };
+        self.go_to(View::PullRequests, cx);
         self.set_pr_tab(tab, cx);
         if !self.shown_prs(cx).iter().any(|p| p.identity() == id) {
             self.pr_filter = PrFilter::All;
@@ -281,38 +289,49 @@ impl Hub {
     /// What Cmd-Enter does with `target` ("Open in IntelliJ IDEA"), when it has a place on disk
     /// and an IDE to open it in.
     fn ide_open(&self, target: &Target) -> Option<String> {
-        let (project, what) = match target {
-            Target::Project(index) => (*index, ""),
-            Target::Branch(index, _) => (*index, "branch "),
-            Target::Ticket(key) => (self.ticket_branch(key)?.0, "branch "),
-            Target::Pr(id) => (self.pr_branch(id)?.0, "branch "),
-            Target::Agent(id) => (self.agent_project(self.agents.iter().find(|a| &a.session_id == id)?)?, "folder "),
+        let (project, what, branch) = match target {
+            Target::Project(index) => (*index, "", None),
+            Target::Agent(id) => (self.agent_project(self.agents.iter().find(|a| &a.session_id == id)?)?, "folder ", None),
             Target::Action(_) => return None,
+            _ => {
+                let (index, branch) = self.target_branch(target)?;
+                (index, "branch ", Some(branch))
+            }
         };
         let ide = self.catalog.ide(&self.projects.get(project)?.preferred.as_ref()?.0)?;
-        Some(format!("Open {what}in {}", ide.name))
+        // Opening a branch may switch the checkout: said up front, like a branch row does.
+        let place = branch.map(|b| format!(" · {}", self.branch_place(project, &b).0)).unwrap_or_default();
+        Some(format!("Open {what}in {}{place}", ide.name))
+    }
+
+    /// The branch Cmd-Enter opens for a branch, ticket or PR result.
+    fn target_branch(&self, target: &Target) -> Option<(usize, String)> {
+        match target {
+            Target::Branch(index, branch) => Some((*index, branch.clone())),
+            Target::Ticket(key) => self.ticket_branch(key),
+            Target::Pr(id) => self.pr_branch(id),
+            Target::Project(_) | Target::Agent(_) | Target::Action(_) => None,
+        }
     }
 
     fn open_target_in_ide(&mut self, target: Target, cx: &mut Context<Self>) {
-        let branch = match target {
+        match target {
             Target::Project(index) => {
                 let project = &self.projects[index];
                 let (ide, path) = (project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default(), project.path.clone());
-                return self.open_in(&ide, path, cx);
+                self.open_in(&ide, path, cx);
             }
             Target::Agent(id) => {
                 let Some(agent) = self.agents.iter().find(|a| a.session_id == id) else { return };
                 let ide = self.agent_project(agent).and_then(|i| self.projects[i].preferred.as_ref()).map(|p| p.0.clone()).unwrap_or_default();
-                return self.open_in(&ide, agent.cwd.clone(), cx);
+                self.open_in(&ide, agent.cwd.clone(), cx);
             }
-            Target::Branch(index, branch) => Some((index, branch)),
-            Target::Ticket(key) => self.ticket_branch(&key),
-            Target::Pr(id) => self.pr_branch(&id),
-            Target::Action(_) => None,
-        };
-        // Like a branch row's Open: an existing checkout, a switch or a new worktree.
-        if let Some((index, branch)) = branch {
-            self.open_branch(index, branch, cx);
+            // Like a branch row's Open: an existing checkout, a switch or a new worktree.
+            target => {
+                if let Some((index, branch)) = self.target_branch(&target) {
+                    self.open_branch(index, branch, cx);
+                }
+            }
         }
     }
 
@@ -458,21 +477,14 @@ impl Hub {
             .into_iter()
             .flat_map(|i| {
                 let p = &self.projects[i];
-                let status = p.status.as_ref();
-                status.into_iter().flat_map(|s| &s.branches).filter_map(move |b| {
-                    let place = if p.branch() == Some(b.as_str()) {
-                        "checked out"
-                    } else if status.and_then(|s| s.worktree_for(b)).is_some() {
-                        "in a worktree"
-                    } else {
-                        "local"
-                    };
+                p.status.iter().flat_map(|s| &s.branches).filter_map(move |b| {
                     Some(Hit {
                         score: score(q, &[b])?,
                         icon: IconName::GitBranch,
                         hex: VIOLET,
                         title: b.clone(),
-                        detail: format!("{} · {place}", p.name),
+                        // Where it is, or what opening it does ("switches from main"), as on its row.
+                        detail: format!("{} · {}", p.name, self.branch_place(i, b).0),
                         keys: None,
                         target: Target::Branch(i, b.clone()),
                     })
@@ -540,14 +552,14 @@ impl Hub {
         }
         let open = chosen.as_ref().map(|hit| match &hit.target {
             Target::Ticket(_) => "Open ticket",
-            Target::Pr(id) if [PrTab::Mine, PrTab::Reviewing].into_iter().any(|t| self.prs_for(t).pull_requests.iter().any(|p| &p.identity() == id)) => "Show in Pull requests",
+            Target::Pr(id) if self.pr_tab(id).is_some() => "Show in Pull requests",
             Target::Pr(_) => "Open in browser",
             Target::Project(_) | Target::Branch(..) => "Open project",
             Target::Agent(_) => "Go to agent",
             Target::Action(_) => "Run",
         });
         let in_ide = chosen.as_ref().and_then(|hit| self.ide_open(&hit.target));
-        let hint = |keys: &'static str, text: String| h_flex().gap_1p5().child(ui::kbd(keys)).child(text);
+        let hint = |keys: &'static str, text: String| h_flex().gap_1p5().child(ui::kbd(keys).flex_shrink_0()).child(div().min_w_0().truncate().child(text));
 
         Some(
             div()
@@ -630,7 +642,8 @@ impl Hub {
                                 .text_color(c(TEXT_FAINT))
                                 .child(hint("↑↓", "Move".into()))
                                 .when_some(open, |el, open| el.child(hint("⏎", open.into())))
-                                .when_some(in_ide, |el, text| el.child(hint("⌘⏎", text)))
+                                // The longest hint: it gives way, so Esc stays in view.
+                                .when_some(in_ide, |el, text| el.child(hint("⌘⏎", text).min_w_0()))
                                 .child(div().flex_1())
                                 .child(hint("Esc", "Close".into())),
                         ),
