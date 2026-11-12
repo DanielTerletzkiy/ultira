@@ -124,9 +124,13 @@ impl Hub {
 
     /// Worktrees across all projects that can be cleaned up, minus those you chose to keep.
     pub(crate) fn cleanable_worktrees(&self) -> Vec<(usize, &Worktree)> {
-        self.linked_worktrees()
-            .filter(|(i, w)| !self.cleanup.kept.contains(&w.path) && self.worktree_verdict(*i, w).is_some_and(|v| v.cleanable))
-            .collect()
+        (0..self.projects.len()).flat_map(|i| self.finished_worktrees(i).into_iter().map(move |w| (i, w))).collect()
+    }
+
+    /// One project's worktrees that can be cleaned up, minus those you chose to keep.
+    pub(crate) fn finished_worktrees(&self, project: usize) -> Vec<&Worktree> {
+        let linked = self.projects[project].status.iter().flat_map(|s| s.worktrees.iter().filter(|w| !w.is_main));
+        linked.filter(|w| !self.cleanup.kept.contains(&w.path) && self.worktree_verdict(project, w).is_some_and(|v| v.cleanable)).collect()
     }
 
     /// Finished worktrees left alone because an agent is still in there.

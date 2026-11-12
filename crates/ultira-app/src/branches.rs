@@ -29,13 +29,13 @@ pub(crate) fn listed_branches(status: &RepoStatus) -> Vec<&str> {
 
 impl Hub {
     pub(crate) fn render_branches(&self, index: usize, status: &RepoStatus, cx: &mut Context<Self>) -> Div {
-        let merged = self.merged_branches(index);
+        let merged = self.cleanup_branches(index);
         let rows: Vec<AnyElement> = listed_branches(status).into_iter().enumerate().map(|(i, branch)| self.render_branch(index, status, i, branch, cx)).collect();
         let hidden = status.branches.len().saturating_sub(MAX_BRANCHES);
         ui::card()
             .flex_shrink_0()
             .child(ui::card_header("Branches", format!("{} local · current and default first, then latest commit", status.branches.len())).when(!merged.is_empty(), |el| {
-                let tip = format!("Deletes {} (asks first): all their commits are in {}. Undo brings them back.", merged.join(", "), status.default_branch.as_deref().unwrap_or("the default branch"));
+                let tip = format!("Deletes {} (asks first): all their commits are in {}. Undo brings them back.", crate::bulk::name_list(&merged), status.default_branch.as_deref().unwrap_or("the default branch"));
                 let label = if merged.len() == 1 { "Delete 1 merged branch".to_string() } else { format!("Delete {} merged branches", merged.len()) };
                 el.child(
                     ui::outline_button("delete-merged", Some(IconName::GitBranchMinus), label)
@@ -177,19 +177,6 @@ impl Hub {
         let held = status.branch.as_deref() == Some(branch) || status.worktrees.iter().any(|w| w.branch.as_deref() == Some(branch));
         let gone = status.branch_info.get(branch).is_some_and(|i| i.upstream_gone);
         !held && status.default_branch.as_deref() != Some(branch) && (gone || self.branch_finished(index, branch))
-    }
-
-    /// Deletable branches git sees fully merged, so deleting them can't fail on that. The pinned
-    /// ticket's branches stay out of it: that work is still going on.
-    fn merged_branches(&self, index: usize) -> Vec<String> {
-        let Some(status) = self.projects[index].status.as_ref() else { return Vec::new() };
-        let pinned = |b: &str| self.context.as_ref().is_some_and(|t| ultira_git::branch_mentions(b, &t.key));
-        status
-            .branches
-            .iter()
-            .filter(|b| status.branch_info.get(*b).is_some_and(|i| i.merged) && self.deletable_branch(index, b) && !pinned(b))
-            .cloned()
-            .collect()
     }
 
     /// Deleting branches in bulk names every one first.

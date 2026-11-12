@@ -188,7 +188,8 @@ impl Hub {
         }
         self.dialog_was_open = dialog_open;
         // The palette gives focus back itself: to the field you came from, or to the page it opened.
-        self.modal_open = dialog_open || self.status_menu.is_open() || self.palette.is_some();
+        // So does the cleanup confirm, to the page.
+        self.modal_open = dialog_open || self.status_menu.is_open() || self.palette.is_some() || self.bulk.ask.is_some();
 
         let page = self.page_id();
         if self.focused_page == page {
@@ -342,6 +343,8 @@ impl Hub {
             }
         } else if self.branch_dialog.is_some() {
             self.branch_dialog = None;
+        } else if self.bulk.ask.is_some() {
+            self.close_cleanup_ask(window, cx);
         } else if self.pr_dialog.is_some() {
             if !self.pr_dialog.as_ref().is_some_and(|d| d.busy) {
                 self.pr_dialog = None;
