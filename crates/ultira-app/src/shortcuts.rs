@@ -120,6 +120,7 @@ fn table() -> Vec<Shortcut> {
         s!("3", "3", TabTicket, Scope::Pages(&["pulls"]), "Linked to the pinned (or open) ticket"),
         s!("f", "F", NextFilter, Scope::Pages(&["pulls"]), "Next quick filter"),
         s!("space", "Space", TogglePreview, Scope::Pages(&["pulls"]), "Preview the selected pull request (or close it)"),
+        s!("space", "Space", TogglePreview, Scope::Pages(&["agents"]), "Peek at the selected agent's recent activity (or close it)"),
         s!("o", "O", OpenInBrowser, Scope::Pages(&["pulls"]), "Open it in Bitbucket or GitHub"),
         s!("c", "C", CheckOutPr, Scope::Pages(&["pulls"]), "Check its branch out in a worktree and open the IDE"),
         s!("y", "Y", CopyBranch, Scope::Pages(&["pulls"]), "Copy its branch name"),
@@ -154,6 +155,7 @@ impl Hub {
             View::PullRequests => "pulls",
             View::Projects if self.project_open && self.selected.is_some() => "project",
             View::Projects => "projects",
+            View::Agents if self.agents_page.worktrees => "worktrees",
             View::Agents => "agents",
             View::Settings => "settings",
         }
@@ -180,8 +182,7 @@ impl Hub {
             || self.agent_dialog.is_some()
             || self.branch_dialog.is_some()
             || self.pr_dialog.is_some()
-            || self.confirm.is_some()
-            || self.cleanup.open;
+            || self.confirm.is_some();
         self.focus_confirm(window, cx);
         if self.dialog_was_open && !dialog_open {
             window.focus(&self.focus, cx);
@@ -282,7 +283,13 @@ impl Hub {
                 narrowing.filter = narrowing.filter.next(tab);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
+            .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
+                if this.view == View::Agents {
+                    this.peek_at_cursor(cx);
+                } else {
+                    this.toggle_preview(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &CheckOutPr, _, cx| this.on_pr_target(Hub::checkout_pr, cx)))
             .on_action(cx.listener(|this, _: &CopyBranch, _, cx| this.on_pr_target(Hub::copy_branch, cx)))
             .on_action(cx.listener(|this, _: &ApprovePr, _, cx| this.on_pr_target(Hub::approve_pr, cx)))
@@ -310,6 +317,10 @@ impl Hub {
             "pulls" => self.refresh_prs(cx),
             "projects" | "project" => self.rescan(cx),
             "agents" => self.refresh_agents(cx),
+            "worktrees" => {
+                self.rescan(cx);
+                self.refresh_agents(cx);
+            }
             "home" => {
                 if self.jira.is_some() {
                     self.load_issues(cx);
@@ -351,8 +362,6 @@ impl Hub {
             }
         } else if self.confirm_remove.is_some() {
             self.confirm_remove = None;
-        } else if self.cleanup.open {
-            self.cleanup.open = false;
         } else if let Some(input) = typed_in {
             self.clear_search(&input, window, cx);
         } else if !self.focus.is_focused(window) {
@@ -365,6 +374,10 @@ impl Hub {
             self.project_open = false;
         } else if let Some(input) = self.list_search().filter(|i| !i.read(cx).value().is_empty()).cloned() {
             self.clear_search(&input, window, cx);
+        } else if self.view == View::Agents && self.agents_page.worktrees {
+            self.agents_page.worktrees = false;
+        } else if self.view == View::Agents && self.agents_page_peek() {
+            self.agents_page.peek = None;
         } else if self.view == View::Projects && self.project_filter != ProjectFilter::All {
             self.set_project_filter(ProjectFilter::All, cx);
         } else if self.view == View::PullRequests && self.pr_filters.of(self.pr_tab).filter != PrFilter::All {

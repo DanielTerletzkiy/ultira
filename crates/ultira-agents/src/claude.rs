@@ -3,25 +3,38 @@
 //! `~/.claude/projects/<folder slug>/<session id>.jsonl` show when it last did something.
 //! Neither is a documented format, so parsing is lenient and unknown values degrade gracefully.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::{Agent, Source, State, Surface, Tool, alive, millis, modified};
+use crate::transcript::Transcript;
+use crate::{Agent, Source, State, Step, Surface, Tool, Usage, alive, millis, modified};
 
 pub struct ClaudeCode {
     home: PathBuf,
+    transcripts: Mutex<Transcripts>,
+}
+
+/// The transcripts of running sessions, as far as they were read, with the listing that last
+/// needed each: those of sessions gone since are dropped.
+#[derive(Default)]
+struct Transcripts {
+    listing: u64,
+    read: HashMap<PathBuf, (u64, Transcript)>,
 }
 
 impl ClaudeCode {
     /// `$CLAUDE_CONFIG_DIR` or `~/.claude`, when it has a session registry.
     pub fn detect() -> Option<Self> {
         let home = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| Some(dirs::home_dir()?.join(".claude")))?;
-        home.join("sessions").is_dir().then_some(ClaudeCode { home })
+        home.join("sessions").is_dir().then(|| ClaudeCode::at(home))
     }
 
     pub fn at(home: impl Into<PathBuf>) -> Self {
-        ClaudeCode { home: home.into() }
+        ClaudeCode { home: home.into(), transcripts: Mutex::default() }
     }
 
     /// The transcript of a session: under the folder's slug, or anywhere if the slug rules change.
@@ -54,6 +67,7 @@ impl ClaudeCode {
             .chain(transcript.as_deref().and_then(modified))
             .max();
         let tail = transcript.as_deref().map(read_tail).unwrap_or_default();
+        let (steps, usage) = transcript.map(|path| self.read_transcript(path, &cwd)).unwrap_or_default();
         Some(Agent {
             tool: Tool::Claude,
             pid: Some(pid),
@@ -68,11 +82,27 @@ impl ClaudeCode {
             ahead: None,
             pending: tail.pending,
             last_message: tail.said,
+            steps,
+            usage,
             session_id,
             cwd,
         })
     }
+
+    /// What the transcript at `path` says so far: its last steps and the tokens used.
+    fn read_transcript(&self, path: PathBuf, cwd: &Path) -> (Vec<Step>, Option<Usage>) {
+        let mut transcripts = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
+        let listing = transcripts.listing;
+        let (seen, transcript) = transcripts.read.entry(path.clone()).or_default();
+        *seen = listing;
+        transcript.update(&path, cwd);
+        (transcript.steps(), transcript.usage())
+    }
 }
+
+/// How much earlier than its process's start a session file may seem written: `ps` gives the
+/// start to the second.
+const STARTED_SLACK: Duration = Duration::from_secs(2);
 
 impl Source for ClaudeCode {
     fn tool(&self) -> Tool {
@@ -85,13 +115,39 @@ impl Source for ClaudeCode {
 
     fn agents(&self) -> Vec<Agent> {
         let Ok(dir) = std::fs::read_dir(self.home.join("sessions")) else { return Vec::new() };
-        dir.flatten()
+        let listing = {
+            let mut transcripts = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
+            transcripts.listing += 1;
+            transcripts.listing
+        };
+        let agents = dir
+            .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
             .filter_map(|p| serde_json::from_slice::<Value>(&std::fs::read(p).ok()?).ok())
             .filter(|v| v["kind"].as_str().is_none_or(|k| k == "interactive"))
             .filter_map(|v| self.parse(&v))
-            .collect()
+            .collect();
+        self.transcripts.lock().unwrap_or_else(|e| e.into_inner()).read.retain(|_, (seen, _)| *seen == listing);
+        agents
+    }
+
+    fn end(&self, agent: &Agent) -> Result<(), String> {
+        let pid = agent.pid.filter(|p| alive(*p)).ok_or("it has ended already")?;
+        // The number must still be this session's: an ended process's pid can be reused.
+        let path = self.home.join("sessions").join(format!("{pid}.json"));
+        let file = std::fs::read(&path).map_err(|_| "it has ended already")?;
+        let v: Value = serde_json::from_slice(&file).map_err(|e| e.to_string())?;
+        let same = v["sessionId"].as_str() == Some(agent.session_id.as_str()) || v["cwd"].as_str().is_some_and(|cwd| Path::new(cwd) == agent.cwd);
+        if !same {
+            return Err("its process runs another session now".into());
+        }
+        // A session that crashed leaves its file behind, and a later process may get its pid: a
+        // file written before the process started isn't that process's.
+        if modified(&path).zip(crate::started(pid)).is_some_and(|(written, started)| written + STARTED_SLACK < started) {
+            return Err("its process number belongs to another program now".into());
+        }
+        crate::terminate(pid)
     }
 }
 
@@ -191,7 +247,7 @@ fn tool_call(part: &Value) -> String {
     }
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((at, _)) => format!("{}…", text[..at].trim_end()),
         None => text.to_string(),
@@ -270,6 +326,48 @@ mod tests {
         // A subagent's lines don't count.
         let sidechain = line(serde_json::json!({ "type": "assistant", "isSidechain": true, "message": { "content": [{ "type": "text", "text": "sub" }] } }));
         assert_eq!(tail(&(said("Main.") + &sidechain)).said.as_deref(), Some("Main."));
+    }
+
+    #[test]
+    fn ends_a_session_only_while_its_process_runs_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut sleeper = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = sleeper.id();
+        write(&sessions, &format!("{pid}.json"), serde_json::json!({ "pid": pid, "sessionId": "abc", "cwd": tmp.path(), "status": "idle" }));
+        let claude = ClaudeCode::at(tmp.path());
+        let mut agent = claude.agents().pop().unwrap();
+        // The pid now runs some other session somewhere else.
+        let mine = agent.clone();
+        agent.session_id = "xyz".into();
+        agent.cwd = "/elsewhere".into();
+        assert!(claude.end(&agent).is_err());
+        assert!(alive(pid));
+        claude.end(&mine).unwrap();
+        assert!(!sleeper.wait().unwrap().success());
+    }
+
+    #[test]
+    fn leaves_alone_a_process_that_got_a_crashed_sessions_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = other.id();
+        let file = sessions.join(format!("{pid}.json"));
+        write(&sessions, &format!("{pid}.json"), serde_json::json!({ "pid": pid, "sessionId": "abc", "cwd": tmp.path(), "status": "idle" }));
+        // Left an hour before this process started, by a session that crashed.
+        let then = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(then).unwrap();
+        let claude = ClaudeCode::at(tmp.path());
+        let agent = claude.agents().pop().unwrap();
+        assert!(claude.end(&agent).is_err());
+        // A signal would have ended it by now (a killed child still counts as alive until reaped).
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

@@ -130,6 +130,10 @@ pub(crate) struct AgentsPage {
     pub(crate) cursor: Option<String>,
     /// Session id, and its changes once read.
     changes: Option<(String, Option<Changes>)>,
+    /// The row (where it's listed, session id) whose recent activity is unfolded.
+    pub(crate) peek: Option<(&'static str, String)>,
+    /// The page shows every worktree instead of the agents.
+    pub(crate) worktrees: bool,
 }
 
 /// What an agent's checkout holds that isn't on the server.
@@ -155,6 +159,8 @@ pub(crate) struct AgentTracking {
     /// Dismissed sessions that left uncommitted or unpushed work: their project page keeps
     /// listing them until the checkout is clean.
     left_behind: Vec<Agent>,
+    /// Sessions still running whose folder is gone, dismissed ones too.
+    pub(crate) orphans: Vec<Agent>,
 }
 
 impl Hub {
@@ -221,7 +227,7 @@ impl Hub {
                 };
                 // A session whose folder went away (its worktree was removed) has nothing left
                 // to work in, even while it stays open.
-                let (live, gone) = sources.list(stalled).into_iter().partition(|a| a.cwd.exists());
+                let (live, gone): (Vec<Agent>, Vec<Agent>) = sources.list(stalled).into_iter().partition(|a| a.cwd.exists());
                 (live, gone, reread(ended), reread(left))
             },
             |this, (live, gone, ended, left), cx| {
@@ -230,6 +236,7 @@ impl Hub {
                 let kept = std::mem::take(&mut this.agent_tracking.left_behind);
                 this.agent_tracking.left_behind =
                     kept.into_iter().map(|a| left.iter().find(|l| l.session_id == a.session_id).cloned().unwrap_or(a)).filter(left_work).collect();
+                this.agent_tracking.orphans = gone.clone();
                 let agents = this.merge_agents(live, gone, ended);
                 this.notify_agent_changes(&agents, cx);
                 if this.agents != agents {
@@ -455,6 +462,7 @@ impl Hub {
         if agent.state == State::Done {
             self.agents_page.filter = AgentFilter::All;
             self.agents_page.project = None;
+            self.agents_page.worktrees = false;
             self.agents_page.cursor = Some(agent.session_id.clone());
             self.go_to(View::Agents, cx);
             if !self.agents_page.changes.as_ref().is_some_and(|(id, _)| *id == agent.session_id) {
@@ -600,6 +608,7 @@ impl Hub {
                     )
                     .when_some(said, |el, (text, hex)| el.child(ui::truncated(text).text_size(px(13.)).text_color(c(hex)))),
             )
+            .when(crate::insight::roomy(place), |el| el.child(self.render_agent_stats(place, agent)))
             .child(
                 v_flex()
                     .flex_shrink_0()
@@ -608,8 +617,14 @@ impl Hub {
                     .child(ui::dot_pill(agent.state.label(), hex))
                     .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(since)),
             )
+            .when(crate::insight::roomy(place), |el| el.child(self.render_peek_button(place, agent, cx)))
             .child(self.agent_menu(place, agent, cx));
-        v_flex().flex_shrink_0().child(row).when_some(self.render_agent_changes(agent, cx), |el, changes| el.child(changes)).into_any_element()
+        v_flex()
+            .flex_shrink_0()
+            .child(row)
+            .when_some(self.render_agent_peek(place, agent), |el, peek| el.child(peek))
+            .when_some(self.render_agent_changes(agent, cx), |el, changes| el.child(changes))
+            .into_any_element()
     }
 
     /// ⋯ on an agent's row: everything that can be done with the session.
@@ -617,6 +632,7 @@ impl Hub {
         let hub = cx.entity().downgrade();
         let agent = agent.clone();
         let unfolded = self.agents_page.changes.as_ref().is_some_and(|(id, _)| *id == agent.session_id);
+        let orphan = self.orphans().iter().any(|a| a.session_id == agent.session_id);
         let id = SharedString::from(format!("{place}-menu-{}", agent.session_id));
         div()
             .id(id.clone())
@@ -635,6 +651,8 @@ impl Hub {
                     menu = menu.item(item("Bring to front", IconName::AppWindow, Hub::open_agent));
                 } else if agent.status != FOLDER_GONE {
                     menu = menu.item(item("Resume in a new terminal", IconName::SquareTerminal, Hub::resume_in_terminal));
+                } else if orphan {
+                    menu = menu.item(item("End session", IconName::CircleStop, Hub::ask_end_session));
                 }
                 menu = menu
                     .item(item("Copy resume command", IconName::Copy, Hub::copy_resume_command))
@@ -749,6 +767,7 @@ impl Hub {
     pub(crate) fn show_agents(&mut self, filter: AgentFilter, cx: &mut Context<Self>) {
         self.agents_page.filter = filter;
         self.agents_page.project = None;
+        self.agents_page.worktrees = false;
         self.go_to(View::Agents, cx);
     }
 
@@ -763,6 +782,9 @@ impl Hub {
 
     /// Agents (⌘5): every session with what it asks or said last and what it left behind.
     pub(crate) fn render_agents_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.agents_page.worktrees {
+            return self.render_worktrees_page(cx);
+        }
         let all: Vec<&Agent> = self.shown_agents().collect();
         let listed = self.listed_agents();
         let ended: Vec<Agent> = listed.iter().filter(|a| a.state == State::Done).map(|a| (*a).clone()).collect();
@@ -799,18 +821,21 @@ impl Hub {
     /// The Agents page's sidebar: by state, then by project.
     pub(crate) fn render_agent_filters(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let all: Vec<&Agent> = self.shown_agents().collect();
+        let agents_shown = !self.agents_page.worktrees;
         let mut out = vec![ui::section_label("Show").into_any_element()];
         for filter in AgentFilter::ALL {
             let n = all.iter().filter(|a| filter.matches(a)).count();
             out.push(
-                ui::nav_item(SharedString::from(format!("agent-filter-{filter:?}")), filter.icon(), filter.label(), Some(n), self.agents_page.filter == filter)
+                ui::nav_item(SharedString::from(format!("agent-filter-{filter:?}")), filter.icon(), filter.label(), Some(n), agents_shown && self.agents_page.filter == filter)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.agents_page.filter = filter;
+                        this.agents_page.worktrees = false;
                         cx.notify();
                     }))
                     .into_any_element(),
             );
         }
+        out.push(self.render_worktrees_nav(cx));
         let mut projects: Vec<(usize, usize)> = Vec::new();
         for i in all.iter().filter_map(|a| self.agent_project(a)) {
             match projects.iter_mut().find(|(p, _)| *p == i) {
@@ -823,11 +848,12 @@ impl Hub {
         }
         for (i, n) in projects {
             let path = self.projects[i].path.clone();
-            let active = self.agents_page.project.as_ref() == Some(&path);
+            let active = agents_shown && self.agents_page.project.as_ref() == Some(&path);
             out.push(
                 ui::nav_item(SharedString::from(format!("agent-project-{i}")), IconName::FolderGit2, self.projects[i].name.clone(), Some(n), active)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.agents_page.project = if active { None } else { Some(path.clone()) };
+                        this.agents_page.worktrees = false;
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -884,44 +910,6 @@ impl Hub {
             })
             .collect();
         Some(ui::card().flex_shrink_0().child(ui::card_header("Left behind", "Dismissed sessions whose work isn't committed or pushed yet")).children(rows).into_any_element())
-    }
-
-    /// "3 finished worktrees can be cleaned up" → the cleanup sheet, which lists them.
-    fn cleanup_hint(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let cleanable = self.cleanable_worktrees();
-        if cleanable.is_empty() {
-            return None;
-        }
-        let projects: std::collections::BTreeSet<usize> = cleanable.iter().map(|(p, _)| *p).collect();
-        let n = cleanable.len();
-        let skipped = self.skipped_worktrees().len();
-        Some(
-            h_flex()
-                .id("cleanup-hint")
-                .mx_5()
-                .mb_4()
-                .px_3()
-                .py_2()
-                .gap_2()
-                .rounded(px(8.))
-                .cursor_pointer()
-                .bg(c(crate::theme::SURFACE))
-                .hover(|el| el.bg(c(crate::theme::HOVER)))
-                .tooltip_text("Merged, remote branch deleted, folder deleted or untouched for 30 days — and nothing uncommitted. Click to see them.")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.cleanup.open = true;
-                    cx.notify();
-                }))
-                .child(gpui_kit::component::Icon::new(IconName::Trash).size(px(14.)).text_color(c(GREEN)))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .text_size(px(13.))
-                        .child(format!("{} in {} can be cleaned up", ui::count(n, "finished worktree"), ui::count(projects.len(), "project")))
-                        .when(skipped > 0, |el| el.child(div().text_color(c(TEXT_FAINT)).child(format!("{skipped} more skipped: an agent is inside")))),
-                )
-                .into_any_element(),
-        )
     }
 
     /// Ticket and project pages: the agents working there. On a ticket, `can_start` adds the
@@ -1109,6 +1097,8 @@ pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
         ahead: Some(0),
         pending: (state == State::NeedsInput).then(|| "to run `cargo test -p shipper`".into()),
         last_message: Some("Found where the log lines get dropped. Checking how it is tested.".into()),
+        steps: Vec::new(),
+        usage: Some(ultira_agents::Usage { input: 1_200, cache_write: 48_000, cache_read: 1_400_000 + mins * 9_000, output: 21_000, context: 64_000 }),
     };
     vec![
         agent("Fix HAProxy log shipping", project(0).join(".claude/worktrees/haproxy-logs"), "FFMTF-1531-haproxy-logs", State::NeedsInput, "requires_action", 2),

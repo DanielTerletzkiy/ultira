@@ -86,8 +86,9 @@ app/socket). The whole command may also be quoted as one argument: `sbx drive NA
 | also | `USER`, `LOGNAME`, `SHELL=/bin/zsh`, `LANG`/`LC_ALL=en_US.UTF-8`, `TMPDIR=SBX/tmp/`, `TERM`, `GIT_CONFIG_NOSYSTEM=1`, `RUST_BACKTRACE=1` (`RUST_LOG` passes through) |
 
 `actions.log` lines are `<rfc3339>\t<kind>\t<detail>`. The app writes kinds like `browser`,
-`notification`, `ide`, `agent`, `clipboard`, `terminal-focus` (a terminal agent's tab brought to
-the front), `terminal` (a terminal window opened in a folder) and `finder` (Reveal in Finder).
+`notification`, `ide`, `agent`, `agent-end` (a session ended), `clipboard`, `terminal-focus` (a
+terminal agent's tab brought to the front), `terminal` (a terminal window opened in a folder) and
+`finder` (Reveal in Finder).
 Two more come from the sandbox's safety nets:
 
 - `exec`: `SBX/bin` holds stand-ins for `open`, `osascript`, `pbcopy`, `gh` (always "not logged
@@ -206,6 +207,16 @@ Agents a tester starts from Ultira are stand-ins (the app registers an `sbx-…`
 sleeping process instead of launching Claude Code). The mock plays them like a real session:
 transcript lines after 20 s, 45 s, 90 s and 150 s, then the turn ends (`idle`) after ~3.5 minutes,
 so they read Working → Idle ("Claude finished" for terminal agents) instead of going Stalled.
+
+Transcripts are written like Claude Code's (`sbxlib.transcript_lines`): a reply is one line per
+part (text, each tool call) sharing its message id and `usage` (input, cache write, cache read,
+output; the output count grows to the final one on the last part), tool results follow as user
+lines, and a transcript that ends on tool calls is waiting on them. Token counts grow with the
+conversation, so the busy agent's total climbs with every heartbeat.
+
+Ending a session from Ultira (its worktree removed, or one left without a folder) is logged as
+`agent-end`; for a session the sandbox started it really ends: the sleeping process stops and its
+session file goes, as Claude Code's own does when it quits.
 
 ## Timeline
 

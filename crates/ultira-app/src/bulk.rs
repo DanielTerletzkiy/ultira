@@ -151,7 +151,7 @@ impl Job {
 /// alone with why.
 pub(crate) struct Ask {
     repos: Vec<AskRepo>,
-    /// Finished worktrees in the listed projects, which the worktree sheet removes.
+    /// Finished worktrees, all projects': the Worktrees view cleans them up.
     worktrees: usize,
     focus: FocusHandle,
 }
@@ -405,7 +405,7 @@ impl Hub {
     }
 
     /// Opens the confirm for deleting the merged branches of the listed projects.
-    fn ask_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_branch_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repos: Vec<AskRepo> = self
             .visible
             .iter()
@@ -426,7 +426,8 @@ impl Hub {
                 (!branches.is_empty() || !left_alone.is_empty()).then(|| AskRepo { path: p.path.clone(), name: p.name.clone(), default, branches, left_alone })
             })
             .collect();
-        let worktrees = self.visible.iter().map(|&i| self.finished_worktrees(i).len()).sum();
+        // What the Worktrees view, which "Review worktrees" opens, will offer: every project's.
+        let worktrees = self.cleanup_plan().0.len();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         self.bulk.ask = Some(Ask { repos, worktrees, focus });
@@ -464,10 +465,10 @@ impl Hub {
         self.run_job(Kind::Cleanup, repos, cx);
     }
 
-    /// Opens the finished-worktrees sheet in place of the confirm.
+    /// Opens Agents › Worktrees in place of the confirm, where the finished ones go together.
     fn review_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_cleanup_ask(window, cx);
-        self.cleanup.open = true;
+        self.show_worktrees(cx);
     }
 
     /// The Projects table's Fetch all, Pull all and Clean up, for the projects it lists.
@@ -488,7 +489,7 @@ impl Hub {
         let busy_tip = |tip: String| if running { "Another run is going; wait or cancel it first".to_string() } else { tip };
         let clean_tip = match (to_clean, worktrees) {
             (0, 0) => "Nothing to clean up in the listed projects".to_string(),
-            (0, w) => format!("No merged branches to delete; {} can go (asks first)", ui::count(w, "finished worktree")),
+            (0, w) => format!("No merged branches to delete; {} can go in Agents › Worktrees", ui::count(w, "finished worktree")),
             (b, _) => format!("Deletes {} after one confirm that names each; never the current, pinned or a worktree's branch, nor one without commits of its own", branches(b)),
         };
         let can = !running && listed > 0;
@@ -511,7 +512,7 @@ impl Hub {
             )
             .child(
                 action("clean-up", IconName::BrushCleaning, if to_clean > 0 { format!("Clean up {}", branches(to_clean)) } else { "Clean up".into() }, busy_tip(clean_tip), can_clean)
-                    .when(can_clean, |el| el.on_click(cx.listener(|this, _, window, cx| this.ask_cleanup(window, cx)))),
+                    .when(can_clean, |el| el.on_click(cx.listener(|this, _, window, cx| this.ask_branch_cleanup(window, cx)))),
             )
     }
 
@@ -667,7 +668,7 @@ impl Hub {
         .when(linked > 0, |el| {
             el.child(h_flex().gap_1().child(ui::count(linked, "worktree")).when(!finished.is_empty(), |el| {
                 let names: Vec<String> = finished.iter().map(|w| crate::cleanup::worktree_name(w)).collect();
-                el.child(part("finished", format!("{} finished", finished.len()), GREEN, format!("Finished, nothing uncommitted, for Clean up to remove: {}", name_list(&names))))
+                el.child(part("finished", format!("{} finished", finished.len()), GREEN, format!("Finished, nothing uncommitted, for Agents › Worktrees to clean up: {}", name_list(&names))))
             }))
         })
     }
@@ -790,7 +791,7 @@ impl Hub {
                                             .bg(c(SURFACE))
                                             .text_size(px(13.))
                                             .child(Icon::new(IconName::FolderGit2).small().text_color(c(GREEN)))
-                                            .child(ui::truncated(format!("{} can go too, one by one", ui::count(ask.worktrees, "finished worktree"))).flex_1())
+                                            .child(ui::truncated(format!("{} can go too", ui::count(ask.worktrees, "finished worktree"))).flex_1())
                                             .child(
                                                 ui::outline_button("cleanup-worktrees", None, "Review worktrees")
                                                     .h(px(26.))

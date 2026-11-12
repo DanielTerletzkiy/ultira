@@ -16,6 +16,7 @@ mod gitwatch;
 mod mcp;
 mod home;
 mod hub;
+mod insight;
 mod jira_status;
 mod matcher;
 mod nav;
@@ -38,6 +39,7 @@ mod tickets;
 mod toast;
 mod ui;
 mod watch;
+mod worktrees;
 #[cfg(feature = "screenshot")]
 mod drive;
 #[cfg(feature = "screenshot")]
