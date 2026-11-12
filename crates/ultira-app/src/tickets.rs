@@ -79,8 +79,12 @@ impl Hub {
         self.background(
             cx,
             move || {
-                let assigned = (query != IssueQuery::Assigned).then(|| jira.search(IssueQuery::Assigned.jql(), 50));
-                (jira.search(query.jql(), 50), assigned, jira.hidden_spaces())
+                let result = jira.search(query.jql(), 50);
+                // After a failure the rest would only fail too: with a rejected token, each one
+                // more failed login towards Atlassian's captcha.
+                let answered = result.is_ok();
+                let assigned = (answered && query != IssueQuery::Assigned).then(|| jira.search(IssueQuery::Assigned.jql(), 50));
+                (result, assigned, if answered { jira.hidden_spaces() } else { Vec::new() })
             },
             move |this, (result, assigned, hidden), cx| {
                 this.issues_loading = false;

@@ -71,7 +71,7 @@ impl Hub {
         }
         if let Some(ctx) = &self.context {
             parts.push(format!("working on {}", ctx.key));
-        } else if doing > 0 {
+        } else if doing > 0 && self.jira_trouble.is_none() {
             parts.push(format!("{} in progress", ui::count(doing, "ticket")));
         }
         // "All caught up" only when every source answered and nothing waits. No PR provider yet
@@ -107,8 +107,10 @@ impl Hub {
         let open_list = |card: Div, id: &'static str, tip: &'static str, tab: PrTab| {
             card.id(id).cursor_pointer().hover(|el| el.bg(c(theme::HOVER))).tooltip_text(tip).on_click(cx.listener(move |this, _, window, cx| this.show_whole_list(tab, window, cx)))
         };
+        // Stretched like the PR page's: a caption saying why Jira is missing can take two lines.
         let stats = h_flex()
             .flex_shrink_0()
+            .items_stretch()
             .gap_4()
             .child(open_list(
                 ui::stat_card(
@@ -245,6 +247,7 @@ impl Hub {
         let none = match (&self.jira, self.jira_note()) {
             (None, _) => "Connect Jira to pick one.".to_string(),
             (Some(_), Some(note)) => format!("{note}: your tickets show up once it answers."),
+            (Some(_), None) if !self.tickets_known() => "Asking Jira for your tickets…".to_string(),
             (Some(_), None) => "No open tickets are assigned to you.".to_string(),
         };
         let hub = cx.entity().downgrade();
@@ -608,7 +611,7 @@ impl RenderOnce for PickTile {
         let caption = h_flex().gap_1().text_size(px(13.)).text_color(c(TEXT_MUTED)).child("pick the ticket you're on").child(Icon::new(IconName::ChevronDown).xsmall());
         ui::stat_card(IconName::Crosshair, "Working on", "—", caption)
             .id("pick-working-on-tile")
-            .w_full()
+            .size_full()
             .cursor_pointer()
             .hover(|el| el.border_color(theme::tint(theme::accent(), 0.5)))
             .when(self.open, |el| el.border_color(c(theme::accent())))

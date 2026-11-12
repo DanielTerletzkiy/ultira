@@ -209,10 +209,13 @@ impl Hub {
             this.settings.checking_jira = false;
             this.settle_message(busy);
             if let Err(err) = result {
-                let kept = if this.me.is_some() { " The saved login stays in use." } else { "" };
+                // Like Bitbucket's: only a saved login that works is worth pointing to.
+                let works = this.me.is_some() && !this.jira_trouble.as_ref().is_some_and(|t| t.trouble.needs_you());
+                let kept = if works { " The saved login stays in use." } else { "" };
+                let why = format!("{err:#}");
                 let text = match Trouble::of(&err) {
                     Trouble::Rejected => format!("Jira didn't accept this email and API token (401).{kept}"),
-                    _ => format!("Couldn't check this login: {err:#}.{kept}"),
+                    _ => format!("Couldn't check this login: {}.{kept}", why.trim_end_matches('.')),
                 };
                 return this.field_error(Field::Token, text, cx);
             }
@@ -240,6 +243,9 @@ impl Hub {
         self.save_config();
         self.jira = None;
         self.me = None;
+        // A failure or a ticket age left behind would still show next to "Jira not connected".
+        self.jira_trouble = None;
+        self.tickets_synced = None;
         self.issues.clear();
         self.assigned.clear();
         self.issue = None;
@@ -881,9 +887,10 @@ fn field_error(text: SharedString) -> Div {
     h_flex().gap_2().items_start().text_size(px(13.)).text_color(c(RED)).child(Icon::new(IconName::CircleX).xsmall().mt(px(2.))).child(div().flex_1().min_w_0().child(text))
 }
 
-/// A connection status: coloured dot and text.
+/// A connection status: coloured dot and text. Wraps: with a long site it's wider than the space
+/// beside the buttons.
 fn status_dot(hex: u32, text: String) -> Div {
-    h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text)
+    h_flex().min_w_0().items_start().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.).mt(px(6.))).child(div().min_w_0().child(text))
 }
 
 /// Choices for hiding quiet Jira spaces, in days (0: only archived spaces).

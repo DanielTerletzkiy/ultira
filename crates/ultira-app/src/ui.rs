@@ -356,9 +356,11 @@ pub fn since(elapsed: std::time::Duration) -> String {
 
 /// "retrying at 14:32" for a background check at `at` ("retrying now" once that time came).
 pub fn retry_note(at: std::time::Instant) -> String {
-    match at.checked_duration_since(std::time::Instant::now()) {
-        Some(wait) if wait.as_secs() > 0 => format!("retrying at {}", (chrono::Local::now() + wait).format("%H:%M")),
-        _ => "retrying now".into(),
+    let wait = at.checked_duration_since(std::time::Instant::now()).filter(|wait| wait.as_secs() > 0);
+    // Checked: a hand-edited refresh interval can put the next check past the calendar's end.
+    match wait.and_then(|wait| chrono::Local::now().checked_add_signed(chrono::TimeDelta::from_std(wait).ok()?)) {
+        Some(when) => format!("retrying at {}", when.format("%H:%M")),
+        None => "retrying now".into(),
     }
 }
 
@@ -470,13 +472,21 @@ pub fn warning_banner(errors: &[String], carried: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use super::since;
+    use super::{retry_note, since};
 
     #[test]
     fn ages_read_naturally() {
         let ago = |secs| since(Duration::from_secs(secs));
         assert_eq!([ago(2), ago(12), ago(150), ago(7300)], ["just now", "12 s ago", "2 min ago", "2 h ago"]);
+    }
+
+    #[test]
+    fn retry_times_never_panic() {
+        assert_eq!(retry_note(Instant::now()), "retrying now");
+        assert!(retry_note(Instant::now() + Duration::from_secs(600)).starts_with("retrying at "));
+        // Past the calendar's end (a hand-edited interval): no time to name, but no panic either.
+        assert_eq!(retry_note(Instant::now() + Duration::from_secs(1 << 50)), "retrying now");
     }
 }

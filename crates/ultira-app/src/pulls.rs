@@ -451,7 +451,9 @@ impl Hub {
         if demo_mode() {
             return;
         }
-        let jira = self.jira.clone();
+        // A resting Jira's development panel could only fail: each of its requests one more failed
+        // login (see `jira_resting`). Refreshing the tickets is what finds out it answers again.
+        let jira = self.jira.clone().filter(|_| !self.jira_resting());
         if self.forges.is_empty() && jira.is_none() {
             self.prs_looking.remove(&key);
             self.ticket_prs.insert(key, Found::default());
@@ -1235,7 +1237,16 @@ impl Hub {
         match (status, self.provider_trouble(provider)) {
             (Some(s), Some(trouble)) if s.ok => {
                 let text = format!("{} {trouble} ({})", provider.label(), s.message.replacen("Connected", "connected", 1));
-                h_flex().gap_2().text_size(px(14.)).text_color(c(theme::AMBER)).child(ui::dot(theme::AMBER, 8.)).child(text).into_any_element()
+                // Wraps: with a server's long host it's wider than the space beside the buttons.
+                h_flex()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
+                    .text_size(px(14.))
+                    .text_color(c(theme::AMBER))
+                    .child(ui::dot(theme::AMBER, 8.).mt(px(6.)))
+                    .child(div().min_w_0().child(text))
+                    .into_any_element()
             }
             _ => status_line(status).into_any_element(),
         }

@@ -193,12 +193,16 @@ impl Hub {
         // again. Other providers are asked on every check anyway.
         let rescan = full || self.reviewing.failed.contains(&ultira_forge::Provider::BitbucketCloud);
         self.check_for_changes(rescan, cx);
-        self.refresh_open_ticket(full, cx);
+        // A resting Jira isn't asked about the open ticket either (see `jira_resting`).
+        if !self.jira_resting() {
+            self.refresh_open_ticket(full, cx);
+        }
     }
 
     /// Notes when the next scheduled check runs, for "retrying at 14:32".
     fn plan_next_check(&mut self) {
-        self.next_check = Some(std::time::Instant::now() + Duration::from_secs(self.config.refresh_secs.max(30)));
+        // Checked: a hand-edited interval can be too large for an `Instant`.
+        self.next_check = std::time::Instant::now().checked_add(Duration::from_secs(self.config.refresh_secs.max(30)));
     }
 
     /// Re-reads the open ticket now (after an agent commented or moved it).
@@ -282,8 +286,8 @@ impl Hub {
                 (assigned, mentions, mine, reviewing, me)
             },
             move |this, (assigned, mentions, mut mine, mut reviewing, mut me), cx| {
-                // Jira failed (or rests after a rate limit): the PR lists still update below, but
-                // nothing is compared with a ticket list that only looks empty.
+                // Jira failed (or rests): the PR lists still update below, and only they are
+                // compared, never a ticket list that only looks empty.
                 let jira_answered = match &assigned {
                     Some(Ok(_)) => true,
                     Some(Err(err)) => {
@@ -340,13 +344,19 @@ impl Hub {
                         this.load_issues(cx);
                     }
                 }
-                if !jira_answered || (!complete && this.watch.is_some()) {
+                if !complete && this.watch.is_some() {
                     return;
                 }
+                let snapshot = if jira_answered {
+                    snapshot
+                } else {
+                    let Some(previous) = &this.watch else { return };
+                    snapshot.keep_tickets_of(previous)
+                };
                 if let Some(previous) = this.watch.replace(snapshot.clone()) {
                     // Record even with notifications off, so turning them on doesn't replay history.
-                    let events = this.notified.take_new(watch::diff(&previous, &snapshot), snapshot.taken);
-                    this.activity.add(events.iter().map(|e| entry(e, snapshot.taken)).collect());
+                    let events = this.notified.take_new(watch::diff(&previous, &snapshot), now);
+                    this.activity.add(events.iter().map(|e| entry(e, now)).collect());
                     if this.config.notifications {
                         this.notify_events(events, cx);
                     }

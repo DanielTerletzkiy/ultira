@@ -1,7 +1,7 @@
 //! What Ultira shows while Jira doesn't answer: why, since when, and the tickets it got last,
 //! never an empty list or a 0 that reads as "nothing is assigned to you".
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, h_flex, v_flex};
@@ -13,6 +13,10 @@ use crate::hub::{Hub, View};
 use crate::settings::SettingsSection;
 use crate::theme::{AMBER, TEXT_MUTED, c, tint};
 use crate::ui;
+
+/// The longest Retry-After honoured: it's whatever the server sent, and an absurd wait would
+/// never ask again (or overflow the clock).
+const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// Why Jira didn't answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +60,7 @@ impl Hub {
     pub(crate) fn jira_failed(&mut self, err: &anyhow::Error) {
         let now = Instant::now();
         let next = self.next_check.filter(|at| *at > now).unwrap_or(now);
-        let wait = err.downcast_ref::<JiraError>().and_then(|e| e.retry_after);
+        let wait = err.downcast_ref::<JiraError>().and_then(|e| e.retry_after).map(|wait| wait.min(MAX_WAIT));
         let retry_at = wait.map_or(next, |wait| next.max(now + wait));
         self.jira_trouble = Some(JiraTrouble { trouble: Trouble::of(err), detail: format!("{err:#}").into(), retry_at });
     }
@@ -67,9 +71,9 @@ impl Hub {
         self.tickets_synced = Some(Instant::now());
     }
 
-    /// Background checks leave Jira alone: a rejected login would only fail again (and repeated
-    /// failed logins make Atlassian ask for a captcha), a rate limit until its wait is over.
-    /// Refresh still asks.
+    /// Background checks leave Jira alone, and so does opening Tickets: a rejected login would only
+    /// fail again (and repeated failed logins make Atlassian ask for a captcha), a rate limit until
+    /// its wait is over. Refresh still asks.
     pub(crate) fn jira_resting(&self) -> bool {
         self.jira_trouble.as_ref().is_some_and(|t| t.trouble.needs_you() || (t.trouble == Trouble::RateLimited && t.retry_at > Instant::now()))
     }
@@ -118,7 +122,8 @@ impl Hub {
             (Trouble::Rejected, Some(shown)) => format!("{shown}. Paste a new API token in Settings."),
             (Trouble::Rejected, None) => "Paste a new API token in Settings to see your tickets.".to_string(),
             (Trouble::Forbidden, shown) => {
-                let fix = "Check the email and API token in Settings, or log in to Jira in a browser once.";
+                // Background checks don't ask again after a 403 (see `jira_resting`).
+                let fix = "Check the email and API token in Settings, or log in to Jira in a browser once, then refresh.";
                 shown.map_or(fix.to_string(), |shown| format!("{shown}. {fix}"))
             }
             (_, shown) => format!("{}; Ultira is {}.", shown.unwrap_or_else(|| "Your tickets show up once it answers".into()), ui::retry_note(t.retry_at)),

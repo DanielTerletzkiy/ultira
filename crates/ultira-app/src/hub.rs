@@ -571,7 +571,8 @@ impl Hub {
         }
         self.view = view;
         self.settings.error = None;
-        if view == View::Tickets && self.issues.is_empty() && self.jira.is_some() {
+        // Not while Jira rests: every visit would ask again (see `jira_resting`); refresh still does.
+        if view == View::Tickets && self.issues.is_empty() && self.jira.is_some() && !self.jira_resting() {
             self.load_issues(cx);
         }
         if view == View::PullRequests && self.pr_tab == PrTab::Ticket && self.pr_ticket().is_none() {
