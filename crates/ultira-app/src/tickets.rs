@@ -57,6 +57,7 @@ impl Hub {
                     }
                     this.me = Some(me);
                     this.fetch_avatars(cx);
+                    this.load_jira_projects(cx);
                     if let Some(issue) = context {
                         let key = issue.summary.key.clone();
                         this.issue_ids.insert(key.clone(), issue.id);
@@ -203,16 +204,36 @@ impl Hub {
 
     pub(crate) fn post_comment(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(jira) = self.jira.clone() else { return };
-        let text = self.comment.read(cx).value().to_string();
+        let (text, mentions) = self.comment_content(cx);
         if text.trim().is_empty() {
             return;
         }
+        // Who gets notified, as the toast says it.
+        let mut named: Vec<&str> = Vec::new();
+        for name in mentions.iter().filter_map(|m| text.get(m.range.clone())?.strip_prefix('@')) {
+            if !named.contains(&name) {
+                named.push(name);
+            }
+        }
+        let done = match named.as_slice() {
+            [] => format!("Comment added to {key}"),
+            names => format!("Comment added to {key}, mentioning {}", names.join(", ")),
+        };
+        let draft = self.comment.read(cx).content();
         self.comment.update(cx, |input, cx| input.set_value("", window, cx));
+        // No change event for this: reset the @mention list, so an Esc here doesn't carry over.
+        self.close_people(cx);
         let k = key.clone();
-        self.background(cx, move || jira.add_comment(&k, &text), move |this, result, cx| {
+        self.background_in(window, cx, move || jira.add_comment_with_mentions(&k, &text, &mentions), move |this, result, window, cx| {
             match result {
-                Ok(()) => this.toast(ToastKind::Done, format!("Comment added to {key}"), None),
-                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't comment on {key}: {err:#}"), None),
+                Ok(()) => this.toast(ToastKind::Done, done, None),
+                Err(err) => {
+                    this.toast(ToastKind::Failed, format!("Couldn't comment on {key}: {err:#}"), None);
+                    // The comment comes back, mentions and all, unless you went on to another.
+                    if this.selected_issue.as_deref() == Some(key.as_str()) && this.comment.read(cx).value().is_empty() {
+                        this.comment.update(cx, |input, cx| input.set_value(draft, window, cx));
+                    }
+                }
             }
             this.select_issue(key, cx);
         });
@@ -492,13 +513,14 @@ impl Hub {
                     }),
             );
 
+        let links = self.doc_links(cx);
         let description = ui::card()
             .flex_shrink_0()
             .child(ui::card_header("Description", issue.reporter.as_ref().map(|r| format!("by {} · {}", r.name, ago(&issue.created))).unwrap_or_default()))
             .child(div().px_5().pb_5().child(if issue.description.is_empty() {
                 ui::faint("No description").into_any_element()
             } else {
-                adf_view::render("desc", &issue.description, cx).into_any_element()
+                adf_view::render("desc", &issue.description, &links, cx).into_any_element()
             }));
 
         let activity = ui::card()
@@ -507,23 +529,26 @@ impl Hub {
             .children(issue.comments.iter().enumerate().map(|(i, comment)| {
                 let author = comment.author.as_ref().map(|a| a.name.as_str()).unwrap_or("Someone");
                 let avatar = comment.author.as_ref().and_then(|a| a.avatar.as_deref());
-                comment_row(&format!("comment-{i}"), author, avatar, &comment.created, &comment.body, cx)
+                comment_row(&format!("comment-{i}"), author, avatar, &comment.created, &comment.body, &links, cx)
             }))
             .child(
-                h_flex()
-                    .m_4()
-                    .h(px(42.))
-                    .px_3()
-                    .gap_2()
-                    .rounded(px(8.))
-                    .bg(c(SURFACE))
-                    .border_1()
-                    .border_color(c(BORDER))
-                    .child(div().flex_1().child(Input::new(&self.comment).appearance(false)))
-                    .child(ui::ghost_icon("send-comment", IconName::SendHorizontal).tooltip_text("Send (Enter)").on_click(cx.listener({
-                        let key = key.clone();
-                        move |this, _, window, cx| this.post_comment(key.clone(), window, cx)
-                    }))),
+                self.with_people_picker(
+                    h_flex()
+                        .m_4()
+                        .h(px(42.))
+                        .px_3()
+                        .gap_2()
+                        .rounded(px(8.))
+                        .bg(c(SURFACE))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .child(div().flex_1().child(Input::new(&self.comment).appearance(false)))
+                        .child(ui::ghost_icon("send-comment", IconName::SendHorizontal).tooltip_text("Send (Enter) · @ mentions someone").on_click(cx.listener({
+                            let key = key.clone();
+                            move |this, _, window, cx| this.post_comment(key.clone(), window, cx)
+                        }))),
+                    cx,
+                ),
             );
 
         v_flex()
@@ -531,7 +556,8 @@ impl Hub {
             .child(header)
             .child(
                 h_flex()
-                    .id("ticket-page")
+                    // Its own scroll position per ticket: one opened from a link starts at the top.
+                    .id(SharedString::from(format!("ticket-page-{key}")))
                     .flex_1()
                     .min_h_0()
                     .items_start()
@@ -549,7 +575,7 @@ impl Hub {
 }
 
 /// One activity entry: avatar, name and time, then the ADF body.
-fn comment_row(id: &str, author: &str, avatar: Option<&str>, time: &str, body: &[Block], cx: &App) -> AnyElement {
+fn comment_row(id: &str, author: &str, avatar: Option<&str>, time: &str, body: &[Block], links: &crate::doc_links::Links, cx: &App) -> AnyElement {
     h_flex()
         .flex_shrink_0()
         .items_start()
@@ -565,7 +591,7 @@ fn comment_row(id: &str, author: &str, avatar: Option<&str>, time: &str, body: &
                 .min_w_0()
                 .gap_1()
                 .child(h_flex().gap_2().child(div().text_size(px(15.)).font_semibold().child(author.to_string())).child(ui::faint(ago(time))))
-                .child(div().text_color(c(0xd6d6da)).child(adf_view::render(id, body, cx))),
+                .child(div().text_color(c(0xd6d6da)).child(adf_view::render(id, body, links, cx))),
         )
         .into_any_element()
 }
@@ -580,9 +606,10 @@ fn query_note(query: IssueQuery) -> &'static str {
     }
 }
 
-/// Search by key or summary; an empty query matches everything.
+/// Search by key or summary, words in any order (see [`crate::matcher`]); an empty query
+/// matches everything.
 pub(crate) fn issue_matches(issue: &IssueSummary, q: &str) -> bool {
-    q.is_empty() || issue.key.to_lowercase().contains(q) || issue.summary.to_lowercase().contains(q)
+    crate::matcher::score(q, &[&issue.key, &issue.summary]).is_some()
 }
 
 pub(crate) fn query_icon(q: IssueQuery) -> IconName {

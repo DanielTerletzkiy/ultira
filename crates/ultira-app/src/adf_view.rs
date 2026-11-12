@@ -1,24 +1,29 @@
 //! Renders an ADF document with native GPUI elements, styled after Jira's own issue view.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_adf::{Block, Inline, PanelKind, StatusColor};
 
+use crate::doc_links::{Links, Target};
+
 /// Each rendered document needs a distinct `id` so interactive text inside it gets unique element ids.
-pub fn render(id: &str, blocks: &[Block], cx: &App) -> Div {
+/// Ticket keys and PR references in it become links (see [`Links`]).
+pub fn render(id: &str, blocks: &[Block], links: &Links, cx: &App) -> Div {
     let mut counter = 0;
-    v_flex().w_full().min_w_0().gap_2().text_sm().children(blocks.iter().map(|b| block(id, b, &mut counter, cx)))
+    v_flex().w_full().min_w_0().gap_2().text_sm().children(blocks.iter().map(|b| block(id, b, &mut counter, links, cx)))
 }
 
-fn block(id: &str, block: &Block, n: &mut usize, cx: &App) -> AnyElement {
+fn block(id: &str, block: &Block, n: &mut usize, links: &Links, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match block {
-        Block::Paragraph(content) => paragraph(id, content, n, cx).into_any_element(),
+        Block::Paragraph(content) => paragraph(id, content, n, links, cx).into_any_element(),
         Block::Heading { level, content } => {
-            let el = div().font_semibold().mt_1().child(paragraph(id, content, n, cx));
+            let el = div().font_semibold().mt_1().child(paragraph(id, content, n, links, cx));
             match level {
                 1 => el.text_xl(),
                 2 => el.text_lg(),
@@ -27,8 +32,8 @@ fn block(id: &str, block: &Block, n: &mut usize, cx: &App) -> AnyElement {
             }
             .into_any_element()
         }
-        Block::BulletList(items) => list(id, items, n, cx, |_| "•".to_string()),
-        Block::OrderedList { start, items } => list(id, items, n, cx, |i| format!("{}.", *start as usize + i)),
+        Block::BulletList(items) => list(id, items, n, links, cx, |_| "•".to_string()),
+        Block::OrderedList { start, items } => list(id, items, n, links, cx, |i| format!("{}.", *start as usize + i)),
         Block::TaskList(tasks) => v_flex()
             .gap_1()
             .children(tasks.iter().map(|task| {
@@ -56,7 +61,7 @@ fn block(id: &str, block: &Block, n: &mut usize, cx: &App) -> AnyElement {
                             .flex_1()
                             .min_w_0()
                             .when(task.done, |el| el.text_color(theme.muted_foreground).line_through())
-                            .child(paragraph(id, &task.content, n, cx)),
+                            .child(paragraph(id, &task.content, n, links, cx)),
                     )
             }))
             .into_any_element(),
@@ -85,7 +90,7 @@ fn block(id: &str, block: &Block, n: &mut usize, cx: &App) -> AnyElement {
             .border_color(theme.border)
             .text_color(theme.muted_foreground)
             .min_w_0()
-            .child(render_nested(id, content, n, cx))
+            .child(render_nested(id, content, n, links, cx))
             .into_any_element(),
         Block::Panel { kind, content } => {
             let (color, icon) = panel_style(*kind, cx);
@@ -96,7 +101,7 @@ fn block(id: &str, block: &Block, n: &mut usize, cx: &App) -> AnyElement {
                 .rounded_md()
                 .bg(color.opacity(0.12))
                 .child(Icon::new(icon).small().text_color(color).mt(px(2.)))
-                .child(div().flex_1().min_w_0().child(render_nested(id, content, n, cx)))
+                .child(div().flex_1().min_w_0().child(render_nested(id, content, n, links, cx)))
                 .into_any_element()
         }
         Block::Expand { title, content } => v_flex()
@@ -113,7 +118,7 @@ fn block(id: &str, block: &Block, n: &mut usize, cx: &App) -> AnyElement {
                     .child(Icon::new(gpui_kit::assets::IconName::ChevronDown).xsmall())
                     .child(if title.is_empty() { "Details".to_string() } else { title.clone() }),
             )
-            .child(div().pl_4().min_w_0().child(render_nested(id, content, n, cx)))
+            .child(div().pl_4().min_w_0().child(render_nested(id, content, n, links, cx)))
             .into_any_element(),
         Block::Table(rows) => v_flex()
             .rounded_md()
@@ -130,7 +135,7 @@ fn block(id: &str, block: &Block, n: &mut usize, cx: &App) -> AnyElement {
                             .py_1()
                             .when(c > 0, |el| el.border_l_1().border_color(theme.border))
                             .when(cell.header, |el| el.bg(theme.muted).font_semibold())
-                            .child(render_nested(id, &cell.content, n, cx))
+                            .child(render_nested(id, &cell.content, n, links, cx))
                     },
                 ))
             }))
@@ -146,18 +151,18 @@ fn block(id: &str, block: &Block, n: &mut usize, cx: &App) -> AnyElement {
             .child(Icon::new(gpui_kit::assets::IconName::Paperclip).small())
             .child(alt.clone().unwrap_or_else(|| "Attachment".into()))
             .into_any_element(),
-        Block::Card { url } => paragraph(id, &[Inline::Link { url: url.clone() }], n, cx).into_any_element(),
+        Block::Card { url } => paragraph(id, &[Inline::Link { url: url.clone() }], n, links, cx).into_any_element(),
         Block::Rule => div().h(px(1.)).my_1().bg(theme.border).into_any_element(),
-        Block::Group(content) => render_nested(id, content, n, cx).into_any_element(),
+        Block::Group(content) => render_nested(id, content, n, links, cx).into_any_element(),
         Block::Unsupported { text, .. } => div().text_color(theme.muted_foreground).child(text.clone()).into_any_element(),
     }
 }
 
-fn render_nested(id: &str, blocks: &[Block], n: &mut usize, cx: &App) -> Div {
-    v_flex().w_full().min_w_0().gap_1().children(blocks.iter().map(|b| block(id, b, n, cx)))
+fn render_nested(id: &str, blocks: &[Block], n: &mut usize, links: &Links, cx: &App) -> Div {
+    v_flex().w_full().min_w_0().gap_1().children(blocks.iter().map(|b| block(id, b, n, links, cx)))
 }
 
-fn list(id: &str, items: &[Vec<Block>], n: &mut usize, cx: &App, marker: impl Fn(usize) -> String) -> AnyElement {
+fn list(id: &str, items: &[Vec<Block>], n: &mut usize, links: &Links, cx: &App, marker: impl Fn(usize) -> String) -> AnyElement {
     v_flex()
         .gap_1()
         .children(items.iter().enumerate().map(|(i, item)| {
@@ -165,7 +170,7 @@ fn list(id: &str, items: &[Vec<Block>], n: &mut usize, cx: &App, marker: impl Fn
                 .items_start()
                 .gap_2()
                 .child(div().min_w(px(16.)).text_color(cx.theme().muted_foreground).child(marker(i)))
-                .child(div().flex_1().min_w_0().child(render_nested(id, item, n, cx)))
+                .child(div().flex_1().min_w_0().child(render_nested(id, item, n, links, cx)))
         }))
         .into_any_element()
 }
@@ -194,22 +199,28 @@ pub fn status_color(color: StatusColor, cx: &App) -> Hsla {
     }
 }
 
-/// One wrapped run of inline content. Marks become highlight ranges; links are clickable.
-fn paragraph(id: &str, inlines: &[Inline], n: &mut usize, cx: &App) -> AnyElement {
+/// One wrapped run of inline content. Marks become highlight ranges; links, ticket keys and PR
+/// references are clickable, with a tooltip saying what they open.
+fn paragraph(id: &str, inlines: &[Inline], n: &mut usize, links: &Links, cx: &App) -> AnyElement {
     let theme = cx.theme();
+    let link_style = HighlightStyle {
+        color: Some(theme.link),
+        underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
+        ..Default::default()
+    };
     let mut text = String::new();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut links: Vec<(Range<usize>, String)> = Vec::new();
+    let mut targets: Vec<(Range<usize>, Target)> = Vec::new();
 
-    let mut push = |text: &mut String, s: &str, style: HighlightStyle, link: Option<String>| {
+    let mut push = |text: &mut String, s: &str, style: HighlightStyle, target: Option<Target>| {
         let start = text.len();
         text.push_str(s);
         let range = start..text.len();
         if style != HighlightStyle::default() {
             highlights.push((range.clone(), style));
         }
-        if let Some(url) = link {
-            links.push((range, url));
+        if let Some(target) = target {
+            targets.push((range, target));
         }
     };
 
@@ -238,7 +249,19 @@ fn paragraph(id: &str, inlines: &[Inline], n: &mut usize, cx: &App) -> AnyElemen
                 } else if let Some(hex) = marks.color.as_deref().and_then(parse_hex) {
                     style.color = Some(hex);
                 }
-                push(&mut text, t, style, marks.link.clone());
+                if let Some(url) = &marks.link {
+                    push(&mut text, t, style, Some(links.url(url)));
+                    continue;
+                }
+                // Keys and references in plain text link too; code stays as written.
+                let found = if marks.code { Vec::new() } else { links.scan(t) };
+                let mut at = 0;
+                for (range, target) in found {
+                    push(&mut text, &t[at..range.start], style, None);
+                    push(&mut text, &t[range.clone()], HighlightStyle { color: Some(theme.link), ..style }, Some(target));
+                    at = range.end;
+                }
+                push(&mut text, &t[at..], style, None);
             }
             Inline::Mention { name } => push(
                 &mut text,
@@ -272,16 +295,8 @@ fn paragraph(id: &str, inlines: &[Inline], n: &mut usize, cx: &App) -> AnyElemen
                     None,
                 )
             }
-            Inline::Link { url } => push(
-                &mut text,
-                url,
-                HighlightStyle {
-                    color: Some(theme.link),
-                    underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
-                    ..Default::default()
-                },
-                Some(url.clone()),
-            ),
+            // A smart link to a ticket reads as the ticket, as in Jira.
+            Inline::Link { url } => push(&mut text, &links.card_text(url).unwrap_or_else(|| url.clone()), link_style, Some(links.url(url))),
             Inline::HardBreak => text.push('\n'),
         }
     }
@@ -290,13 +305,31 @@ fn paragraph(id: &str, inlines: &[Inline], n: &mut usize, cx: &App) -> AnyElemen
         return div().h(px(4.)).into_any_element();
     }
     let styled = StyledText::new(text).with_highlights(highlights);
-    if links.is_empty() {
+    if targets.is_empty() {
         return div().child(styled).into_any_element();
     }
     *n += 1;
-    let (ranges, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+    let (ranges, targets): (Vec<_>, Vec<_>) = targets.into_iter().unzip();
+    let tips: Rc<Vec<SharedString>> = Rc::new(targets.iter().map(|t| SharedString::from(t.tip.clone())).collect());
+    let ranges_at = Rc::new(ranges.clone());
+    let link_at = move |ix: usize| ranges_at.iter().position(|r: &Range<usize>| r.contains(&ix));
+    // The tooltip stays up while the pointer is anywhere on the paragraph, so it follows the
+    // pointer itself from link to link (the layout keeps the positions it was drawn at).
+    let layout = styled.layout().clone();
+    let hub = links.hub();
     InteractiveText::new(SharedString::from(format!("{id}-{n}")), styled)
-        .on_click(ranges, move |ix, _, cx| crate::sandbox::open_url(cx, &urls[ix]))
+        .on_click(ranges, move |ix, window, cx| crate::doc_links::open(&hub, &targets[ix], window, cx))
+        .tooltip(move |ix, window, cx| {
+            let shown = Cell::new(link_at(ix)?);
+            let (layout, tips, link_at) = (layout.clone(), tips.clone(), link_at.clone());
+            let tip = move |window: &mut Window, _: &mut App| {
+                if let Some(link) = layout.index_for_position(window.mouse_position()).ok().and_then(&link_at) {
+                    shown.set(link);
+                }
+                div().max_w(px(360.)).child(tips[shown.get()].clone())
+            };
+            Some(gpui_kit::component::tooltip::Tooltip::element(tip).build(window, cx))
+        })
         .into_any_element()
 }
 

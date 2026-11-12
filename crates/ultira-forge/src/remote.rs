@@ -50,6 +50,18 @@ impl RepoRef {
         }
     }
 
+    /// Web page of pull request `number`.
+    pub fn pr_url(&self, number: u64) -> String {
+        match self.provider {
+            Provider::BitbucketCloud => format!("https://bitbucket.org/{}/{}/pull-requests/{number}", self.owner, self.name),
+            Provider::GitHub => format!("https://github.com/{}/{}/pull/{number}", self.owner, self.name),
+            Provider::BitbucketServer => match self.owner.strip_prefix('~') {
+                Some(user) => format!("https://{}/users/{user}/repos/{}/pull-requests/{number}", self.host, self.name),
+                None => format!("https://{}/projects/{}/repos/{}/pull-requests/{number}", self.host, self.owner, self.name),
+            },
+        }
+    }
+
     /// Parses `git@host:owner/repo.git`, `https://[user@]host/owner/repo(.git)`,
     /// `ssh://git@host:7999/project/repo.git` and Data Center's `https://host/scm/project/repo.git`.
     /// `server_host` is the configured Bitbucket Data Center host, if any.
@@ -126,5 +138,15 @@ mod tests {
         assert_eq!(r.compare_url("ABC-1-x", "main"), "https://github.com/o/r/compare/main...ABC-1-x?expand=1");
         let r = RepoRef::parse("ssh://git@bitbucket.check24.de:7999/~me/dots.git", None).unwrap();
         assert!(r.compare_url("b", "main").starts_with("https://bitbucket.check24.de/users/me/repos/dots/pull-requests?create"));
+    }
+
+    #[test]
+    fn pr_urls() {
+        let r = RepoRef::parse("git@bitbucket.org:acme/web-shop.git", None).unwrap();
+        assert_eq!(r.pr_url(90), "https://bitbucket.org/acme/web-shop/pull-requests/90");
+        let r = RepoRef::parse("git@github.com:o/r.git", None).unwrap();
+        assert_eq!(r.pr_url(7), "https://github.com/o/r/pull/7");
+        let r = RepoRef::parse("ssh://git@bitbucket.check24.de:7999/~me/dots.git", None).unwrap();
+        assert_eq!(r.pr_url(3), "https://bitbucket.check24.de/users/me/repos/dots/pull-requests/3");
     }
 }

@@ -113,6 +113,15 @@ pub struct Mention {
     pub created: String,
 }
 
+/// A ticket Jira's full-text search found, with its text to tell where it matched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextHit {
+    pub summary: IssueSummary,
+    /// Plain text, as are the comments.
+    pub description: String,
+    pub comments: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transition {
     pub id: String,
@@ -212,6 +221,15 @@ impl Jira {
         read(response)
     }
 
+    /// GET with query parameters, encoded.
+    fn get_query(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
+        let mut request = self.agent.get(format!("{}{path}", self.api)).header("Authorization", &self.auth).header("Accept", "application/json");
+        for (name, value) in params {
+            request = request.query(*name, *value);
+        }
+        read(request.call()?)
+    }
+
     fn post(&self, path: &str, body: &Value) -> Result<Value> {
         let response = self
             .agent
@@ -249,6 +267,33 @@ impl Jira {
     pub fn search_all(&self, jql: &str, max: u32) -> Result<Vec<IssueSummary>> {
         let body = json!({ "jql": jql, "fields": LIST_FIELDS, "maxResults": max });
         parse_search(&self.post("/rest/api/3/search/jql", &body)?)
+    }
+
+    /// Tickets whose summary, description or comments contain every word of `text`, in any order,
+    /// in the spaces you browse; Jira folds plurals and verb forms ("retrying" finds "retry"), and
+    /// a word also counts as the start of one, while it's still being typed.
+    pub fn search_text(&self, text: &str, max: u32) -> Result<Vec<TextHit>> {
+        let Some(jql) = text_jql(text) else { return Ok(Vec::new()) };
+        let fields: Vec<&str> = LIST_FIELDS.iter().copied().chain(["description", "comment"]).collect();
+        let page = self.post("/rest/api/3/search/jql", &json!({ "jql": jql, "fields": fields, "maxResults": max }))?;
+        let hidden = self.hidden_spaces();
+        let issues = page["issues"].as_array().context("search response has no issues array")?;
+        Ok(issues
+            .iter()
+            .filter_map(|v| {
+                let summary = summary(v)?;
+                let text = |doc: &Value| ultira_adf::plain_text(&ultira_adf::parse(doc));
+                let comments = v["fields"]["comment"]["comments"].as_array().into_iter().flatten().map(|c| text(&c["body"])).collect();
+                Some(TextHit { summary, description: text(&v["fields"]["description"]), comments })
+            })
+            .filter(|hit| !hidden.iter().any(|h| h.key == project_key(&hit.summary.key)))
+            .collect())
+    }
+
+    /// Keys of the spaces Jira has, live or archived (cached like [`Jira::hidden_spaces`]), to
+    /// tell ticket keys in text from look-alikes such as `UTF-8`.
+    pub fn project_keys(&self) -> Vec<String> {
+        self.spaces().into_iter().map(|s| s.key).collect()
     }
 
     /// Hide spaces without ticket activity for `days` (0: only archived ones). Takes effect on
@@ -339,10 +384,48 @@ impl Jira {
         Ok(mentions_in(&page, &me.account_id, chrono::Utc::now() - chrono::Duration::days(i64::from(days))))
     }
 
-    pub fn add_comment(&self, key: &str, text: &str) -> Result<()> {
-        self.post(&format!("/rest/api/3/issue/{key}/comment"), &json!({ "body": ultira_adf::doc_from_text(text) }))?;
+    /// People who can see the ticket, and so can be @mentioned on it, whose name or email
+    /// matches `query`. App accounts (bots) are left out.
+    pub fn mentionable_users(&self, key: &str, query: &str, max: u32) -> Result<Vec<User>> {
+        let max = max.to_string();
+        let value = self.get_query("/rest/api/3/user/viewissue/search", &[("issueKey", key), ("query", query), ("maxResults", &max)])?;
+        Ok(value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|u| u["accountType"].as_str().is_none_or(|t| t == "atlassian") && u["active"].as_bool() != Some(false))
+            .filter_map(user)
+            .collect())
+    }
+
+    /// Posts a comment whose `mentions` are real mentions, so those people are notified.
+    pub fn add_comment_with_mentions(&self, key: &str, text: &str, mentions: &[ultira_adf::MentionSpan]) -> Result<()> {
+        self.post(&format!("/rest/api/3/issue/{key}/comment"), &json!({ "body": ultira_adf::doc_with_mentions(text, mentions) }))?;
         Ok(())
     }
+
+    pub fn add_comment(&self, key: &str, text: &str) -> Result<()> {
+        self.add_comment_with_mentions(key, text, &[])
+    }
+}
+
+/// Words Jira's text search ignores (its English stop words); a query of only these finds nothing.
+const STOP_WORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it", "no", "not", "of", "on", "or", "such", "that",
+    "the", "their", "then", "there", "these", "they", "this", "to", "was", "will", "with",
+];
+
+/// JQL for tickets containing every word of `text` (as typed or as a word's start); `None` when
+/// no word is left to search for. Lucene's special characters split words, so nothing needs
+/// escaping and a stray `"` or `*` can't break the query.
+fn text_jql(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() > 1 && !STOP_WORDS.contains(w)).collect();
+    if words.is_empty() {
+        return None;
+    }
+    let clauses: Vec<String> = words.iter().map(|w| format!("(text ~ \"{w}\" OR text ~ \"{w}*\")")).collect();
+    Some(format!("{} ORDER BY updated DESC", clauses.join(" AND ")))
 }
 
 /// The mentions of `account_id` in a search page's comments since `since`, minus those followed
@@ -584,6 +667,16 @@ mod tests {
         let found = mentions_in(&page, "sam", since);
         assert_eq!(found.iter().map(|m| (m.key.as_str(), m.comment_id.as_str())).collect::<Vec<_>>(), [("PAY-311", "1")], "answered and old ones are left out");
         assert_eq!(found[0].author, "priya");
+    }
+
+    #[test]
+    fn text_search_wants_every_word_whole_or_started() {
+        assert_eq!(
+            text_jql("Webhooks retrying").as_deref(),
+            Some("(text ~ \"webhooks\" OR text ~ \"webhooks*\") AND (text ~ \"retrying\" OR text ~ \"retrying*\") ORDER BY updated DESC")
+        );
+        assert_eq!(text_jql("the \"pay-311\"*").as_deref(), Some("(text ~ \"pay\" OR text ~ \"pay*\") AND (text ~ \"311\" OR text ~ \"311*\") ORDER BY updated DESC"));
+        assert_eq!(text_jql("to a ?"), None);
     }
 
     #[test]
