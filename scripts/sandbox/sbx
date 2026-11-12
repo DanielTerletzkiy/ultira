@@ -467,7 +467,15 @@ def print_started(sbx, pids, size):
     print(f"     fake services  http://127.0.0.1:{pids['port']}  (control: http://127.0.0.1:{pids['port']}/__control/state)")
     print(f"     agents         {len(pids['agents'])} Claude Code sessions")
     if size:
+        binary = Path(pids["binary"])
+        built = datetime.datetime.fromtimestamp(binary.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
         print(f"     app            pid {pids['app']}, window {size.get('width', 0):g}x{size.get('height', 0):g} points (scale {size.get('scale', 0):g})")
+        print(f"     binary         {binary} (built {built})")
+        newer = sbxlib.ignored_build(binary)
+        if newer:
+            print(f"sbx: WARNING: this worktree has a newer build, {newer}, which is NOT running.\n"
+                  f"     SBX_BIN wasn't set in this shell call (exports don't carry over between calls).\n"
+                  f"     To test it: sbx stop {sbx.name}; SBX_BIN={newer} sbx start {sbx.name}", file=sys.stderr)
         print(f"     drive          sbx drive {sbx.name} shot | click X Y | key cmd-k | type TEXT | ...")
     else:
         print("     app            not started (--no-app)")
