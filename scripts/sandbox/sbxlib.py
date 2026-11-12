@@ -39,6 +39,30 @@ def app_binary():
     return Path(os.environ.get("SBX_BIN") or (sbx_root() / "bin" / "ultira"))
 
 
+def ignored_build(binary):
+    """A build of the linked worktree the caller works in (or these scripts run from) that is
+    newer than `binary`, when SBX_BIN isn't set: a sign the caller meant to test it (each shell
+    call starts without the export)."""
+    if os.environ.get("SBX_BIN"):
+        return None
+    trees = []
+    try:
+        out = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=10)
+        if out.returncode == 0 and out.stdout.strip():
+            trees.append(Path(out.stdout.strip()))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    trees.append(HERE.parent.parent)
+    built = binary.stat().st_mtime if binary.exists() else 0
+    for tree in trees:
+        if tree.resolve() == repo_root().resolve():
+            continue
+        for candidate in (tree / "target" / "debug" / "ultira", tree / "target" / "release" / "ultira"):
+            if candidate.exists() and candidate.stat().st_mtime > built:
+                return candidate
+    return None
+
+
 def sbx_path(name):
     return sbx_root() / name
 
