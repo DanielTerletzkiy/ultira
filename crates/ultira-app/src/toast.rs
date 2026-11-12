@@ -131,7 +131,8 @@ impl Hub {
                         .border_color(if toast.kind == ToastKind::Failed { theme::tint(RED, 0.5) } else { c(BORDER) })
                         .shadow_lg()
                         .text_size(px(14.))
-                        // Clicks stay on the toast, not the page under it.
+                        // Clicks and hover stay on the toast, never the row under it.
+                        .occlude()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_hover(cx.listener(move |this, hovered: &bool, _, _| {
                             if let Some(toast) = this.toasts.shown.iter_mut().find(|t| t.id == id) {

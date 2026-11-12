@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_agents::State;
 use ultira_forge::{PrState, PullRequest, RepoRef, same_repo};
-use ultira_git::{NewWorktreeReason, Plan, RepoStatus};
+use ultira_git::{NewWorktreeReason, Plan, RepoStatus, Switching};
 
 use crate::hub::{BranchTab, Hub};
 use crate::theme::{self, BLUE, BORDER, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
@@ -179,11 +179,17 @@ impl Hub {
     pub(crate) fn branch_place(&self, project: usize, branch: &str, open: bool) -> (String, String) {
         let p = &self.projects[project];
         let ide = p.preferred.as_ref().map_or("your IDE", |(id, _)| ultira_ide::product_name(id));
-        let in_ide = if open { format!(", in {ide}") } else { String::new() };
+        // A new worktree opens in the IDE either way: there is nothing to switch to otherwise.
+        let in_ide = p.preferred.as_ref().map(|(id, _)| format!(", in {}", ultira_ide::product_name(id))).unwrap_or_default();
         let Some(status) = p.status.as_ref() else { return ("".into(), format!("Open in {ide}")) };
         let current = status.branch.clone().unwrap_or_else(|| "a detached HEAD".into());
         let agents = self.main_checkout_agents(project);
-        let (place, tip) = match status.checkout_plan(branch, self.switching(project)) {
+        let plan = match status.checkout_plan(branch, self.switching(project)) {
+            // An agent works there, whatever else: only a new worktree will do.
+            Plan::NewWorktree(_) if self.switching(project) == Switching::Never => Plan::NewWorktree(NewWorktreeReason::MainCheckoutBusy),
+            plan => plan,
+        };
+        let (place, tip) = match plan {
             Plan::Current => ("checked out".into(), if open { format!("Open {} in {ide}", p.name) } else { format!("{branch} is checked out") }),
             Plan::InWorktree(path) => {
                 let place = match self.agent_in_worktree(&path) {
@@ -204,6 +210,10 @@ impl Hub {
                     None => (place, tip),
                 }
             }
+            Plan::NewWorktree(reason @ NewWorktreeReason::LocalChanges) => (
+                format!("asks first: {} on {current}", ui::count(status.dirty_files, "changed file")),
+                format!("{}\nAsks whether to stash them and switch, or open {branch} in a new worktree{in_ide}", self.worktree_reason(project, reason)),
+            ),
             Plan::NewWorktree(reason @ NewWorktreeReason::UntrackedFiles(n)) => (
                 format!("asks first: {} on {current}", ui::count(n, "untracked file")),
                 format!(
@@ -212,8 +222,8 @@ impl Hub {
                 ),
             ),
             Plan::NewWorktree(reason) => (
-                "opens in a new worktree".into(),
-                format!("{}, so {branch} opens in a new worktree next to it{in_ide}", self.worktree_reason(project, reason)),
+                "asks first: only in a new worktree".into(),
+                format!("{}, so {branch} can only open in a new worktree next to it{in_ide}\nAsks first", self.worktree_reason(project, reason)),
             ),
         };
         if status.branches.iter().any(|b| b == branch) {

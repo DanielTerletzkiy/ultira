@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{Build, BuildState, Check, Comment, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
+use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
 
 pub struct BitbucketServer {
     /// `https://bitbucket.example.com`, without trailing slash.
@@ -118,16 +118,28 @@ impl BitbucketServer {
             .collect())
     }
 
+    /// The repository's default (its project's, unless the repository overrides it).
+    pub fn merge_strategy(&self, pr: &PullRequest) -> Result<MergeStrategy> {
+        let (project, repo) = pr.repo.split_once('/').unwrap_or_default();
+        let settings = self.get(&format!("/rest/api/latest/projects/{}/repos/{}/settings/pull-requests", encode(project), encode(repo)))?;
+        let default = &settings["mergeConfig"]["defaultStrategy"];
+        Ok(match (default["id"].as_str(), default["name"].as_str()) {
+            (Some(id), Some(name)) => MergeStrategy::new(id, name),
+            _ => MergeStrategy::new("", "the repository's default"),
+        })
+    }
+
     /// Merges only while the head is still `head`, at the version read along with it, so a PR
     /// that changes meanwhile isn't merged blind either.
-    pub fn merge(&self, pr: &PullRequest, head: &str) -> Result<()> {
+    pub fn merge(&self, pr: &PullRequest, head: &str, strategy: &MergeStrategy) -> Result<()> {
         let path = Self::pr_path(pr);
         let now = self.get(&path)?;
         if !crate::same_commit(now["fromRef"]["latestCommit"].as_str().unwrap_or_default(), head) {
             return Err(crate::head_moved());
         }
         let version = now["version"].as_i64().unwrap_or(0);
-        http::post(&self.agent, &format!("{}{path}/merge?version={version}", self.base), &self.auth, &serde_json::json!({})).map(|_| ())
+        let body = if strategy.id.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "strategyId": strategy.id }) };
+        http::post(&self.agent, &format!("{}{path}/merge?version={version}", self.base), &self.auth, &body).map(|_| ())
     }
 
     pub fn find(&self, query: &Query, repos: &[RepoRef]) -> Result<Vec<PullRequest>> {

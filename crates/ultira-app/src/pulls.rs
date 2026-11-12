@@ -14,8 +14,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_agents::State;
 use ultira_atlassian::{load_secret, secret};
-use ultira_forge::{BitbucketCloud, BitbucketServer, BuildState, Forges, Found, GitHub, PrState, Provider, PullRequest, Query, Queue, RepoRef, Review, Standing, dev_status};
+use ultira_forge::{BitbucketCloud, BitbucketServer, BuildState, Forges, Found, GitHub, MergeStrategy, PrState, Provider, PullRequest, Query, Queue, RepoRef, Review, Standing, dev_status};
 
+use crate::confirm::Confirm;
 use crate::details::{pr_hex, pr_icon};
 use crate::hub::{Hub, View};
 use crate::projects::short_home;
@@ -719,29 +720,84 @@ impl Hub {
         }
     }
 
-    /// Merging can't be undone: it asks first, in a toast.
+    /// Merging can't be undone: it asks first, naming the PR, its branches, the commit you saw
+    /// and the strategy the provider will use. Commits on your copy of the branch that were never
+    /// pushed would be left out, so then it offers to push them first.
     pub(crate) fn merge_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
         if pr.standing() != Standing::Ready {
             self.toast(ToastKind::Failed, format!("#{} isn't ready to merge: {}", pr.number, standing_note(pr, &self.me_names())), None);
             cx.notify();
             return;
         }
-        let target = pr.clone();
-        let into = pr.target_branch.as_deref().map(|t| format!(" into {t}")).unwrap_or_default();
-        let ask = format!("Merge #{} {}{into}? This can't be undone.", pr.number, pr.title);
-        self.toast(ToastKind::Info, ask, Some(ToastAction::new("Merge", move |this, cx| this.merge_now(target.clone(), cx))));
-        cx.notify();
+        let about = format!("merge {}", pr.url);
+        if self.asking(&about).is_some() {
+            return;
+        }
+        let into = pr.target_branch.clone().unwrap_or_else(|| "its target branch".into());
+        let from = pr.source_branch.clone().unwrap_or_else(|| "its branch".into());
+        let head = pr.head.as_deref().map(|h| h.chars().take(7).collect::<String>()).unwrap_or_else(|| "unknown".into());
+        let unpushed = self.unpushed_for(pr);
+        let button = match &unpushed {
+            Some((_, branch, _)) => format!("Push {branch} first"),
+            None => format!("Merge #{}", pr.number),
+        };
+        let mut ask = Confirm::new(about.clone(), IconName::GitMerge, theme::VIOLET, format!("Merge #{} into {into}?", pr.number), format!("{} · {}", pr.title, pr.repo), button)
+            .fact("Branches", format!("{from} → {into}"))
+            .fact("Strategy", "looking it up…")
+            .fact("Commit", format!("{head}, the one you saw: if more were pushed since, nothing is merged"));
+        ask = match &unpushed {
+            Some((path, branch, n)) => {
+                let (path, branch) = (path.clone(), branch.clone());
+                ask.warning(format!("{} on your {branch} {} never pushed: the merge would leave them out. This can't be undone.", ui::count(*n as usize, "commit"), if *n == 1 { "was" } else { "were" }))
+                    .run(move |this, cx| {
+                        if let Some(index) = this.projects.iter().position(|p| p.path == path) {
+                            this.push_branch(index, branch, cx);
+                        }
+                    })
+            }
+            None => ask.warning("This can't be undone."),
+        };
+        self.ask(ask, cx);
+        let (forges, target, pr) = (self.forges.clone(), pr.clone(), pr.clone());
+        self.background(cx, move || forges.merge_strategy(&target).map_err(|e| format!("{e:#}")), move |this, result, cx| {
+            let Some(ask) = this.asking(&about) else { return };
+            match result {
+                Ok(strategy) => {
+                    ask.set_fact("Strategy", strategy.label.clone());
+                    let merge = move |this: &mut Hub, cx: &mut Context<Hub>| this.merge_now(pr, strategy, cx);
+                    if unpushed.is_some() {
+                        ask.set_alternative("Merge without them", merge);
+                    } else {
+                        ask.set_run(merge);
+                    }
+                }
+                Err(err) => ask.set_fact("Strategy", format!("unknown, so Ultira won't merge it: {err}")),
+            }
+            cx.notify();
+        });
     }
 
-    fn merge_now(&mut self, pr: PullRequest, cx: &mut Context<Self>) {
+    /// Commits on your local copy of the PR's branch that were never pushed, as (project folder,
+    /// branch, count).
+    fn unpushed_for(&self, pr: &PullRequest) -> Option<(PathBuf, String, u32)> {
+        let branch = pr.source_branch.as_deref()?;
+        (0..self.projects.len())
+            .filter(|&i| self.pr_in_project(pr, i))
+            .map(|i| (self.projects[i].path.clone(), branch.to_string(), self.to_push(i, branch)))
+            .find(|(.., n)| *n > 0)
+    }
+
+    fn merge_now(&mut self, pr: PullRequest, strategy: MergeStrategy, cx: &mut Context<Self>) {
         let forges = self.forges.clone();
         let label = format!("#{} {}", pr.number, pr.title);
+        let into = pr.target_branch.as_deref().map(|t| format!(" into {t}")).unwrap_or_default();
+        let done = format!("Merged {label}{into} ({})", strategy.label);
         let busy = format!("Merging {label}…");
         self.set_message(busy.clone());
-        self.background(cx, move || forges.merge(&pr).map_err(|e| write_hint(&e, pr.provider)), move |this, result, cx| {
+        self.background(cx, move || forges.merge(&pr, &strategy).map_err(|e| write_hint(&e, pr.provider)), move |this, result, cx| {
             this.settle_message(&busy);
             match result {
-                Ok(()) => this.toast(ToastKind::Done, format!("Merged {label}"), None),
+                Ok(()) => this.toast(ToastKind::Done, done, None),
                 Err(err) => this.toast(ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
             }
             this.load_pr_overview(cx);

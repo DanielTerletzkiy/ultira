@@ -1,6 +1,6 @@
 //! A project's local branches: how each stands against origin (ahead, behind, never pushed,
-//! merged, remote deleted), switching to one without opening an IDE, and deleting the merged
-//! ones (only when git has all their commits, with Undo).
+//! merged, no commits of its own, remote deleted), switching to one without opening an IDE, and
+//! deleting the merged ones (only when git has all their commits, with Undo).
 
 use std::path::PathBuf;
 
@@ -8,10 +8,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_git::{DeletedBranch, RepoStatus};
+use ultira_git::{DeletedBranch, NewWorktreeReason, Plan, RepoStatus, Switching};
 
+use crate::confirm::Confirm;
 use crate::hub::Hub;
-use crate::theme::{self, AMBER, BLUE, GREEN, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
+use crate::theme::{self, AMBER, BLUE, GREEN, RED, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
 
@@ -34,14 +35,14 @@ impl Hub {
         ui::card()
             .flex_shrink_0()
             .child(ui::card_header("Branches", format!("{} local · current and default first, then latest commit", status.branches.len())).when(!merged.is_empty(), |el| {
-                let tip = format!("Deletes {}: all their commits are in {}. Undo brings them back.", merged.join(", "), status.default_branch.as_deref().unwrap_or("the default branch"));
+                let tip = format!("Deletes {} (asks first): all their commits are in {}. Undo brings them back.", merged.join(", "), status.default_branch.as_deref().unwrap_or("the default branch"));
                 let label = if merged.len() == 1 { "Delete 1 merged branch".to_string() } else { format!("Delete {} merged branches", merged.len()) };
                 el.child(
                     ui::outline_button("delete-merged", Some(IconName::GitBranchMinus), label)
                         .h(px(28.))
                         .text_size(px(13.))
                         .tooltip_text(tip)
-                        .on_click(cx.listener(move |this, _, _, cx| this.delete_branches(index, merged.clone(), cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.ask_delete_merged(index, merged.clone(), cx))),
                 )
             }))
             .child(
@@ -98,7 +99,14 @@ impl Hub {
                     })
                     // A worktree's branch can't be switched to; its IDE button opens the worktree.
                     .when(!current && status.worktree_for(branch).is_none(), |el| {
-                        el.child(ui::ghost_icon(("switch-branch", i), IconName::ArrowRightLeft).tooltip_key(self.branch_place(index, branch, false).1, "⏎").on_click(cx.listener(
+                        // Only a new worktree will do: an agent works in the main checkout, or git is in the middle of something.
+                        let switchable = match status.checkout_plan(branch, self.switching(index)) {
+                            Plan::NewWorktree(NewWorktreeReason::LocalChanges | NewWorktreeReason::UntrackedFiles(_)) => self.switching(index) != Switching::Never,
+                            Plan::NewWorktree(_) => false,
+                            _ => true,
+                        };
+                        let icon = if switchable { IconName::ArrowRightLeft } else { IconName::FolderGit2 };
+                        el.child(ui::ghost_icon(("switch-branch", i), icon).tooltip_key(self.branch_place(index, branch, false).1, "⏎").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.switch_branch(index, switch.clone(), cx);
@@ -141,6 +149,8 @@ impl Hub {
         }
         if self.branch_finished(index, branch) {
             pills.push(chip("merged", "merged".into(), VIOLET, format!("Its work is in {default}")));
+        } else if info.empty {
+            pills.push(chip("empty", "no commits yet".into(), TEXT_MUTED, format!("Nothing was committed on it: it's where {default} was")));
         }
         if info.upstream_gone {
             pills.push(chip("gone", "gone".into(), TEXT_MUTED, "Its remote branch was deleted, usually when its pull request merged".into()));
@@ -151,7 +161,7 @@ impl Hub {
             if info.behind > 0 {
                 pills.push(chip("behind", format!("↓{}", info.behind), BLUE, format!("{} on origin it doesn't have yet, as of the last fetch", ui::count(info.behind as usize, "commit"))));
             }
-        } else if status.remote_url.is_some() {
+        } else if status.remote_url.is_some() && !info.merged {
             let tip = if status.has_unpushed(branch) { "Never pushed: its commits are only on this machine" } else { "Never pushed, and no commits of its own yet" };
             pills.push(chip("local", "local only".into(), TEXT_MUTED, tip.into()));
         }
@@ -167,10 +177,34 @@ impl Hub {
         !held && status.default_branch.as_deref() != Some(branch) && (gone || self.branch_finished(index, branch))
     }
 
-    /// Deletable branches git sees fully merged, so deleting them can't fail on that.
+    /// Deletable branches git sees fully merged, so deleting them can't fail on that. The pinned
+    /// ticket's branches stay out of it: that work is still going on.
     fn merged_branches(&self, index: usize) -> Vec<String> {
         let Some(status) = self.projects[index].status.as_ref() else { return Vec::new() };
-        status.branches.iter().filter(|b| status.branch_info.get(*b).is_some_and(|i| i.merged) && self.deletable_branch(index, b)).cloned().collect()
+        let pinned = |b: &str| self.context.as_ref().is_some_and(|t| ultira_git::branch_mentions(b, &t.key));
+        status
+            .branches
+            .iter()
+            .filter(|b| status.branch_info.get(*b).is_some_and(|i| i.merged) && self.deletable_branch(index, b) && !pinned(b))
+            .cloned()
+            .collect()
+    }
+
+    /// Deleting branches in bulk names every one first.
+    fn ask_delete_merged(&mut self, index: usize, branches: Vec<String>, cx: &mut Context<Self>) {
+        let p = &self.projects[index];
+        let default = p.status.as_ref().and_then(|s| s.default_branch.clone()).unwrap_or_else(|| "the default branch".into());
+        let (path, count) = (p.path.clone(), branches.len());
+        let title = if count == 1 { format!("Delete {}?", branches[0]) } else { format!("Delete {count} merged branches?") };
+        let ask = Confirm::new(format!("delete merged {}", path.display()), IconName::GitBranchMinus, RED, title, format!("{} · all their commits are in {default}", p.name), if count == 1 { "Delete it".to_string() } else { format!("Delete {count}") })
+            .items(branches.clone())
+            .note("Local branches only: nothing on origin changes. Undo brings them back, tracking what they tracked.")
+            .run(move |this, cx| {
+                if let Some(index) = this.projects.iter().position(|p| p.path == path) {
+                    this.delete_branches(index, branches, cx);
+                }
+            });
+        self.ask(ask, cx);
     }
 
     /// Deletes branches whose commits are all merged; git keeps any that aren't, and the toast

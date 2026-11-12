@@ -45,9 +45,11 @@ SPACES = [
     {"key": "OLD", "id": "10005", "name": "Old Intranet", "lead": "alex", "archived": True, "archived_days": 143},
 ]
 
-# Bitbucket Cloud repositories (workspace "acme"). default_reviewers are added to new PRs.
+# Bitbucket Cloud repositories (workspace "acme"). default_reviewers are added to new PRs;
+# merge_strategy is the main branch's default (else merge_commit).
 REPOS = {
-    "web-shop": {"default": "main", "language": "typescript", "description": "Customer-facing web shop (React + Vite)", "default_reviewers": ["alex", "maria"]},
+    "web-shop": {"default": "main", "language": "typescript", "description": "Customer-facing web shop (React + Vite)", "default_reviewers": ["alex", "maria"],
+                 "merge_strategy": "squash"},
     "payments-api": {"default": "main", "language": "go", "description": "Payments, refunds, payouts and merchant webhooks", "default_reviewers": ["priya", "jonas"]},
     "infra-ansible": {"default": "master", "language": "python", "description": "Ansible for staging and production", "default_reviewers": ["jonas"]},
     "mobile-app": {"default": "develop", "language": "kotlin", "description": "Acme Shop for Android", "default_reviewers": ["chen"]},
@@ -55,7 +57,8 @@ REPOS = {
     "data-pipeline": {"default": "main", "language": "python", "description": "Nightly exports and event ingestion (Airflow)", "default_reviewers": ["jonas", "priya"]},
 }
 
-GITHUB_REPOS = {"sam-rivera/dotfiles": {"default": "main", "description": "My dotfiles: zsh, tmux, neovim"}}
+# allow_*: the merge methods the repository allows (GitHub's flags; all when left out).
+GITHUB_REPOS = {"sam-rivera/dotfiles": {"default": "main", "description": "My dotfiles: zsh, tmux, neovim", "allow_merge_commit": False, "allow_rebase_merge": False}}
 
 
 def issues(t):

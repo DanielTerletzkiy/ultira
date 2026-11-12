@@ -269,6 +269,21 @@ fn same_commit(a: &str, b: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a.starts_with(b) || b.starts_with(a))
 }
 
+/// How a merge combines a PR's commits into its target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeStrategy {
+    /// The provider's name for it, sent along with the merge: `merge`, `squash_fast_forward`, `no-ff`.
+    pub id: String,
+    /// What to call it: "Merge commit", "Squash".
+    pub label: String,
+}
+
+impl MergeStrategy {
+    pub fn new(id: &str, label: &str) -> Self {
+        Self { id: id.to_string(), label: label.to_string() }
+    }
+}
+
 /// Why a merge was refused: the PR's head moved after Ultira showed it.
 fn head_moved() -> anyhow::Error {
     anyhow::anyhow!("it has new commits since you looked: refresh and review them first")
@@ -494,14 +509,25 @@ impl Forges {
         .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
     }
 
-    /// Merges the PR with the repository's default strategy, only while its head is still the
-    /// commit Ultira showed: commits pushed since were never reviewed here.
-    pub fn merge(&self, pr: &PullRequest) -> anyhow::Result<()> {
+    /// How merging the PR would combine its commits into the target: the repository's (or target
+    /// branch's) default, or on GitHub the first it allows of merge commit, squash and rebase.
+    pub fn merge_strategy(&self, pr: &PullRequest) -> anyhow::Result<MergeStrategy> {
+        match pr.provider {
+            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.merge_strategy(pr)),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.merge_strategy(pr)),
+            Provider::GitHub => self.github.as_ref().map(|c| c.merge_strategy(pr)),
+        }
+        .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
+    }
+
+    /// Merges the PR with `strategy` (as [`Forges::merge_strategy`] named it to you), only while
+    /// its head is still the commit Ultira showed: commits pushed since were never reviewed here.
+    pub fn merge(&self, pr: &PullRequest, strategy: &MergeStrategy) -> anyhow::Result<()> {
         let Some(head) = pr.head.as_deref() else { anyhow::bail!("its latest commit isn't known: refresh and try again") };
         match pr.provider {
-            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.merge(pr, head)),
-            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.merge(pr, head)),
-            Provider::GitHub => self.github.as_ref().map(|c| c.merge(pr, head)),
+            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.merge(pr, head, strategy)),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.merge(pr, head, strategy)),
+            Provider::GitHub => self.github.as_ref().map(|c| c.merge(pr, head, strategy)),
         }
         .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
     }

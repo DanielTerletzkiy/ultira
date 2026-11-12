@@ -471,6 +471,10 @@ impl Hub {
         let next = progress.next.as_ref().map(|next| {
             let (icon, tip) = match next {
                 Next::CreateBranch => (IconName::GitBranchPlus, "Pick the project and name the branch; it can also move the ticket to In Progress".to_string()),
+                Next::Commit { project, branch } => {
+                    let ide = self.projects[*project].preferred.as_ref().map_or("your IDE", |(id, _)| ultira_ide::product_name(id));
+                    (IconName::SquareCode, format!("Nothing is committed on {branch} yet: opens it in {ide}"))
+                }
                 Next::Push { branch, .. } => (IconName::CloudUpload, format!("Push {branch} to origin")),
                 Next::CreatePr { branch, .. } => (IconName::GitPullRequestCreate, format!("Open a pull request for {branch}")),
                 Next::OnPr { .. } => (IconName::ExternalLink, "Opens the pull request".to_string()),
@@ -533,6 +537,7 @@ impl Hub {
                                                     this.open_branch_dialog(ticket, None, window, cx);
                                                 }
                                             }
+                                            Some(Next::Commit { project, branch }) => this.open_branch(*project, branch.clone(), cx),
                                             Some(Next::Push { project, branch, .. }) => this.push_branch(*project, branch.clone(), cx),
                                             Some(Next::CreatePr { project, branch }) => this.open_pr_dialog(*project, branch.clone(), window, cx),
                                             Some(Next::OnPr { url, .. }) => crate::sandbox::open_url(cx, url),

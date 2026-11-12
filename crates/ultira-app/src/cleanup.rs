@@ -83,7 +83,7 @@ impl Hub {
             ("merged".to_string(), GREEN)
         } else if info.upstream_gone {
             ("remote branch deleted".to_string(), GREEN)
-        } else if info.merged {
+        } else if info.empty {
             // New and untouched: nothing to clean, nothing to say.
             return None;
         } else if info.last_commit > 0 && days >= STALE_DAYS {
@@ -112,15 +112,14 @@ impl Hub {
         gone || self.branch_finished(project, branch)
     }
 
-    /// The branch's work landed: its PR merged, or it was pushed and is merged into the default
-    /// branch. (`git branch --merged` alone is also true for a branch without commits of its own,
-    /// e.g. one just created for an agent.)
+    /// The branch's work landed: its PR merged, or its own commits are in the default branch
+    /// (one without commits of its own, e.g. just created for an agent, is empty, not merged).
     pub(crate) fn branch_finished(&self, project: usize, branch: &str) -> bool {
         let info = self.projects[project].status.as_ref().and_then(|s| s.branch_info.get(branch)).cloned().unwrap_or_default();
         let pr_merged = self
             .known_prs()
             .any(|pr| pr.state == PrState::Merged && pr.source_branch.as_deref() == Some(branch) && self.pr_in_project(pr, project));
-        pr_merged || (info.merged && info.has_upstream)
+        pr_merged || info.merged
     }
 
     /// Worktrees across all projects that can be cleaned up, minus those you chose to keep.

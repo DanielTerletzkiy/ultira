@@ -300,12 +300,7 @@ impl Hub {
         let (path, forges) = (project.path.clone(), self.forges.clone());
         self.background(
             cx,
-            move || {
-                if ultira_git::unpushed(&path, &pr.source_branch) != Some(0) {
-                    ultira_git::push(&path, &pr.source_branch).map_err(|e| format!("{e:#}"))?;
-                }
-                forges.create(&repo, &pr).map_err(|e| format!("{e:#}"))
-            },
+            move || crate::dialog::open_pull_request(&path, &repo, &forges, &pr),
             move |this, result, cx| {
                 let _ = reply.send(result.map(|pr| {
                     let line = brief::pr_line(&pr);

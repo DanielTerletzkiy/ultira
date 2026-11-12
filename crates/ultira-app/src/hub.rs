@@ -203,8 +203,9 @@ pub struct Hub {
     /// Worktree whose Remove button was clicked once (asks to confirm).
     pub(crate) confirm_remove: Option<crate::cleanup::Armed>,
     pub(crate) cleanup: crate::cleanup::CleanupSheet,
-    /// A switch that would take untracked files along, waiting for an answer.
-    pub(crate) confirm_switch: Option<crate::projects::ConfirmSwitch>,
+    /// The question before a merge, deleting branches or a switch changes stand in the way of.
+    pub(crate) confirm: Option<crate::confirm::Confirm>,
+    pub(crate) confirm_focus: FocusHandle,
     /// Worktree removals running or refused, by path.
     pub(crate) removals: std::collections::HashMap<std::path::PathBuf, crate::cleanup::Removal>,
     pub(crate) dirty_repos: crate::gitwatch::DirtyRepos,
@@ -349,7 +350,8 @@ impl Hub {
             agents_page: Default::default(),
             confirm_remove: None,
             cleanup: Default::default(),
-            confirm_switch: None,
+            confirm: None,
+            confirm_focus: cx.focus_handle(),
             removals: Default::default(),
             dirty_repos: Default::default(),
             settings,
@@ -475,10 +477,6 @@ impl Hub {
         if let Some(d) = self.agent_dialog.as_mut() {
             d.picker.project = d.picker.project.and_then(moved);
         }
-        self.confirm_switch = self.confirm_switch.take().and_then(|mut ask| {
-            ask.project = moved(ask.project)?;
-            Some(ask)
-        });
     }
 
     /// The Tickets list's filter text, trimmed and lowercased.

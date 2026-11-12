@@ -50,6 +50,7 @@ actions!(
         CopyBranch,
         ApprovePr,
         MergePr,
+        ConfirmDialog,
         Quit,
     ]
 );
@@ -137,6 +138,7 @@ pub fn bind_keys(cx: &mut App) {
     // In the open palette, Cmd-K again selects the query, so typing replaces it.
     cx.bind_keys([KeyBinding::new("cmd-k", SearchEverything, Some(crate::palette::CONTEXT))]);
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.bind_keys(["enter", "cmd-enter"].map(|keys| KeyBinding::new(keys, ConfirmDialog, Some(crate::confirm::CONTEXT))));
     cx.on_action(|_: &Quit, cx| cx.quit());
     // macOS people look for Settings… (⌘,) and Quit in the app menu.
     cx.set_menus([Menu::new("Ultira").items([MenuItem::action("Settings…", GoSettings), MenuItem::separator(), MenuItem::action("Quit Ultira", Quit)])]);
@@ -174,7 +176,13 @@ impl Hub {
         // closes, give focus back to the page — its fields are gone with it.
         // The status menu restores focus itself when it closes, so it only counts for `Modal`.
         self.settle_status_menu(window, cx);
-        let dialog_open = self.shortcuts_open || self.agent_dialog.is_some() || self.branch_dialog.is_some() || self.pr_dialog.is_some() || self.confirm_switch.is_some() || self.cleanup.open;
+        let dialog_open = self.shortcuts_open
+            || self.agent_dialog.is_some()
+            || self.branch_dialog.is_some()
+            || self.pr_dialog.is_some()
+            || self.confirm.is_some()
+            || self.cleanup.open;
+        self.focus_confirm(window, cx);
         if self.dialog_was_open && !dialog_open {
             window.focus(&self.focus, cx);
         }
@@ -326,6 +334,8 @@ impl Hub {
             self.close_palette(window, cx);
         } else if self.shortcuts_open {
             self.shortcuts_open = false;
+        } else if self.confirm.is_some() {
+            self.confirm = None;
         } else if self.agent_dialog.is_some() {
             // A running start keeps its dialog (and its error, if any).
             if !self.agent_dialog.as_ref().is_some_and(|d| d.busy) {
@@ -337,8 +347,6 @@ impl Hub {
             if !self.pr_dialog.as_ref().is_some_and(|d| d.busy) {
                 self.pr_dialog = None;
             }
-        } else if self.confirm_switch.is_some() {
-            self.confirm_switch = None;
         } else if self.confirm_remove.is_some() {
             self.confirm_remove = None;
         } else if self.cleanup.open {

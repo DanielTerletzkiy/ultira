@@ -32,12 +32,15 @@ pub struct Worktree {
 /// What git knows about a local branch, for spotting finished work.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BranchInfo {
-    /// Fully merged into the default branch.
+    /// Its own commits are all in the default branch (local or `origin`'s): its work landed.
     pub merged: bool,
+    /// No commits of its own: it points at a commit of the default branch's own line, and nothing
+    /// was ever committed on it here, like a branch just created for a ticket or an agent. Git
+    /// counts it as merged too, but there was no work to land.
+    pub empty: bool,
     /// It tracked a remote branch that no longer exists (typically deleted on PR merge).
     pub upstream_gone: bool,
-    /// It tracks (or tracked) a remote branch, i.e. it was pushed at some point. A merged branch
-    /// that was never pushed is usually just new (no commits of its own yet), not finished.
+    /// It tracks (or tracked) a remote branch, i.e. it was pushed at some point.
     pub has_upstream: bool,
     /// Never pushed, and it has commits no remote branch has: they are only on this machine.
     /// Only worked out while there is a remote.
@@ -326,17 +329,18 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
 
     status.remote_url = git(repo, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string());
     status.default_branch = default_branch(repo);
-    let merged: HashSet<String> = match &status.default_branch {
-        Some(base) => git(repo, &["branch", "--merged", base, "--format=%(refname:short)"]).unwrap_or_default().lines().map(str::to_string).collect(),
-        None => HashSet::new(),
-    };
+    let in_base = in_default_branch(repo, status.default_branch.as_deref());
+    let common = if in_base.is_empty() { None } else { git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok().map(|c| PathBuf::from(c.trim())) };
     for line in git(repo, &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)%09%(upstream:track)%09%(committerdate:unix)%09%(upstream)", "refs/heads"])?.lines() {
         let mut parts = line.split('\t');
         let Some(name) = parts.next().filter(|n| !n.is_empty()) else { continue };
         let track = parts.next().unwrap_or_default();
         let count = |word: &str| track.split_once(word).and_then(|(_, rest)| rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0);
+        let base = in_base.get(name).filter(|_| status.default_branch.as_deref() != Some(name));
+        let empty = base.is_some_and(|base| !committed_on(common.as_deref(), name) && on_first_parent_line(repo, base, name));
         let mut info = BranchInfo {
-            merged: merged.contains(name) && status.default_branch.as_deref() != Some(name),
+            merged: base.is_some() && !empty,
+            empty,
             upstream_gone: track.contains("gone"),
             ahead: count("ahead"),
             behind: count("behind"),
@@ -349,7 +353,7 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         // counts as unpushed, to stay on the safe side.
         info.local_only = status.remote_url.is_some()
             && !info.has_upstream
-            && !info.merged
+            && base.is_none()
             && status.default_branch.as_deref() != Some(name)
             && !git(repo, &["rev-list", "--max-count=1", &format!("refs/heads/{name}"), "--not", "--remotes"]).is_ok_and(|out| out.trim().is_empty());
         status.branches.push(name.to_string());
@@ -365,6 +369,38 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         }
     }
     Ok(status)
+}
+
+/// Local branches whose commits are all in the default branch, with the ref that has them:
+/// `origin`'s first, as a new branch starts there while the local default may be behind.
+fn in_default_branch(repo: &Path, default: Option<&str>) -> std::collections::HashMap<String, String> {
+    let mut found = std::collections::HashMap::new();
+    for base in default.iter().flat_map(|d| [format!("refs/remotes/origin/{d}"), format!("refs/heads/{d}")]) {
+        let Ok(names) = git(repo, &["for-each-ref", "--merged", &base, "--format=%(refname:short)", "refs/heads"]) else { continue };
+        for name in names.lines() {
+            found.entry(name.to_string()).or_insert_with(|| base.clone());
+        }
+    }
+    found
+}
+
+/// Whether anything was ever committed on `branch` in the repository with this common git dir,
+/// from its reflog: work that may since have been fast-forwarded into the default branch.
+fn committed_on(common: Option<&Path>, branch: &str) -> bool {
+    let Some(common) = common else { return false };
+    let log = std::fs::read_to_string(common.join("logs/refs/heads").join(branch)).unwrap_or_default();
+    log.lines().filter_map(|l| l.split_once('\t')).any(|(_, what)| ["commit", "cherry-pick", "revert"].iter().any(|w| what.starts_with(w)))
+}
+
+/// Whether `branch` points at a commit `base` made on its own line (its first parents), rather
+/// than one it took in with a merge: then the branch never had commits of its own.
+fn on_first_parent_line(repo: &Path, base: &str, branch: &str) -> bool {
+    let Ok(tip) = git(repo, &["rev-parse", &format!("refs/heads/{branch}")]) else { return false };
+    let tip = tip.trim();
+    // Walking `base`'s first parents down to the first commit the branch has: on its line, that
+    // is the branch's tip itself.
+    let Ok(walk) = git(repo, &["rev-list", "--first-parent", "--parents", base, &format!("^{tip}")]) else { return false };
+    walk.lines().last().is_none_or(|last| last.split_whitespace().nth(1) == Some(tip))
 }
 
 /// What git is in the middle of in the checkout with this git dir, from the files it keeps
@@ -607,6 +643,62 @@ fn switch(repo: &Path, branch: &str, new_from: Option<&str>) -> Result<bool> {
     if in_the_way && head() == before { Ok(false) } else { Err(err) }
 }
 
+/// What [`stash_and_switch`] says on its stash; git adds the branch: `On SHOP-142: …`.
+const LEFT_HERE: &str = "Ultira: changes left here when switching branch";
+
+/// Stashes the main checkout's changes, untracked files included, and switches it to `branch`
+/// (a new one starts like in [`checkout_branch`]). The stash stays with the branch it was made
+/// on: [`left_stash`] finds it once you're back. When git can't switch after all, the changes go
+/// back where they were.
+pub fn stash_and_switch(repo: &Path, branch: &str) -> Result<Opened> {
+    let status = status(repo)?;
+    if let Some(op) = &status.operation {
+        bail!("it's in the middle of {}", op.what);
+    }
+    let Some(from) = status.branch.as_deref() else { bail!("it's on a detached HEAD, where a stash has no branch to come back to") };
+    if from == branch {
+        return Ok(Opened { checkout: Checkout::AlreadyThere(repo.to_path_buf()), created: None });
+    }
+    if let Some(wt) = status.worktree_for(branch) {
+        return Ok(Opened { checkout: Checkout::AlreadyThere(wt.path.clone()), created: None });
+    }
+    let created = (!status.branches.iter().any(|b| b == branch)).then(|| fresh_base(repo, &status));
+    git(repo, &["stash", "push", "--quiet", "--include-untracked", "--message", LEFT_HERE])?;
+    let stash = git(repo, &["rev-parse", "refs/stash"])?.trim().to_string();
+    match switch(repo, branch, created.as_ref().map(|b| b.name.as_str())) {
+        Ok(true) => Ok(Opened { checkout: Checkout::Switched(repo.to_path_buf()), created }),
+        refused => {
+            restore_stash(repo, &stash).context("the switch failed, and your changes are still stashed")?;
+            let why = refused.err().unwrap_or_else(|| anyhow::anyhow!("ignored files the branch tracks are in the way"));
+            Err(why.context("your changes are back where they were"))
+        }
+    }
+}
+
+/// The stash [`stash_and_switch`] left on `branch`, newest first, as its commit.
+pub fn left_stash(repo: &Path, branch: &str) -> Option<String> {
+    let subject = format!("On {branch}: {LEFT_HERE}");
+    let list = git(repo, &["stash", "list", "--format=%H%x09%gs"]).ok()?;
+    list.lines().filter_map(|l| l.split_once('\t')).find(|(_, s)| *s == subject).map(|(sha, _)| sha.to_string())
+}
+
+/// Puts the changes of `stash` (a stash commit) back into the main checkout, staged ones staged,
+/// and drops it. Git refuses rather than overwrite changes made meanwhile; the stash stays then.
+pub fn restore_stash(repo: &Path, stash: &str) -> Result<()> {
+    if let Err(err) = git_env(repo, &["stash", "apply", "--quiet", "--index", stash], &[("LC_ALL", "C")]) {
+        // Only when nothing was applied: what's staged no longer applies, the changes still do.
+        if !err.to_string().contains("Try without --index") {
+            return Err(err);
+        }
+        git(repo, &["stash", "apply", "--quiet", stash])?;
+    }
+    let list = git(repo, &["stash", "list", "--format=%H"])?;
+    if let Some(n) = list.lines().position(|sha| sha == stash) {
+        git(repo, &["stash", "drop", "--quiet", &format!("stash@{{{n}}}")])?;
+    }
+    Ok(())
+}
+
 /// A checkout of `branch` for an AI agent: wherever it is already checked out, else a new
 /// sibling worktree (a new branch starting at `base`, see [`checkout_branch`]). It never
 /// switches the main checkout, so an agent can't pull the branch out from under you or another
@@ -760,6 +852,15 @@ pub fn unpushed(repo: &Path, branch: &str) -> Option<usize> {
     upstream(repo, branch)?;
     let out = git(repo, &["rev-list", "--count", &format!("{branch}@{{upstream}}..{branch}")]).ok()?;
     out.trim().parse().ok()
+}
+
+/// Commits on `branch` that `target` lacks: what a pull request into `target` would show.
+/// Compared with `origin`'s `target` when there is one, as the pull request will be.
+pub fn ahead_of(repo: &Path, branch: &str, target: &str) -> Result<u32> {
+    let remote = format!("refs/remotes/origin/{target}");
+    let base = if git(repo, &["rev-parse", "--verify", "--quiet", &remote]).is_ok() { remote } else { format!("refs/heads/{target}") };
+    let count = git(repo, &["rev-list", "--count", &format!("{base}..refs/heads/{branch}")])?;
+    Ok(count.trim().parse()?)
 }
 
 /// Pushes `branch` to `origin` and sets it as upstream. Uses the user's SSH agent / credential helper.
@@ -992,9 +1093,9 @@ mod tests {
         let (_tmp, repo) = fixture();
         let wt = agent_worktree(&repo, "ABC-3-done", None).unwrap().checkout.path().to_path_buf();
         let st = status(&repo).unwrap();
-        // Created from main with no own commits: counts as merged.
-        assert!(st.branch_info["ABC-3-done"].merged);
-        assert!(!st.branch_info["main"].merged, "the default branch itself is never 'merged'");
+        // Created from main with no own commits: empty, not merged.
+        assert!(st.branch_info["ABC-3-done"].empty && !st.branch_info["ABC-3-done"].merged);
+        assert!(!st.branch_info["main"].merged && !st.branch_info["main"].empty, "the default branch itself is neither");
         std::fs::write(wt.join("wip.txt"), "x").unwrap();
         assert_eq!(status(&repo).unwrap().worktrees.iter().find(|w| w.path == wt).unwrap().dirty_files, 1);
         assert!(remove_worktree(&repo, &wt, true).is_err(), "dirty worktree is kept");
@@ -1002,7 +1103,89 @@ mod tests {
         assert!(remove_worktree(&repo, &wt, true).unwrap());
         assert!(!status(&repo).unwrap().branches.contains(&"ABC-3-done".to_string()));
         assert!(remove_worktree(&repo, &repo, false).is_err(), "the main checkout is never removed");
-        assert!(!st.branch_info["ABC-3-done"].has_upstream, "never pushed: 'merged' only means 'no own commits'");
+        assert!(!st.branch_info["ABC-3-done"].has_upstream);
+    }
+
+    #[test]
+    fn a_branch_without_commits_of_its_own_is_empty_not_merged() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "-u", "origin", "main"]);
+        sh(&repo, &["branch", "PAY-1-new"]);
+        push(&repo, "PAY-1-new").unwrap();
+        sh(&repo, &["switch", "-q", "-c", "PAY-2-merged"]);
+        commit(&repo, "PAY-2 work");
+        sh(&repo, &["switch", "-q", "-c", "PAY-4-open", "main"]);
+        commit(&repo, "PAY-4 work");
+        sh(&repo, &["switch", "-q", "main"]);
+        commit(&repo, "on main meanwhile");
+        sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "Merge PAY-2", "PAY-2-merged"]);
+        sh(&repo, &["switch", "-q", "-c", "PAY-3-fast-forwarded"]);
+        commit(&repo, "PAY-3 work");
+        sh(&repo, &["switch", "-q", "main"]);
+        sh(&repo, &["merge", "-q", "--ff-only", "PAY-3-fast-forwarded"]);
+        // Someone else's branch, merged on the server: no commits here, but it took work in.
+        sh(&repo, &["push", "-q", "origin", "main"]);
+        sh(&repo, &["branch", "--track", "PAY-5-review", "origin/main"]);
+        let st = status(&repo).unwrap();
+        let info = |b: &str| (st.branch_info[b].merged, st.branch_info[b].empty);
+        assert_eq!(info("PAY-1-new"), (false, true), "pushed, but nothing of its own");
+        assert_eq!(info("PAY-2-merged"), (true, false), "merged with a merge commit");
+        assert_eq!(info("PAY-3-fast-forwarded"), (true, false), "its commit was made here");
+        assert_eq!(info("PAY-4-open"), (false, false));
+        assert_eq!(info("PAY-5-review"), (false, true), "at main's tip");
+        assert_eq!(ahead_of(&repo, "PAY-1-new", "main").unwrap(), 0);
+        assert_eq!(ahead_of(&repo, "PAY-4-open", "main").unwrap(), 1);
+    }
+
+    #[test]
+    fn stash_and_switch_comes_back_to_the_changes() {
+        let (_tmp, repo) = fixture();
+        std::fs::write(repo.join("a.txt"), "one").unwrap();
+        sh(&repo, &["add", "a.txt"]);
+        commit(&repo, "a");
+        sh(&repo, &["switch", "-q", "-c", "SHOP-1"]);
+        std::fs::write(repo.join("a.txt"), "two").unwrap();
+        std::fs::write(repo.join("notes.md"), "x").unwrap();
+        sh(&repo, &["add", "a.txt"]);
+        assert_eq!(status(&repo).unwrap().checkout_plan("main", Switching::IfClean), Plan::NewWorktree(NewWorktreeReason::LocalChanges));
+
+        let opened = stash_and_switch(&repo, "main").unwrap();
+        assert_eq!(opened.checkout, Checkout::Switched(repo.clone()));
+        assert_eq!(head_branch(&repo).as_deref(), Some("main"));
+        assert!(!status(&repo).unwrap().is_dirty(), "untracked files went into the stash too");
+        assert_eq!(left_stash(&repo, "main"), None);
+        let stash = left_stash(&repo, "SHOP-1").unwrap();
+
+        sh(&repo, &["switch", "-q", "SHOP-1"]);
+        restore_stash(&repo, &stash).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "two");
+        assert!(repo.join("notes.md").exists());
+        assert_eq!(status(&repo).unwrap().tracked_changes, 1, "staged as before");
+        assert_eq!(left_stash(&repo, "SHOP-1"), None, "dropped once restored");
+    }
+
+    #[test]
+    fn a_refused_stash_and_switch_puts_the_changes_back() {
+        let (_tmp, repo) = fixture();
+        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        sh(&repo, &["add", ".gitignore"]);
+        commit(&repo, "ignore");
+        sh(&repo, &["switch", "-q", "-c", "with-env"]);
+        std::fs::write(repo.join(".env"), "tracked").unwrap();
+        sh(&repo, &["add", "-f", ".env"]);
+        commit(&repo, "tracks .env");
+        sh(&repo, &["switch", "-q", "main"]);
+        std::fs::write(repo.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env\nmore\n").unwrap();
+        let err = stash_and_switch(&repo, "with-env").unwrap_err();
+        assert!(format!("{err:#}").contains("back where they were"), "{err:#}");
+        assert_eq!(head_branch(&repo).as_deref(), Some("main"));
+        assert_eq!(std::fs::read_to_string(repo.join(".gitignore")).unwrap(), ".env\nmore\n");
+        assert_eq!(std::fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=1", "the ignored file stays");
+        assert_eq!(left_stash(&repo, "main"), None);
     }
 
     #[test]

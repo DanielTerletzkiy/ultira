@@ -239,6 +239,8 @@ impl Hub {
                 .id("agent-dialog-backdrop")
                 .absolute()
                 .inset_0()
+                // The page underneath gets no hover, tooltips or clicks.
+                .occlude()
                 .bg(gpui_kit::black().opacity(0.7))
                 .flex()
                 .items_center()

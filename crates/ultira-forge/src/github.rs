@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{Build, BuildState, Check, Comment, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
+use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
 
 const API: &str = "https://api.github.com";
 
@@ -155,10 +155,16 @@ impl GitHub {
         http::post(&self.agent, &url, &self.auth, &serde_json::json!({ "event": "APPROVE" })).map(|_| ())
     }
 
+    /// Without a method GitHub makes a merge commit, which a repository may not allow.
+    pub fn merge_strategy(&self, pr: &PullRequest) -> Result<MergeStrategy> {
+        let repo = http::get(&self.agent, &format!("{API}/repos/{}", pr.repo), &self.auth)?;
+        Ok(github_strategy(&repo))
+    }
+
     /// Merges only while the head is still `head`: GitHub answers 409 when it moved.
-    pub fn merge(&self, pr: &PullRequest, head: &str) -> Result<()> {
+    pub fn merge(&self, pr: &PullRequest, head: &str, strategy: &MergeStrategy) -> Result<()> {
         let url = format!("{API}/repos/{}/pulls/{}/merge", pr.repo, pr.number);
-        match http::put(&self.agent, &url, &self.auth, &serde_json::json!({ "sha": head })) {
+        match http::put(&self.agent, &url, &self.auth, &serde_json::json!({ "sha": head, "merge_method": strategy.id })) {
             Err(err) if err.to_string().contains("HTTP 409") => Err(crate::head_moved()),
             result => result.map(|_| ()),
         }
@@ -190,6 +196,15 @@ impl GitHub {
             }
         }
     }
+}
+
+/// The first method the repository allows. The flags are only there for those who may push to
+/// it; without them, GitHub's default.
+fn github_strategy(repo: &Value) -> MergeStrategy {
+    [("allow_merge_commit", "merge", "Merge commit"), ("allow_squash_merge", "squash", "Squash and merge"), ("allow_rebase_merge", "rebase", "Rebase and merge")]
+        .into_iter()
+        .find(|(flag, ..)| repo[*flag].as_bool() != Some(false))
+        .map_or_else(|| MergeStrategy::new("merge", "Merge commit"), |(_, id, label)| MergeStrategy::new(id, label))
 }
 
 fn parse_item(v: &Value) -> Option<PullRequest> {
@@ -243,5 +258,14 @@ mod tests {
         let prs: Vec<_> = page["items"].as_array().unwrap().iter().filter_map(parse_item).collect();
         assert_eq!(prs.len(), 1);
         assert_eq!((prs[0].repo.as_str(), prs[0].state), ("DanielTerletzkiy/ultira", PrState::Merged));
+    }
+
+    #[test]
+    fn merges_the_way_the_repository_allows() {
+        let strategy = |repo| github_strategy(&repo).id;
+        assert_eq!(strategy(serde_json::json!({ "allow_merge_commit": true, "allow_squash_merge": true })), "merge");
+        assert_eq!(strategy(serde_json::json!({ "allow_merge_commit": false, "allow_squash_merge": true })), "squash");
+        assert_eq!(strategy(serde_json::json!({ "allow_merge_commit": false, "allow_squash_merge": false, "allow_rebase_merge": true })), "rebase");
+        assert_eq!(strategy(serde_json::json!({ "full_name": "a/b" })), "merge", "no flags without push access: GitHub's default");
     }
 }

@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, encode};
-use crate::{Build, BuildState, Check, Comment, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
+use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
 
 const API: &str = "https://api.bitbucket.org/2.0";
 const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,values.author.links.avatar.href,\
@@ -159,13 +159,20 @@ impl BitbucketCloud {
         http::post(&self.agent, &format!("{}/approve", pr_api(pr)), &self.auth, &serde_json::json!({})).map(|_| ())
     }
 
+    /// The target branch's default, which its branching model or the repository sets.
+    pub fn merge_strategy(&self, pr: &PullRequest) -> Result<MergeStrategy> {
+        let now = self.get(&format!("{}?fields=destination.branch.default_merge_strategy", pr_api(pr)))?;
+        Ok(cloud_strategy(now["destination"]["branch"]["default_merge_strategy"].as_str()))
+    }
+
     /// Merges only while the head is still `head`; the API itself takes no expected commit.
-    pub fn merge(&self, pr: &PullRequest, head: &str) -> Result<()> {
+    pub fn merge(&self, pr: &PullRequest, head: &str, strategy: &MergeStrategy) -> Result<()> {
         let now = self.get(&format!("{}?fields=source.commit.hash", pr_api(pr)))?;
         if !crate::same_commit(now["source"]["commit"]["hash"].as_str().unwrap_or_default(), head) {
             return Err(crate::head_moved());
         }
-        http::post(&self.agent, &format!("{}/merge", pr_api(pr)), &self.auth, &serde_json::json!({})).map(|_| ())
+        let body = if strategy.id.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "merge_strategy": strategy.id }) };
+        http::post(&self.agent, &format!("{}/merge", pr_api(pr)), &self.auth, &body).map(|_| ())
     }
 
     /// Follows `next` links (capped) so long lists aren't cut at one page.
@@ -196,6 +203,20 @@ impl BitbucketCloud {
             Err(err) => Err(err),
         }
     }
+}
+
+/// Bitbucket's names for its strategies; an unknown one is left to Bitbucket.
+fn cloud_strategy(id: Option<&str>) -> MergeStrategy {
+    let label = match id.unwrap_or_default() {
+        "merge_commit" => "Merge commit",
+        "squash" => "Squash",
+        "fast_forward" => "Fast-forward",
+        "squash_fast_forward" => "Squash, fast-forward only",
+        "rebase_fast_forward" => "Rebase, fast-forward",
+        "rebase_merge" => "Rebase, merge",
+        _ => return MergeStrategy::new("", "Bitbucket's default for the target branch"),
+    };
+    MergeStrategy::new(id.unwrap_or_default(), label)
 }
 
 fn pr_api(pr: &PullRequest) -> String {

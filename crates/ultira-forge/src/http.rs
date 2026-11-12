@@ -101,12 +101,10 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     if !(200..300).contains(&code) {
         let detail = serde_json::from_str::<Value>(&text)
             .ok()
-            .and_then(|v| {
-                v["error"]["message"]
-                    .as_str()
-                    .or(v["message"].as_str())
-                    .or(v["errors"][0]["message"].as_str())
-                    .map(str::to_string)
+            .and_then(|v| match (v["message"].as_str(), v["errors"][0]["message"].as_str()) {
+                // GitHub: "Validation Failed", and what failed.
+                (Some(summary), Some(what)) => Some(format!("{summary}: {what}")),
+                _ => v["error"]["message"].as_str().or(v["message"].as_str()).or(v["errors"][0]["message"].as_str()).map(str::to_string),
             })
             .unwrap_or_else(|| text.chars().take(160).collect());
         match code {

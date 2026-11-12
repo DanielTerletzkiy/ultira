@@ -1,7 +1,9 @@
 //! Projects: a table of every local repository and a project page with IDE launchers, the
 //! ticket-context action, worktrees and branches.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -12,24 +14,24 @@ use gpui_kit::*;
 use ultira_git::{Base, Checkout, NewWorktreeReason, Plan, RepoStatus, Switching};
 use ultira_ide::{product_name, short_label};
 
+use crate::confirm::Confirm;
 use crate::hub::{Hub, ProjectFilter, ProjectSort};
 use crate::scan;
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, AMBER, BLUE, BORDER, GREEN, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
-use crate::toast::ToastKind;
+use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
 
 /// What runs once a branch is on disk (Create branch's Jira changes).
 pub(crate) type AfterCheckout = Box<dyn FnOnce(&mut Hub, &mut Context<Hub>)>;
 
-/// A switch that would take untracked files along to `branch`, waiting for the user's answer.
-pub(crate) struct ConfirmSwitch {
-    pub(crate) project: usize,
-    branch: String,
-    untracked: usize,
-    /// Open it in the IDE afterwards.
-    open: bool,
-    then: Option<AfterCheckout>,
+/// How [`Hub::checkout`] gets a branch onto disk.
+#[derive(Clone, Copy)]
+enum Way {
+    /// As [`RepoStatus::checkout_plan`] says.
+    Plan(Switching),
+    /// Stash the main checkout's changes and switch it.
+    Stash,
 }
 
 impl Hub {
@@ -65,16 +67,54 @@ impl Hub {
         self.get_branch(index, branch, false, None, cx);
     }
 
-    /// A switch that would carry untracked files along to the other branch asks first. `then`
-    /// runs once the branch is on disk.
+    /// Where the main checkout can't simply switch, it asks first and never makes a folder
+    /// nobody asked for: stash the changes and switch, take untracked files along, or open the
+    /// branch in a new worktree. `then` runs once the branch is on disk.
     pub(crate) fn get_branch(&mut self, index: usize, branch: String, open: bool, then: Option<AfterCheckout>, cx: &mut Context<Self>) {
-        let Some(status) = self.projects.get(index).and_then(|p| p.status.as_ref()) else { return };
-        if let Plan::NewWorktree(NewWorktreeReason::UntrackedFiles(untracked)) = status.checkout_plan(&branch, self.switching(index)) {
-            self.confirm_switch = Some(ConfirmSwitch { project: index, branch, untracked, open, then });
-            cx.notify();
-            return;
-        }
-        self.checkout(index, branch, self.switching(index), open, then, cx);
+        let Some(p) = self.projects.get(index) else { return };
+        let Some(status) = p.status.as_ref() else { return };
+        let reason = match status.checkout_plan(&branch, self.switching(index)) {
+            // An agent works there, whatever else: its files never change under it.
+            Plan::NewWorktree(_) if self.switching(index) == Switching::Never => NewWorktreeReason::MainCheckoutBusy,
+            Plan::NewWorktree(reason) => reason,
+            _ => return self.checkout(index, branch, Way::Plan(self.switching(index)), open, then, cx),
+        };
+        let (path, name) = (p.path.clone(), p.name.clone());
+        let current = p.branch().unwrap_or("a detached HEAD").to_string();
+        let in_ide = p.preferred.as_ref().map(|(id, _)| format!(" in {}", product_name(id))).unwrap_or_default();
+        let worktree_note = format!("New worktree leaves {name} on {current} as it is and opens {branch} next to it{in_ide}.");
+        let about = format!("switch {} {branch}", p.path.display());
+        let (then, target) = (Rc::new(Cell::new(then)), branch.clone());
+        let way = move |way: Way| {
+            let (path, branch, then) = (path.clone(), target.clone(), then.clone());
+            move |this: &mut Hub, cx: &mut Context<Hub>| {
+                // By path: a rescan meanwhile may have moved the project.
+                let Some(index) = this.projects.iter().position(|p| p.path == path) else { return };
+                // An agent may have started in the main checkout while the question was open.
+                let way = match way {
+                    Way::Plan(_) | Way::Stash if this.switching(index) == Switching::Never => Way::Plan(Switching::Never),
+                    way => way,
+                };
+                this.checkout(index, branch, way, open, then.take(), cx);
+            }
+        };
+        let ask = match reason {
+            NewWorktreeReason::LocalChanges => {
+                let files = ui::count(status.dirty_files, "changed file");
+                Confirm::new(about, IconName::TriangleAlert, AMBER, format!("Switch {name} to {branch}?"), format!("{files} on {current}, not committed"), "New worktree")
+                    .note(format!("Stash and switch puts them aside on {current}: switch back to {current} and Ultira offers to bring them back. {worktree_note}"))
+                    .alternative("Stash and switch", way(Way::Stash))
+            }
+            NewWorktreeReason::UntrackedFiles(n) => {
+                let files = ui::count(n, "untracked file");
+                Confirm::new(about, IconName::TriangleAlert, AMBER, format!("Take {files} to {branch}?"), format!("{name} · on {current}"), "New worktree")
+                    .note(format!("Git keeps untracked files when it switches branches, so they would show up on {branch} as if they belonged there. {worktree_note}"))
+                    .alternative("Switch anyway", way(Way::Plan(Switching::CarryUntracked)))
+            }
+            reason => Confirm::new(about, IconName::FolderGit2, AMBER, format!("Open {branch} in a new worktree?"), format!("{}.", self.worktree_reason(index, reason)), "New worktree")
+                .note(worktree_note),
+        };
+        self.ask(ask.run(way(Way::Plan(Switching::IfClean))), cx);
     }
 
     /// How far opening a branch may change the project's main checkout.
@@ -82,13 +122,15 @@ impl Hub {
         if self.main_checkout_busy(index) { Switching::Never } else { Switching::IfClean }
     }
 
-    fn checkout(&mut self, index: usize, branch: String, switching: Switching, open: bool, then: Option<AfterCheckout>, cx: &mut Context<Self>) {
+    /// Gets `branch` onto disk. A new worktree always opens in the project's IDE (you can't
+    /// switch to it otherwise); with `open`, so does the branch wherever it is.
+    fn checkout(&mut self, index: usize, branch: String, way: Way, open: bool, then: Option<AfterCheckout>, cx: &mut Context<Self>) {
         let Some(project) = self.projects.get(index) else { return };
-        let ide_id = match (open, &project.preferred) {
-            (true, None) => return,
-            (true, Some((id, _))) => Some(id.clone()),
-            (false, _) => None,
-        };
+        let ide_id = project.preferred.as_ref().map(|(id, _)| id.clone());
+        if open && ide_id.is_none() {
+            return;
+        }
+        let from = project.branch().map(str::to_string);
         let repo = project.path.clone();
         let catalog = self.catalog.clone();
         let busy = format!("Preparing {branch}…");
@@ -97,10 +139,15 @@ impl Hub {
         self.background(
             cx,
             move || {
-                let result = ultira_git::checkout_branch(&work_repo, &work_branch, switching, None);
-                (result, scan::project(&catalog, &work_repo))
+                let result = match way {
+                    Way::Plan(switching) => ultira_git::checkout_branch(&work_repo, &work_branch, switching, None),
+                    Way::Stash => ultira_git::stash_and_switch(&work_repo, &work_branch),
+                };
+                // Changes stashed when you left this branch wait for you here.
+                let waiting = result.as_ref().is_ok_and(|o| matches!(o.checkout, Checkout::Switched(_))).then(|| ultira_git::left_stash(&work_repo, &work_branch)).flatten();
+                (result, waiting, scan::project(&catalog, &work_repo))
             },
-            move |this, (result, refreshed), cx| {
+            move |this, (result, waiting, refreshed), cx| {
                 this.settle_message(&busy);
                 // By path: a rescan meanwhile (a folder hidden or added) moves the projects around.
                 let at = this.projects.iter().position(|p| p.path == repo);
@@ -109,10 +156,13 @@ impl Hub {
                     let how = match &opened.checkout {
                         Checkout::AlreadyThere(path) if *path != repo => format!("already checked out in {}", short_home(path)),
                         Checkout::AlreadyThere(_) => "already checked out".to_string(),
+                        Checkout::Switched(_) if matches!(way, Way::Stash) => {
+                            format!("switched · your changes on {} are stashed until you switch back", from.as_deref().unwrap_or("the branch you left"))
+                        }
                         Checkout::Switched(_) => "switched".to_string(),
-                        Checkout::NewWorktree(_, reason) => match at {
-                            Some(at) => format!("new worktree, as {}", this.worktree_reason(at, *reason)),
-                            None => "new worktree".to_string(),
+                        Checkout::NewWorktree(path, reason) => match at {
+                            Some(at) => format!("new worktree {}, as {}", short_home(path), this.worktree_reason(at, *reason)),
+                            None => format!("new worktree {}", short_home(path)),
                         },
                     };
                     (opened, how)
@@ -122,12 +172,18 @@ impl Hub {
                 match result {
                     Ok((opened, how)) => {
                         let created = opened.created.map(|base| format!(" · new branch {}", base_note(&base))).unwrap_or_default();
-                        match ide_id.and_then(|ide| this.launch_ide(&ide, opened.checkout.path())) {
+                        let launch = open || matches!(opened.checkout, Checkout::NewWorktree(..));
+                        match ide_id.filter(|_| launch).and_then(|ide| this.launch_ide(&ide, opened.checkout.path())) {
                             Some(Err(err)) => this.toast(ToastKind::Failed, format!("{branch}: {how}{created}. {err}"), None),
                             ide => {
                                 let opening = ide.and_then(Result::ok).map(|ide| format!(" · opening in {ide}")).unwrap_or_default();
                                 this.toast(ToastKind::Done, format!("{branch}: {how}{created}{opening}"), None);
                             }
+                        }
+                        if let Some(stash) = waiting {
+                            let (to, on) = (repo.clone(), branch.clone());
+                            let restore = ToastAction::new("Restore", move |this, cx| this.restore_stash(to.clone(), on.clone(), stash.clone(), cx));
+                            this.toast(ToastKind::Info, format!("The changes you stashed when you left {branch} are waiting"), Some(restore));
                         }
                         if let Some(then) = then {
                             then(this, cx);
@@ -139,86 +195,21 @@ impl Hub {
         );
     }
 
-    /// The answer to [`ConfirmSwitch`]: switch with the untracked files, or leave them where they
-    /// are and open the branch in a new worktree.
-    fn answer_switch(&mut self, carry: bool, cx: &mut Context<Self>) {
-        let Some(ask) = self.confirm_switch.take() else { return };
-        // An agent may have started in the main checkout while the question was open.
-        let switching = match self.switching(ask.project) {
-            Switching::IfClean if carry => Switching::CarryUntracked,
-            switching => switching,
-        };
-        self.checkout(ask.project, ask.branch, switching, ask.open, ask.then, cx);
-    }
-
-    pub(crate) fn render_switch_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ask = self.confirm_switch.as_ref()?;
-        let p = &self.projects[ask.project];
-        let current = p.branch().unwrap_or("a detached HEAD");
-        let files = ui::count(ask.untracked, "untracked file");
-        let close = |this: &mut Self, cx: &mut Context<Self>| {
-            this.confirm_switch = None;
-            cx.notify();
-        };
-        Some(
-            div()
-                .id("switch-dialog-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(gpui_kit::black().opacity(0.7))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(move |this, _, _, cx| close(this, cx)))
-                .child(
-                    v_flex()
-                        .id("switch-dialog")
-                        .w(px(480.))
-                        .rounded(px(14.))
-                        .overflow_hidden()
-                        .bg(c(theme::CARD))
-                        .border_1()
-                        .border_color(c(BORDER))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            v_flex()
-                                .p_4()
-                                .gap_3()
-                                .child(
-                                    h_flex()
-                                        .gap_3()
-                                        .child(ui::icon_tile(IconName::TriangleAlert, AMBER, 40.))
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(ui::truncated(format!("Take {files} to {}?", ask.branch)).text_size(px(18.)).font_bold())
-                                                .child(ui::muted(format!("{} · on {current}", p.name)).truncate()),
-                                        ),
-                                )
-                                .child(ui::muted(format!(
-                                    "Git keeps untracked files when it switches branches, so they would show up on {} as if they belonged there. A new worktree leaves {} on {current} with its files, and opens {} next to it.",
-                                    ask.branch, p.name, ask.branch
-                                ))),
-                        )
-                        .child(
-                            h_flex()
-                                .p_4()
-                                .gap_3()
-                                .bg(c(theme::SIDEBAR))
-                                .border_t_1()
-                                .border_color(c(BORDER))
-                                .child(ui::outline_button("switch-cancel", None, "Cancel").on_click(cx.listener(move |this, _, _, cx| close(this, cx))))
-                                .child(div().flex_1())
-                                .child(ui::outline_button("switch-anyway", None, "Switch anyway").on_click(cx.listener(|this, _, _, cx| this.answer_switch(true, cx))))
-                                .child(
-                                    ui::accent_button("switch-new-worktree", Some(IconName::FolderGit2), "New worktree")
-                                        .on_click(cx.listener(|this, _, _, cx| this.answer_switch(false, cx))),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
+    /// Puts changes [`ultira_git::stash_and_switch`] stashed on `branch` back into the main checkout.
+    fn restore_stash(&mut self, repo: PathBuf, branch: String, stash: String, cx: &mut Context<Self>) {
+        let catalog = self.catalog.clone();
+        self.background(
+            cx,
+            move || (ultira_git::restore_stash(&repo, &stash), scan::project(&catalog, &repo)),
+            move |this, (result, refreshed), cx| {
+                this.put_project(refreshed);
+                this.apply_filter(cx);
+                match result {
+                    Ok(()) => this.toast(ToastKind::Done, format!("Your changes on {branch} are back"), None),
+                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't bring back your changes on {branch}, they stay stashed: {err:#}"), None),
+                }
+            },
+        );
     }
 
     /// Pushes `branch` to origin, then re-reads the project and its PRs.

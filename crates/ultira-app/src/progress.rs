@@ -17,6 +17,8 @@ pub(crate) struct Progress {
 
 pub(crate) enum Next {
     CreateBranch,
+    /// The branch has no commits of its own: nothing to push or review yet.
+    Commit { project: usize, branch: String },
     /// `commits` is 0 when the branch was never pushed.
     Push { project: usize, branch: String, commits: u32 },
     CreatePr { project: usize, branch: String },
@@ -29,6 +31,7 @@ impl Next {
     pub fn label(&self) -> String {
         match self {
             Next::CreateBranch => "create branch".into(),
+            Next::Commit { .. } => "commit your work".into(),
             Next::Push { commits: 0 | 1, .. } => "push".into(),
             Next::Push { commits, .. } => format!("push {commits} commits"),
             Next::CreatePr { .. } => "create pull request".into(),
@@ -53,14 +56,16 @@ impl Hub {
             .flat_map(|(i, p)| p.status.iter().flat_map(|s| s.branches.iter()).filter(|b| ultira_git::branch_mentions(b, key)).map(move |b| (i, b.clone())))
             .collect();
         let prs = self.prs_for_ticket(key).pull_requests;
-        let live = |(project, branch): &(usize, String)| {
-            let info = self.projects[*project].status.as_ref().and_then(|s| s.branch_info.get(branch));
-            info.is_some_and(|i| i.has_upstream && !i.upstream_gone)
+        let info = |(project, branch): &(usize, String)| self.projects[*project].status.as_ref().and_then(|s| s.branch_info.get(branch)).cloned().unwrap_or_default();
+        let live = |b: &(usize, String)| {
+            let info = info(b);
+            info.has_upstream && !info.upstream_gone
         };
         let has_pr = prs.iter().any(|p| p.state != PrState::Declined);
         let merged = prs.iter().any(|p| p.state == PrState::Merged);
         let open = prs.iter().find(|p| p.state.is_open());
-        let pushed = has_pr || branches.iter().any(live);
+        // A pushed branch without commits of its own has nothing on origin to review.
+        let pushed = has_pr || branches.iter().any(|b| live(b) && !info(b).empty);
         let steps = [
             ("Branch", has_pr || !branches.is_empty()),
             ("Push", pushed),
@@ -87,6 +92,7 @@ impl Hub {
             None => {
                 let next = match branches.first() {
                     None => Next::CreateBranch,
+                    Some(first) if info(first).empty => Next::Commit { project: first.0, branch: first.1.clone() },
                     Some((project, branch)) => {
                         let commits = self.to_push(*project, branch);
                         if !live(&(*project, branch.clone())) || commits > 0 {

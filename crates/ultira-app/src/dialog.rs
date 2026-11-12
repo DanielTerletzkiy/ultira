@@ -1,5 +1,7 @@
-//! "Create pull request" modal, Discord style: pushes the branch if needed, then opens the PR
-//! with whichever provider hosts the repository.
+//! "Create pull request" modal, Discord style: checks there is something to review, pushes the
+//! branch if needed, then opens the PR with whichever provider hosts the repository.
+
+use std::path::Path;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -8,10 +10,10 @@ use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex}
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::IssueSummary;
-use ultira_forge::{NewPullRequest, Provider, RepoRef};
+use ultira_forge::{Forges, NewPullRequest, Provider, PullRequest, RepoRef};
 
 use crate::hub::Hub;
-use crate::theme::{self, BORDER, CARD, RED, SIDEBAR, TEXT, TEXT_MUTED, c};
+use crate::theme::{self, AMBER, BORDER, CARD, RED, SIDEBAR, TEXT, TEXT_MUTED, c};
 use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
 
@@ -26,6 +28,8 @@ pub struct PrDialog {
     draft: bool,
     /// Commits not on the remote yet; `None` when the branch was never pushed.
     unpushed: Option<usize>,
+    /// Commits the target lacks, as (target, count): with none there is nothing to review.
+    ahead: Option<(String, u32)>,
     pub(crate) busy: bool,
     error: Option<SharedString>,
 }
@@ -54,6 +58,7 @@ impl Hub {
             (None, link) => link.unwrap_or_default(),
         };
         let unpushed = ultira_git::unpushed(&p.path, &branch);
+        let ahead = ultira_git::ahead_of(&p.path, &branch, &default_target).ok().map(|n| (default_target.clone(), n));
         self.pr_dialog = Some(PrDialog {
             path: p.path.clone(),
             repo,
@@ -63,6 +68,7 @@ impl Hub {
             source: branch,
             draft: false,
             unpushed,
+            ahead,
             busy: false,
             error: None,
         });
@@ -98,19 +104,14 @@ impl Hub {
         }
         dialog.busy = true;
         dialog.error = None;
-        let needs_push = dialog.unpushed != Some(0);
         let repo = dialog.repo.clone();
         let path = dialog.path.clone();
+        let refresh = path.clone();
         let forges = self.forges.clone();
         self.background(
             cx,
-            move || -> anyhow::Result<ultira_forge::PullRequest> {
-                if needs_push {
-                    ultira_git::push(&path, &pr.source_branch)?;
-                }
-                forges.create(&repo, &pr)
-            },
-            |this, result, cx| match result {
+            move || open_pull_request(&path, &repo, &forges, &pr),
+            move |this, result, cx| match result {
                 Ok(pr) => {
                     let what = if pr.state == ultira_forge::PrState::Draft { "Draft PR" } else { "PR" };
                     this.toast(ToastKind::Done, format!("{what} #{} opened in {}: {}", pr.number, pr.repo, pr.title), Some(ToastAction::open_url("View", pr.url.clone())));
@@ -124,8 +125,10 @@ impl Hub {
                 Err(err) => {
                     if let Some(dialog) = this.pr_dialog.as_mut() {
                         dialog.busy = false;
-                        dialog.error = Some(format!("{err:#}").into());
+                        dialog.error = Some(err.into());
                     }
+                    // A push may have happened before the provider said no.
+                    this.refresh_projects(vec![refresh], cx);
                 }
             },
         );
@@ -135,10 +138,18 @@ impl Hub {
         let dialog = self.pr_dialog.as_ref()?;
         let supported = self.forges.supports(dialog.repo.provider);
         let compare = dialog.repo.compare_url(&dialog.source, dialog.target.read(cx).value().trim());
+        let target = dialog.target.read(cx).value().trim().to_string();
+        // Known for the target the dialog opened with; another one is checked on Create.
+        let ahead = dialog.ahead.as_ref().filter(|(t, _)| *t == target).map(|(_, n)| *n);
         let push_note = match dialog.unpushed {
             None => "The branch will be pushed to origin first.".to_string(),
             Some(0) => "Branch is up to date with origin.".to_string(),
             Some(n) => format!("{n} local commit{} will be pushed first.", if n == 1 { "" } else { "s" }),
+        };
+        let push_note = match ahead {
+            Some(0) => None,
+            Some(n) => Some(format!("{} ahead of {target} · {push_note}", ui::count(n as usize, "commit"))),
+            None => Some(push_note),
         };
         let field = |label: &'static str, el: AnyElement| v_flex().gap_2().child(ui::label(label)).child(el);
 
@@ -147,6 +158,8 @@ impl Hub {
                 .id("pr-dialog-backdrop")
                 .absolute()
                 .inset_0()
+                // The page underneath gets no hover, tooltips or clicks.
+                .occlude()
                 .bg(gpui_kit::black().opacity(0.7))
                 .flex()
                 .items_center()
@@ -211,7 +224,8 @@ impl Hub {
                                         .child(ui::checkbox(dialog.draft))
                                         .child("Open as draft"),
                                 )
-                                .child(ui::faint(push_note))
+                                .when_some(push_note, |el, note| el.child(ui::faint(note)))
+                                .when(ahead == Some(0), |el| el.child(div().text_size(px(13.)).text_color(c(AMBER)).child(nothing_to_review(&dialog.source, &target))))
                                 .when(!supported, |el| {
                                     el.child(div().text_size(px(13.)).text_color(c(RED)).child(format!(
                                         "{} isn't connected. Connect it in Settings or open the form in your browser.",
@@ -248,7 +262,7 @@ impl Hub {
                                         .primary()
                                         .label(if dialog.unpushed == Some(0) { "Create pull request" } else { "Push & create" })
                                         .loading(dialog.busy)
-                                        .disabled(!supported || dialog.busy)
+                                        .disabled(!supported || dialog.busy || ahead == Some(0))
                                         .on_click(cx.listener(|this, _, _, cx| this.submit_pr(cx))),
                                 ),
                         ),
@@ -256,4 +270,30 @@ impl Hub {
                 .into_any_element(),
         )
     }
+}
+
+/// Opens `pr` for the branch in the checkout at `path`: only when it has commits the target lacks
+/// (else there is nothing to review, and the branch isn't pushed for nothing), pushing it first
+/// when origin doesn't have them all. The provider's refusals in plain words.
+pub(crate) fn open_pull_request(path: &Path, repo: &RepoRef, forges: &Forges, pr: &NewPullRequest) -> Result<PullRequest, String> {
+    let (source, target) = (&pr.source_branch, &pr.target_branch);
+    if ultira_git::ahead_of(path, source, target).is_ok_and(|n| n == 0) {
+        return Err(nothing_to_review(source, target));
+    }
+    if ultira_git::unpushed(path, source) != Some(0) {
+        ultira_git::push(path, source).map_err(|e| format!("Couldn't push {source}: {e:#}"))?;
+    }
+    forges.create(repo, pr).map_err(|err| {
+        let text = format!("{err:#}");
+        // Bitbucket: "There are no changes to be pulled"; GitHub: "No commits between main and x".
+        if text.contains("no changes to be pulled") || text.contains("No commits between") {
+            nothing_to_review(source, target)
+        } else {
+            text.strip_prefix("HTTP 400: ").or(text.strip_prefix("HTTP 422: ")).map_or(text.clone(), |t| format!("{} said: {t}", repo.provider.label()))
+        }
+    })
+}
+
+fn nothing_to_review(source: &str, target: &str) -> String {
+    format!("{source} has no commits that {target} doesn't have, so there is nothing to review yet. Commit your work first.")
 }

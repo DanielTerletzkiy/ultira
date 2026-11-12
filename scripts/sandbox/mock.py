@@ -45,6 +45,10 @@ from sbxlib import bitbucket_time, github_time, jira_time, parse  # noqa: E402
 GIT = "/usr/bin/git" if Path("/usr/bin/git").exists() else "git"
 BB_API = "https://api.bitbucket.org/2.0"
 GH_API = "https://api.github.com"
+# The merge strategies a Bitbucket destination branch offers here (Bitbucket has more: the rebase ones).
+BB_STRATEGIES = ["merge_commit", "squash", "fast_forward", "squash_fast_forward"]
+# GitHub's merge methods and the repository flag that allows each.
+GH_METHODS = {"merge": ("allow_merge_commit", "Merge commits"), "squash": ("allow_squash_merge", "Squash merges"), "rebase": ("allow_rebase_merge", "Rebase merges")}
 
 
 class ApiError(Exception):
@@ -556,6 +560,10 @@ class Mock:
             code, out = self.git(bare, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}")
             return out.strip() if code == 0 else None
         return self.cached(("sha", str(bare), branch), 2, compute)
+
+    def is_ancestor(self, bare, older, newer):
+        code, _ = self.git(bare, "merge-base", "--is-ancestor", f"refs/heads/{older}", f"refs/heads/{newer}")
+        return code == 0
 
     def ahead_count(self, bare, base, head):
         code, out = self.git(bare, "rev-list", "--count", f"refs/heads/{base}..refs/heads/{head}")
@@ -1257,7 +1265,14 @@ class Mock:
                 if sub == "/merge" and method == "POST":
                     if pr["state"] != "OPEN" or pr.get("draft"):
                         raise bb_error(400, "This pull request can't be merged: it is a draft or not open.")
-                    self.apply_op({"op": "pr_merge", "repo": repo, "id": pr["id"], "by": self.me})
+                    strategy = (body if isinstance(body, dict) else {}).get("merge_strategy") or self.bb_default_strategy(repo)
+                    if strategy not in BB_STRATEGIES:
+                        raise bb_error(400, f"merge_strategy: {strategy} is not a valid merge strategy for {pr['destination']}",
+                                       fields={"merge_strategy": [f"Valid strategies are: {', '.join(BB_STRATEGIES)}"]})
+                    bare = self.world["bitbucket"]["repos"][repo]["bare"]
+                    if strategy.endswith("fast_forward") and not self.is_ancestor(bare, pr["destination"], pr["source"]):
+                        raise bb_error(400, f"Unable to merge: {pr['destination']} has commits {pr['source']} doesn't have, so it can't be fast-forwarded.")
+                    self.apply_op({"op": "pr_merge", "repo": repo, "id": pr["id"], "by": self.me, "strategy": strategy})
                     return 200, self.bb_pr_json(pr), {}
                 if method != "GET":
                     raise bb_error(405, "Method not allowed")
@@ -1323,7 +1338,8 @@ class Mock:
             "close_source_branch": True, "closed_by": self.bb_user(p["closed_by"]) if p.get("closed_by") and p["state"] != "OPEN" else None,
             "author": self.bb_user(p["author"]), "reason": p.get("reason") or "",
             "created_on": bitbucket_time(parse(p["created"])), "updated_on": bitbucket_time(parse(p["updated"])),
-            "destination": {"branch": {"name": p["destination"]}, "commit": commit(dst_sha), "repository": self.repo_ref(repo)},
+            "destination": {"branch": {"name": p["destination"], "merge_strategies": BB_STRATEGIES, "default_merge_strategy": self.bb_default_strategy(repo)},
+                            "commit": commit(dst_sha), "repository": self.repo_ref(repo)},
             "source": {"branch": {"name": p["source"]}, "commit": commit(src_sha), "repository": self.repo_ref(repo)},
             "reviewers": [self.bb_user(r["user"]) for r in p["reviewers"]],
             "participants": [{"type": "participant", "user": self.bb_user(r["user"]), "role": "REVIEWER", "approved": r["state"] == "approved",
@@ -1335,6 +1351,9 @@ class Mock:
                       "diffstat": {"href": f"{api}/diffstat"}, "comments": {"href": f"{api}/comments"}, "activity": {"href": f"{api}/activity"},
                       "merge": {"href": f"{api}/merge"}, "decline": {"href": f"{api}/decline"}, "statuses": {"href": f"{api}/statuses"}},
         }
+
+    def bb_default_strategy(self, repo):
+        return self.world["bitbucket"]["repos"][repo].get("merge_strategy") or "merge_commit"
 
     def bb_comments(self, pr):
         """`comment_count` comments, oldest first: the PR's own `said`, then filler from its
@@ -1520,10 +1539,16 @@ class Mock:
                     state = (query.get("state") or ["open"])[0]
                     prs = [p for p in self.state["gh_prs"].values() if p["repo"] == full and (state == "all" or p["state"] == state)]
                     return 200, [self.gh_pr_json(p) for p in sorted(prs, key=lambda p: -p["number"])], {}
-                m2 = re.fullmatch(r"/pulls/(\d+)(/reviews)?", rest)
+                m2 = re.fullmatch(r"/pulls/(\d+)(/reviews|/merge)?", rest)
                 if m2:
                     pr = self.state["gh_prs"].get(f"{full}#{m2.group(1)}")
                     if not pr:
+                        raise gh_error(404, "Not Found")
+                    if m2.group(2) == "/merge" and method == "PUT":
+                        return 200, self.gh_merge(full, pr, body if isinstance(body, dict) else {}), {}
+                    if m2.group(2) == "/merge":
+                        if pr.get("merged"):
+                            return 204, None, {}
                         raise gh_error(404, "Not Found")
                     if m2.group(2):
                         return 200, [self.gh_review_json(pr, r, n) for n, r in enumerate(pr.get("reviews") or [], 1)], {}
@@ -1552,7 +1577,9 @@ class Mock:
         info = self.world["github"]["repos"][full]
         return {"id": info["id"], "name": info["name"], "full_name": full, "private": False, "owner": self.gh_user(info["owner"]),
                 "html_url": f"https://github.com/{full}", "description": info.get("description"), "default_branch": info["default"],
-                "url": f"{GH_API}/repos/{full}", "archived": False}
+                "url": f"{GH_API}/repos/{full}", "archived": False,
+                # Only for those who may push, like the token's owner here.
+                **{flag: info.get(flag, True) for flag, _ in GH_METHODS.values()}}
 
     def gh_head_sha(self, p):
         bare = self.world["github"]["repos"][p["repo"]]["bare"]
@@ -1626,6 +1653,29 @@ class Mock:
             })
         return {"total_count": len(hits), "incomplete_results": False, "items": items}
 
+    def gh_merge(self, full, pr, body):
+        """PUT /pulls/N/merge: refuses a head that moved since `sha` and methods the repository doesn't allow."""
+        info = self.world["github"]["repos"][full]
+        if pr["state"] != "open" or pr.get("draft"):
+            raise gh_error(405, "Pull Request is not mergeable")
+        if body.get("sha") and not self.gh_head_sha(pr).startswith(body["sha"]):
+            raise gh_error(409, "Head branch was modified. Review and try the merge again.")
+        method = body.get("merge_method") or "merge"
+        if method not in GH_METHODS:
+            raise gh_error(422, "Validation Failed", [{"resource": "PullRequest", "field": "merge_method", "code": "invalid"}])
+        flag, what = GH_METHODS[method]
+        if not info.get(flag, True):
+            raise gh_error(405, f"{what} are not allowed on this repository.")
+        message = f"{pr['title']} (#{pr['number']})" if method == "squash" else f"Merge pull request #{pr['number']} from {full.split('/')[0]}/{pr['head']}\n\n{pr['title']}"
+        strategy = {"merge": "merge_commit", "squash": "squash", "rebase": "rebase"}[method]
+        head_sha = self.gh_head_sha(pr)
+        sha = self.merge_refs(info["bare"], pr["head"], pr["base"], strategy, message, self.me, f"{full}#{pr['number']}")
+        at = now().isoformat()
+        pr.update(state="closed", merged=True, closed=at, updated=at, merge_commit=sha, head_sha=head_sha)
+        self.touch()
+        self.log_line("PR", f"merged {full}#{pr['number']} ({method})")
+        return {"sha": sha, "merged": True, "message": "Pull Request successfully merged"}
+
     def gh_create(self, full, body):
         info = self.world["github"]["repos"][full]
         head, base = (body.get("head") or "").split(":")[-1], body.get("base") or info["default"]
@@ -1692,7 +1742,7 @@ class Mock:
                 return
             who = op.get("by") or pr["author"]
             source_commit = self.branch_sha(self.world["bitbucket"]["repos"][pr["repo"]]["bare"], pr["source"])
-            merge_commit = self.merge_in_remote(pr, who)
+            merge_commit = self.merge_in_remote(pr, who, op.get("strategy") or self.bb_default_strategy(pr["repo"]))
             pr.update(state="MERGED", closed_by=who, updated=at, closed=at, merge_commit=merge_commit, source_commit=source_commit or pr.get("source_commit"))
         elif kind == "pr_review":
             pr = self.state["prs"][f"{op['repo']}#{op['id']}"]
@@ -1733,32 +1783,63 @@ class Mock:
             raise ValueError(f"unknown op {kind}")
         self.touch()
 
-    def merge_in_remote(self, pr, who):
-        """Merges the PR in the bare repository like Bitbucket does (merge commit, source branch
-        deleted), so branches, commits and the development panel stay consistent."""
+    def merge_in_remote(self, pr, who, strategy="merge_commit"):
+        """Merges the PR in the bare repository like Bitbucket does with `strategy` (a merge commit,
+        one squashed commit, or a fast-forward), source branch deleted, so branches, commits and
+        the development panel stay consistent."""
         bare = self.world["bitbucket"]["repos"][pr["repo"]]["bare"]
         src, dst = pr["source"], pr["destination"]
-        code, out = self.git(bare, "merge-tree", "--write-tree", f"refs/heads/{dst}", f"refs/heads/{src}")
-        if code != 0 or not out.strip():
-            self.log_line("ERROR", f"merge {pr['repo']}#{pr['id']}: merge-tree failed, PR marked merged without touching git")
-            return None
-        tree = out.split()[0]
         _, subjects = self.git(bare, "log", "--reverse", "--format=%s", f"refs/heads/{dst}..refs/heads/{src}")
         approvers = [self.people[r["user"]]["name"] for r in pr["reviewers"] if r["state"] == "approved"]
         message = f"Merged in {src} (pull request #{pr['id']})\n\n{pr['title']}\n\n" + "\n\n".join(f"* {line}" for line in subjects.splitlines() if line)
         if approvers:
             message += "\n\n" + "\n".join(f"Approved-by: {a}" for a in approvers)
+        commit = self.merge_refs(bare, src, dst, strategy, message, who, f"{pr['repo']}#{pr['id']}")
+        if commit:
+            self.git(bare, "update-ref", "-d", f"refs/heads/{src}")
+            self.cache.clear()
+        return commit
+
+    def merge_refs(self, bare, src, dst, strategy, message, who, label):
+        """Brings `src` into `dst` in a bare repository: `merge_commit` (two parents), `squash`
+        (one commit with the combined change), `fast_forward` (dst moves to src), `rebase` (src's
+        commits replayed on dst). Returns dst's new tip, or None when git couldn't."""
+        if strategy == "fast_forward":
+            sha = self.branch_sha(bare, src)
+            self.git(bare, "update-ref", f"refs/heads/{dst}", sha)
+            self.cache.clear()
+            return sha
         person = self.people[who]
         stamp = now().isoformat()
         ident = {"GIT_AUTHOR_NAME": person["name"], "GIT_AUTHOR_EMAIL": person["email"], "GIT_AUTHOR_DATE": stamp,
                  "GIT_COMMITTER_NAME": person["name"], "GIT_COMMITTER_EMAIL": person["email"], "GIT_COMMITTER_DATE": stamp}
-        code, commit = self.git(bare, "commit-tree", tree, "-p", f"refs/heads/{dst}", "-p", f"refs/heads/{src}", "-m", message, env=ident)
+        if strategy == "rebase":
+            _, picks = self.git(bare, "rev-list", "--reverse", f"refs/heads/{dst}..refs/heads/{src}")
+            tip = self.branch_sha(bare, dst)
+            for pick in picks.split():
+                code, out = self.git(bare, "merge-tree", "--write-tree", f"--merge-base={pick}^", tip, pick)
+                _, text = self.git(bare, "log", "-1", "--format=%B", pick)
+                if code == 0 and out.strip():
+                    code, out = self.git(bare, "commit-tree", out.split()[0], "-p", tip, "-m", text.strip(), env=ident)
+                if code != 0 or not out.strip():
+                    self.log_line("ERROR", f"merge {label}: rebasing {pick[:7]} failed")
+                    return None
+                tip = out.strip()
+            self.git(bare, "update-ref", f"refs/heads/{dst}", tip)
+            self.cache.clear()
+            return tip
+        code, out = self.git(bare, "merge-tree", "--write-tree", f"refs/heads/{dst}", f"refs/heads/{src}")
+        if code != 0 or not out.strip():
+            self.log_line("ERROR", f"merge {label}: merge-tree failed, PR marked merged without touching git")
+            return None
+        tree = out.split()[0]
+        parents = ["-p", f"refs/heads/{dst}"] + (["-p", f"refs/heads/{src}"] if strategy == "merge_commit" else [])
+        code, commit = self.git(bare, "commit-tree", tree, *parents, "-m", message, env=ident)
         if code != 0:
-            self.log_line("ERROR", f"merge {pr['repo']}#{pr['id']}: commit-tree failed")
+            self.log_line("ERROR", f"merge {label}: commit-tree failed")
             return None
         commit = commit.strip()
         self.git(bare, "update-ref", f"refs/heads/{dst}", commit)
-        self.git(bare, "update-ref", "-d", f"refs/heads/{src}")
         self.cache.clear()
         return commit
 
