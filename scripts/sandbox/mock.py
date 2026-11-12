@@ -15,9 +15,11 @@ Starts from SBX/world.json (or SBX/state.json from an earlier run of the same wo
 changes in memory, flushed to SBX/state.json. Writes SBX/mock.json ({port, pid, url}) once
 listening and logs every request to SBX/mock.log. Any Basic/Bearer credentials work except the
 token "wrong". Timeline events (content.py) fire relative to the first start; --time-scale 0.01
-makes a 3-minute event fire after 1.8 s. Besides the timeline, it keeps Claude Code sessions alive:
-the busy world agent's transcript moves every 45 s, and stand-in sessions the app registers when a
-tester starts an agent ("sbx-…") read, run commands and finish their turn after ~3.5 minutes.
+makes a 3-minute event fire after 1.8 s. Besides the timeline, it plays Claude Code for the sessions:
+the busy world agent's transcript moves every 45 s, stand-in sessions the app registers when a tester
+starts an agent ("sbx-…") read, run commands and end their turn with a question after ~3.5 minutes,
+permission prompts run the PermissionRequest hooks in SBX/home/.claude/settings.json (Ultira's asks
+the app), and what the app types into a session's tab (logged as terminal-input) answers it.
 """
 
 import argparse
@@ -34,6 +36,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -515,7 +518,11 @@ class Mock:
         self.port = None
         self.started = time.time()
         self.cache = {}
-        self.standins = {}  # app-started stand-in sessions: session id -> {"first": t, "step": n}
+        self.standins = set()  # app-started stand-in sessions whose script has started
+        self.scripts = {}  # session id -> what it writes next (see play)
+        self.prompts = {}  # session id -> the permission prompt it shows
+        self.queued = {}  # session id -> messages typed while it worked
+        self.actions_at = None  # how far actions.log was read for typing into sessions
         self.people = self.world["people"]
         self.me = self.world["me"]
         self.site = self.world["jira"]["site"]
@@ -1917,6 +1924,11 @@ class Mock:
             self.state["ratelimit"]["timeline"] = bool(op["on"])
         elif kind == "agent_status":
             self.agent_status(op["agent"], op["status"], op.get("say") or [])
+        elif kind == "agent_permission":
+            agent = self.agent(op["agent"])
+            if op.get("say"):
+                sbxlib.append_transcript(self.sbx, agent, [("assistant", op["say"])])
+            self.ask_permission(agent, op["tool"], op["input"], op.get("output") or "ok", op.get("allowed") or [], op.get("denied") or [])
         elif kind == "agent_end":
             self.agent_end(op["agent"])
         else:
@@ -1986,26 +1998,65 @@ class Mock:
     def agent(self, agent_id):
         return next(a for a in self.world["agents"] if a["id"] == agent_id)
 
-    def agent_status(self, agent_id, status, say):
-        agent = self.agent(agent_id)
-        self.state["agents"].setdefault(agent_id, {})["status"] = status
+    def session_agent(self, sid, data):
+        """What the mock knows about session `sid`: the world's agent, or a stand-in's folder."""
+        known = next((a for a in self.world["agents"] if a["sessionId"] == sid), None)
+        cwd = (data or {}).get("cwd") or ""
+        return known or {"cwd": cwd, "sessionId": sid, "branch": head_branch(cwd), "name": (data or {}).get("name") or ""}
+
+    def set_session(self, agent, status, waiting_for=None):
+        """Writes a session's status as Claude Code does (`waitingFor` while a prompt is up); a world
+        agent's also goes into state.json for the next `sbx start`. A turn that ends takes the
+        messages typed meanwhile, as Claude Code does with queued ones."""
+        if agent.get("id"):
+            with self.lock:
+                self.state["agents"].setdefault(agent["id"], {}).update(status=status, waiting_for=waiting_for)
+                self.touch()
         path, data = sbxlib.find_session(self.sbx, agent["sessionId"])
-        if say:
-            sbxlib.append_transcript(self.sbx, agent, [tuple(s) for s in say])
         if path and data:
             stamp = sbxlib.millis(now())
             data.update(status=status, updatedAt=stamp, statusUpdatedAt=stamp)
+            if status == "waiting":
+                data["waitingFor"] = waiting_for or "permission prompt"
+            else:
+                data.pop("waitingFor", None)
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data), encoding="utf-8")
             os.replace(tmp, path)
+        if status == "idle":
+            with self.lock:
+                queued = self.queued.pop(agent["sessionId"], [])
+            if queued:
+                self.prompted(agent, " ".join(queued))
+
+    def agent_status(self, agent_id, status, say):
+        agent = self.agent(agent_id)
+        if say:
+            sbxlib.append_transcript(self.sbx, agent, [tuple(s) for s in say])
+        self.set_session(agent, status)
 
     def agent_end(self, agent_id):
         """The session's process exits (as when the user closes the terminal): its pid dies and its file goes."""
-        agent = self.agent(agent_id)
-        self.state["agents"].setdefault(agent_id, {})["ended"] = True
-        path, data = sbxlib.find_session(self.sbx, agent["sessionId"])
+        self.end_session(self.agent(agent_id)["sessionId"])
+
+    def end_session(self, sid):
+        """Ends a session: its process (when sbx or the app started it) and its file."""
+        path, data = sbxlib.find_session(self.sbx, sid)
+        known = next((a for a in self.world["agents"] if a["sessionId"] == sid), None)
+        if known:
+            with self.lock:
+                self.state["agents"].setdefault(known["id"], {})["ended"] = True
+                self.touch()
+        with self.lock:
+            self.scripts.pop(sid, None)
+            self.prompts.pop(sid, None)
+            self.queued.pop(sid, None)
         pids = sbxlib.read_json(self.sbx / "pids.json", {}) or {}
         ours = {int(p) for p in (pids.get("agents") or {}).values()}
+        try:
+            ours |= {int(p) for p in (self.sbx / "agent-pids").read_text().split() if p.strip().isdigit()}
+        except OSError:
+            pass
         if data and int(data.get("pid", 0)) in ours:
             try:
                 os.kill(int(data["pid"]), signal.SIGTERM)
@@ -2016,6 +2067,177 @@ class Mock:
                 path.unlink()
             except OSError:
                 pass
+
+    # Permission prompts. Like Claude Code, a session that needs permission shows the prompt
+    # (status "waiting", waitingFor "permission prompt", the call in its transcript) and runs every
+    # PermissionRequest hook in the user settings while the prompt is up. The first decision
+    # answers it; the mock reads the hooks each time, so turning Ultira's on applies at once.
+    def permission_hooks(self, tool):
+        settings = sbxlib.read_json(sbxlib.claude_home(self.sbx) / "settings.json", {}) or {}
+        hooks = []
+        for group in ((settings.get("hooks") or {}).get("PermissionRequest") or []) if isinstance(settings, dict) else []:
+            matcher = group.get("matcher") or "*"
+            if matcher != "*" and not re.fullmatch(matcher, tool):
+                continue
+            hooks += [(h["command"], h.get("timeout") or 600) for h in group.get("hooks") or [] if h.get("type") == "command" and h.get("command")]
+        return hooks
+
+    def ask_permission(self, agent, tool, tool_input, output, allowed, denied):
+        call = "toolu_" + uuid.uuid4().hex[:24]
+        sbxlib.append_transcript(self.sbx, agent, [("call", call, tool, tool_input)])
+        with self.lock:
+            self.prompts[agent["sessionId"]] = {"call": call, "agent": agent, "output": output, "allowed": allowed, "denied": denied}
+        self.set_session(agent, "waiting", "permission prompt")
+        hooks = self.permission_hooks(tool)
+        self.log_line("AGENT", f"{agent['sessionId']}: permission prompt for {tool}, {len(hooks)} hook(s) asked")
+        for command, timeout in hooks:
+            threading.Thread(target=self.run_hook, args=(agent, call, tool, tool_input, command, timeout), daemon=True).start()
+
+    def run_hook(self, agent, call, tool, tool_input, command, timeout):
+        """One PermissionRequest hook, run like Claude Code runs it: the request on stdin, the
+        decision (if any) on stdout. Here its environment points `ultira hook` at the sandbox's socket."""
+        request = {"session_id": agent["sessionId"], "transcript_path": str(sbxlib.transcript_path(self.sbx, agent)), "cwd": agent["cwd"],
+                   "permission_mode": "default", "hook_event_name": "PermissionRequest", "tool_name": tool, "tool_input": tool_input,
+                   "permission_suggestions": []}
+        env = {"HOME": str(self.sbx / "home"), "PATH": f"{self.sbx / 'bin'}:/usr/bin:/bin", "LANG": "en_US.UTF-8", "TMPDIR": f"{self.sbx / 'tmp'}/",
+               "CLAUDE_CONFIG_DIR": str(sbxlib.claude_home(self.sbx)), "CLAUDE_PROJECT_DIR": agent["cwd"], "ULTIRA_MCP_SOCKET": str(self.sbx / "mcp.sock")}
+        try:
+            out = subprocess.run(["/bin/sh", "-c", command], input=json.dumps(request), capture_output=True, text=True, timeout=timeout, env=env,
+                                 cwd=agent["cwd"] if os.path.isdir(agent["cwd"]) else str(self.sbx))
+        except subprocess.TimeoutExpired:
+            self.log_line("HOOK", f"{agent['sessionId']}: {command} timed out after {timeout} s")
+            return
+        except OSError as err:
+            self.log_line("HOOK", f"{agent['sessionId']}: {command} failed: {err}")
+            return
+        try:
+            decision = json.loads(out.stdout.strip() or "null")["hookSpecificOutput"]["decision"]
+        except (ValueError, TypeError, KeyError):
+            decision = None
+        self.log_line("HOOK", f"{agent['sessionId']}: {command} exited {out.returncode}, decision {json.dumps(decision)}")
+        if isinstance(decision, dict) and decision.get("behavior") in ("allow", "deny"):
+            self.answer_prompt(agent["sessionId"], call, decision["behavior"], decision.get("message"), "hook")
+
+    def answer_prompt(self, sid, call, behavior, message, via):
+        with self.lock:
+            prompt = self.prompts.get(sid)
+            if not prompt or prompt["call"] != call:
+                self.log_line("AGENT", f"{sid}: {behavior} from the {via} came after the prompt was answered: dropped")
+                return
+            del self.prompts[sid]
+        agent = prompt["agent"]
+        if behavior == "allow":
+            sbxlib.append_transcript(self.sbx, agent, [("result", call, prompt["output"], False)])
+        else:
+            sbxlib.append_transcript(self.sbx, agent, [("result", call, message or "The user doesn't want to proceed with this tool use.", True)])
+        self.log_line("AGENT", f"{sid}: {behavior} from the {via}")
+        self.set_session(agent, "busy")
+        self.play(agent, prompt["allowed"] if behavior == "allow" else prompt["denied"], note=message or "")
+
+    # What the app typed into a session's tab ("terminal-input" in actions.log, where the sandbox
+    # intercepts it) reaches the session here, as it would reach Claude Code: a line and Return
+    # is your next message (queued while it works), Esc interrupts it. In an open prompt Return
+    # picks the first option (Yes) and Esc says no. "agent-stop" ends a session.
+    TYPED = re.compile(r"session (\S+) · (?:types “(.*)”, then Return|(presses Esc))$")
+
+    def follow_terminals(self):
+        log = self.sbx / "actions.log"
+        try:
+            size = log.stat().st_size
+        except OSError:
+            return
+        if self.actions_at is None or size < self.actions_at:
+            self.actions_at = size if self.actions_at is None else 0
+        if size == self.actions_at:
+            return
+        with open(log, "rb") as f:
+            f.seek(self.actions_at)
+            chunk = f.read()
+        chunk = chunk[:chunk.rfind(b"\n") + 1]
+        self.actions_at += len(chunk)
+        for line in chunk.decode("utf-8", errors="replace").splitlines():
+            fields = line.split("\t", 2)
+            if len(fields) < 3:
+                continue
+            if fields[1] == "terminal-input" and (m := self.TYPED.search(fields[2])):
+                self.typed(m.group(1), m.group(2), bool(m.group(3)))
+            elif fields[1] == "agent-stop" and (m := re.search(r"session (\S+) ", fields[2])):
+                self.log_line("AGENT", f"{m.group(1)}: stopped from the app")
+                self.end_session(m.group(1))
+
+    def typed(self, sid, text, esc):
+        _, data = sbxlib.find_session(self.sbx, sid)
+        if not data or not sbxlib.alive(data.get("pid")):
+            self.log_line("AGENT", f"{sid}: typed into a session that isn't running")
+            return
+        agent = self.session_agent(sid, data)
+        status = data.get("status")
+        with self.lock:
+            prompt = self.prompts.get(sid)
+        if status == "waiting":
+            if prompt:
+                self.answer_prompt(sid, prompt["call"], "deny" if esc else "allow", None, "terminal")
+            return
+        if esc:
+            if status == "busy":
+                with self.lock:
+                    self.scripts.pop(sid, None)
+                    self.queued.pop(sid, None)
+                call = sbxlib.open_call(self.sbx, agent)
+                rejected = [("result", call, "The user doesn't want to proceed with this tool use. The tool use was rejected.", True)] if call else []
+                sbxlib.append_transcript(self.sbx, agent, rejected + [("user", "[Request interrupted by user for tool use]" if call else "[Request interrupted by user]")])
+                self.log_line("AGENT", f"{sid}: interrupted")
+                self.set_session(agent, "idle")
+            return
+        if status == "busy":
+            with self.lock:
+                self.queued.setdefault(sid, []).append(text)
+            self.log_line("AGENT", f"{sid}: message queued until the turn ends")
+            return
+        self.prompted(agent, text)
+
+    def prompted(self, agent, text):
+        """Your next message: the session works on it and plays its reply script."""
+        sbxlib.append_transcript(self.sbx, agent, [("user", text)])
+        self.log_line("AGENT", f"{agent['sessionId']}: got a message")
+        self.set_session(agent, "busy")
+        steps = agent.get("on_reply") or (self.STANDIN_REPLY if agent["sessionId"].startswith("sbx-") else self.GENERIC_REPLY)
+        self.play(agent, steps)
+
+    # Scripts: what a session writes after a start, an answer or your message, as (seconds after the
+    # start, transcript entries, status to switch to or None). A session showing a prompt waits.
+    def play(self, agent, steps, note="", t0=None):
+        cwd = agent.get("cwd") or ""
+        key = re.search(r"\b[A-Z][A-Z0-9]+-\d+\b", agent.get("name") or "") or re.search(r"[A-Z][A-Z0-9]+-\d+", cwd)
+        fmt = {"key": key.group() if key else "this task", "note": note}
+        with self.lock:
+            self.scripts[agent["sessionId"]] = {"agent": agent, "steps": steps, "t0": t0 or time.time(), "i": 0, "fmt": fmt}
+
+    def run_scripts(self):
+        with self.lock:
+            scripts = list(self.scripts.items())
+        for sid, script in scripts:
+            if script["i"] >= len(script["steps"]):
+                with self.lock:
+                    if self.scripts.get(sid) is script:
+                        del self.scripts[sid]
+                continue
+            at, entries, status = script["steps"][script["i"]]
+            if time.time() - script["t0"] < at * max(self.time_scale, 0.02):
+                continue
+            _, data = sbxlib.find_session(self.sbx, sid)
+            if not data or not sbxlib.alive(data.get("pid")):
+                with self.lock:
+                    self.scripts.pop(sid, None)
+                continue
+            if data.get("status") == "waiting":
+                continue
+            script["i"] += 1
+            agent = script["agent"]
+            sbxlib.append_transcript(self.sbx, agent, [tuple(x.format(**script["fmt"]) if isinstance(x, str) else x for x in e) for e in entries])
+            if status:
+                self.set_session(agent, status)
+            self.log_line("AGENT", f"{sid}: step {script['i']}" + (f" -> {status}" if status else ""))
 
     def timeline_loop(self):
         while True:
@@ -2049,7 +2271,7 @@ class Mock:
     # Agents a tester starts from Ultira: in a sandbox the app registers a stand-in session
     # ("sbx-<pid>-<ms>", status busy, a sleeping process) instead of launching Claude Code. Left
     # alone it would show "Stalled" after 10 silent minutes; like a real session it reads, runs
-    # a command and finishes its turn (idle), so "Working" → "finished" can be observed.
+    # a command and ends its turn asking whether to go ahead (Your turn); a reply sets it off again.
     STANDIN_SCRIPT = [
         (20, [("assistant", "Starting on {key}: reading the ticket and the code it touches first.")], None),
         (45, [("tool", "Bash", "git status --short && git log --oneline -10")], None),
@@ -2057,44 +2279,49 @@ class Mock:
         (150, [("tool", "Bash", "git grep -n TODO -- . | head -20")], None),
         (200, [("assistant", "My plan for {key} is above: three small steps, nothing committed yet. Shall I go ahead?")], "idle"),
     ]
+    STANDIN_REPLY = [
+        (8, [("assistant", "Going ahead with {key}: step 1 of 3.")], None),
+        (30, [("tool", "Bash", "git diff --stat")], None),
+        (60, [("assistant", "The three steps for {key} are done and nothing is committed yet: have a look at the changes first.")], "idle"),
+    ]
+    # After a prompt `sbx ctl NAME ask` raised: it carries on, or takes the no (and the note) and asks.
+    ASKED_ALLOWED = [
+        (5, [("assistant", "That ran fine. Carrying on with the rest.")], None),
+        (30, [("assistant", "All done for now.")], "idle"),
+    ]
+    ASKED_DENIED = [
+        (4, [("assistant", "OK, I won't run it. Your note: {note}")], None),
+        (8, [("assistant", "Should I try another way?")], "idle"),
+    ]
+    # A world agent's answer to your message, unless content.py gives it its own (`on_reply`).
+    GENERIC_REPLY = [
+        (6, [("assistant", "Got it, working on that.")], None),
+        (40, [("assistant", "Done with that. Nothing else is open on my side.")], "idle"),
+    ]
 
     def standins_loop(self):
         while True:
-            time.sleep(3)
+            time.sleep(1)
             try:
-                self.animate_standins()
+                self.follow_terminals()
+                self.start_standins()
+                self.run_scripts()
             except Exception:
                 self.log_line("ERROR", "stand-ins: " + traceback.format_exc().strip())
 
-    def animate_standins(self):
+    def start_standins(self):
         folder = sbxlib.claude_home(self.sbx) / "sessions"
         for path in sorted(folder.glob("*.json")) if folder.is_dir() else []:
             data = sbxlib.read_json(path)
             if not isinstance(data, dict) or not str(data.get("sessionId", "")).startswith("sbx-"):
                 continue
             sid = data["sessionId"]
+            if sid in self.standins or data.get("status") != "busy" or not sbxlib.alive(data.get("pid")):
+                continue
+            self.standins.add(sid)
             started = data.get("startedAt")
             first = started / 1000 if isinstance(started, (int, float)) and started > 0 else time.time()
-            seen = self.standins.setdefault(sid, {"first": min(first, time.time()), "step": 0})
-            if data.get("status") != "busy" or not sbxlib.alive(data.get("pid")) or seen["step"] >= len(self.STANDIN_SCRIPT):
-                continue
-            at, entries, status = self.STANDIN_SCRIPT[seen["step"]]
-            if time.time() - seen["first"] < at * max(self.time_scale, 0.02):
-                continue
-            seen["step"] += 1
-            cwd = data.get("cwd") or ""
-            key = (re.search(r"\b[A-Z][A-Z0-9]+-\d+\b", data.get("name") or "") or re.search(r"[A-Z][A-Z0-9]+-\d+", cwd))
-            key = key.group() if key else "this task"
-            agent = {"cwd": cwd, "sessionId": sid, "branch": head_branch(cwd)}
-            sbxlib.append_transcript(self.sbx, agent, [tuple(x.format(key=key) if isinstance(x, str) else x for x in e) for e in entries])
-            stamp = sbxlib.millis(now())
-            data.update(updatedAt=stamp, statusUpdatedAt=stamp if status else data.get("statusUpdatedAt", stamp))
-            if status:
-                data["status"] = status
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, path)
-            self.log_line("AGENT", f"stand-in {sid}: step {seen['step']}" + (f" -> {status}" if status else ""))
+            self.play(self.session_agent(sid, data), self.STANDIN_SCRIPT, t0=min(first, time.time()))
 
     def flush_loop(self):
         while True:
@@ -2140,6 +2367,20 @@ class Mock:
                 raise ApiError(404, {"ok": False, "error": f"no event {name!r}", "events": [e["name"] for e in self.events()]})
             fired = self.fire(event, manual=True)
             return 200, {"ok": True, "event": name, "fired": fired, "already": not fired}, {}
+        if path == "/ask":
+            wanted = q("agent", "")
+            _, data = sbxlib.find_session(self.sbx, wanted)
+            known = next((a for a in self.world["agents"] if a["id"] == wanted or a["sessionId"] == wanted), None)
+            if known:
+                _, data = sbxlib.find_session(self.sbx, known["sessionId"])
+            if not data or not sbxlib.alive(data.get("pid")):
+                raise ApiError(404, {"ok": False, "error": f"no running session {wanted!r} (a world agent id like a-pay311, or a session id)"})
+            if data.get("status") == "waiting":
+                raise ApiError(409, {"ok": False, "error": "it shows a prompt already"})
+            command = q("command", "") or "npm test"
+            agent = known or self.session_agent(data["sessionId"], data)
+            self.ask_permission(agent, "Bash", {"command": command, "description": "Run the command you asked for"}, "ok", self.ASKED_ALLOWED, self.ASKED_DENIED)
+            return 200, {"ok": True, "session": data["sessionId"], "asks": command}, {}
         if path == "/log":
             n = int(q("n", "200") or 200)
             try:
@@ -2147,7 +2388,7 @@ class Mock:
             except OSError:
                 lines = []
             return 200, {"lines": lines}, {}
-        raise ApiError(404, {"ok": False, "error": "control endpoints: state, events, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|slow|off, event?name=…, log?n=…"})
+        raise ApiError(404, {"ok": False, "error": "control endpoints: state, events, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|slow|off, event?name=…, ask?agent=…&command=…, log?n=…"})
 
     def timeline_view(self):
         elapsed = time.time() - self.state["origin"]

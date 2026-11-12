@@ -1,0 +1,648 @@
+//! Answering agents from Ultira, where they wait: allowing or denying a permission prompt that
+//! Claude Code also put to Ultira through its hook (see `hook_setup`), replying to the question a
+//! turn ended with or nudging a stalled agent by typing into its terminal tab, pressing Esc there
+//! to interrupt it, or ending the session. [`Hub::answer_agent`] is the one way in, for the
+//! buttons on an agent's row and for notification actions alike. Where Ultira can't answer (the
+//! Claude app, a terminal that takes no typing, a prompt that never reached it) the row says so
+//! and offers the way there instead.
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use serde_json::Value;
+use ultira_agents::{Agent, Keys, Seat, State, Surface, Terminal};
+use ultira_mcp::hook::Verdict;
+
+use crate::confirm::Confirm;
+use crate::hook_setup::HookSetup;
+use crate::hub::{Hub, View};
+use crate::mcp::Reply;
+use crate::settings::SettingsSection;
+use crate::theme::{AMBER, BORDER, RED, SURFACE, TEXT, TEXT_MUTED, c};
+use crate::toast::ToastKind;
+use crate::ui::{self, TooltipText};
+
+/// A request this young may not show in the session's files yet.
+const SETTLING: Duration = Duration::from_secs(10);
+/// What the agent reads when you deny without a note.
+const DENIED: &str = "The user denied this request in Ultira.";
+/// The nudge's first words, yours to change before it goes.
+const NUDGE_WORKING: &str = "Are you stuck? Say what you're waiting for.";
+const NUDGE_IDLE: &str = "You left uncommitted changes here: commit them, or tell me what's left to do.";
+
+/// An answer to an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// Allows permission request `id` (see [`Hub::current_ask`]).
+    Allow(u64),
+    /// Denies it; the note tells the agent why or what to do instead.
+    Deny(u64, Option<String>),
+    /// Types one line into its tab, then Return.
+    Reply(String),
+    /// Presses Esc in its tab: it stops the step it's on.
+    Interrupt,
+    /// Ends the session.
+    Stop,
+}
+
+/// A permission prompt Claude Code also put to Ultira; its hook waits on `reply`.
+pub(crate) struct Ask {
+    pub(crate) id: u64,
+    pub(crate) session_id: String,
+    pub(crate) tool: String,
+    pub(crate) input: Value,
+    /// `ultira_agents::call_key` of the call, to find it in the transcript.
+    key: u64,
+    at: Instant,
+    reply: Reply,
+}
+
+/// What the text box under a row is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Reply,
+    Nudge,
+    /// The note that goes with denying request `id`.
+    DenyNote(u64),
+}
+
+struct Composer {
+    session_id: String,
+    purpose: Purpose,
+    input: Entity<InputState>,
+    /// The tab the text goes to, once found (not for a note, which goes with the denial).
+    seat: Option<Result<Seat, String>>,
+    /// Being typed into the tab: a second Enter mustn't type it twice.
+    sending: bool,
+    _changes: Subscription,
+}
+
+#[derive(Default)]
+pub(crate) struct Answering {
+    asks: Vec<Ask>,
+    last_id: u64,
+    composer: Option<Composer>,
+    /// Whether Claude Code's settings have Ultira's hook; `None` until read.
+    pub(crate) hook: Option<HookSetup>,
+    /// Gives the page focus back once the text box is gone (sent, cancelled, its request
+    /// answered elsewhere): its field had it, and with nothing focused no shortcut works.
+    refocus: Option<Subscription>,
+}
+
+impl Answering {
+    pub(crate) fn composing(&self) -> bool {
+        self.composer.is_some()
+    }
+}
+
+impl Hub {
+    /// Answers the agent in session `session_id`.
+    pub(crate) fn answer_agent(&mut self, session_id: &str, answer: Answer, cx: &mut Context<Self>) {
+        let Some(agent) = self.agents.iter().find(|a| a.session_id == session_id && a.state != State::Done).cloned() else {
+            self.toast(ToastKind::Failed, "That session has ended", None);
+            return;
+        };
+        match answer {
+            Answer::Allow(id) => self.decide(&agent, id, Verdict::Allow),
+            Answer::Deny(id, note) => self.decide(&agent, id, Verdict::Deny(note.unwrap_or_else(|| DENIED.into()))),
+            Answer::Reply(text) => self.type_into(agent, Keys::Reply(text), cx),
+            Answer::Interrupt => self.type_into(agent, Keys::Interrupt, cx),
+            Answer::Stop => self.stop_session(agent, cx),
+        }
+        cx.notify();
+    }
+
+    /// The permission request a session's row shows: the oldest whose call the transcript still
+    /// shows open (one answered in the session a moment ago may not be let go yet).
+    pub(crate) fn current_ask(&self, session_id: &str) -> Option<&Ask> {
+        let open = self.agents.iter().find(|a| a.session_id == session_id).map_or(&[][..], |a| a.open_calls.as_slice());
+        let mut asks = self.answering.asks.iter().filter(|a| a.session_id == session_id);
+        asks.clone().find(|a| open.contains(&a.key)).or_else(|| asks.next())
+    }
+
+    /// A permission prompt put to Ultira by Claude Code's hook: on the agent's row until answered
+    /// here, answered in the session, or gone with it.
+    pub(crate) fn permission_request(&mut self, args: &Value, reply: Reply, cx: &mut Context<Self>) {
+        let (Some(session_id), Some(tool)) = (args["session_id"].as_str(), args["tool_name"].as_str()) else {
+            let _ = reply.send(Err("Not a permission request".into()));
+            return;
+        };
+        let input = args["tool_input"].clone();
+        self.answering.last_id += 1;
+        let key = ultira_agents::call_key(tool, &input);
+        self.answering.asks.push(Ask { id: self.answering.last_id, session_id: session_id.into(), tool: tool.into(), input, key, at: Instant::now(), reply });
+        // A session Ultira doesn't list may be new, or no interactive one at all (`claude -p`
+        // waits for its hooks): that one gets its answer, none, right away.
+        if !self.agents.iter().any(|a| a.session_id == session_id) {
+            let (sources, id) = (self.agent_sources.clone(), session_id.to_string());
+            self.background(cx, move || sources.fresh(&id).is_none().then_some(id), |this, unknown, _| {
+                if let Some(id) = unknown {
+                    this.answering.asks.retain(|a| a.session_id != id);
+                }
+            });
+        }
+        // Its session file says "waiting" by now, or will in a moment; once it surely does, a
+        // prompt answered in the session meanwhile lets its hook go.
+        self.refresh_agents(cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLING).await;
+            this.update(cx, |this, cx| this.refresh_agents(cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Lets go of requests answered in the session or gone with it: their hook ends without an
+    /// answer, the prompt has had one.
+    pub(crate) fn release_answered_asks(&mut self) {
+        let agents = &self.agents;
+        self.answering.asks.retain(|ask| still_open(ask, agents.iter().find(|a| a.session_id == ask.session_id)));
+        let closed = |id: &u64| !self.answering.asks.iter().any(|a| a.id == *id);
+        if self.answering.composer.as_ref().is_some_and(|c| matches!(c.purpose, Purpose::DenyNote(id) if closed(&id))) {
+            self.answering.composer = None;
+        }
+    }
+
+    fn decide(&mut self, agent: &Agent, id: u64, verdict: Verdict) {
+        let Some(at) = self.answering.asks.iter().position(|a| a.id == id && a.session_id == agent.session_id) else {
+            self.toast(ToastKind::Info, "That prompt was answered meanwhile, in its session", None);
+            return;
+        };
+        let ask = self.answering.asks.remove(at);
+        if self.answering.composer.as_ref().is_some_and(|c| c.purpose == Purpose::DenyNote(id)) {
+            self.answering.composer = None;
+        }
+        let step = ultira_agents::describe_call(&ask.tool, &ask.input);
+        let step = step.strip_prefix("to ").unwrap_or(&step);
+        let text = match &verdict {
+            Verdict::Allow => format!("Allowed: “{}” may {step}", agent.title()),
+            Verdict::Deny(_) => format!("Denied: “{}” won't {step}", agent.title()),
+        };
+        match ask.reply.send(Ok(verdict.encode())) {
+            Ok(()) => self.toast(ToastKind::Done, text, None),
+            Err(_) => self.toast(ToastKind::Failed, "That prompt stopped waiting for Ultira: answer it in the session", None),
+        }
+    }
+
+    /// Types into the agent's tab, once a fresh look says it shows what its row showed: Return
+    /// in a prompt that came up meanwhile would pick the prompt's first option, Esc would deny it.
+    fn type_into(&mut self, agent: Agent, keys: Keys, cx: &mut Context<Self>) {
+        let sources = self.agent_sources.clone();
+        let terminal = Terminal::from_id(&self.config.agents.terminal);
+        let (id, title, sent) = (agent.session_id.clone(), agent.title(), keys.clone());
+        self.background(
+            cx,
+            move || {
+                let now = sources.fresh(&agent.session_id).ok_or("the session has ended")?;
+                match (&keys, now.state) {
+                    (_, State::NeedsInput) => return Err("it shows a prompt now, answer that first".to_string()),
+                    (Keys::Interrupt, state) if state != State::Working => return Err("it isn't working on anything to interrupt".into()),
+                    _ => {}
+                }
+                let seat = crate::sandbox::agent_seat(&now, terminal)?;
+                crate::sandbox::type_into_agent(&now, &seat, &keys)?;
+                Ok(seat)
+            },
+            move |this, result: Result<Seat, String>, cx| {
+                match result {
+                    Ok(seat) => {
+                        let text = match sent {
+                            Keys::Reply(text) => format!("Sent “{text}” to “{title}” in {}", seat.label()),
+                            Keys::Interrupt => format!("Pressed Esc for “{title}” in {}: it stops and waits for you", seat.label()),
+                        };
+                        this.toast(ToastKind::Done, text, None);
+                        if this.answering.composer.as_ref().is_some_and(|c| c.session_id == id) {
+                            this.answering.composer = None;
+                        }
+                    }
+                    Err(err) => {
+                        this.toast(ToastKind::Failed, format!("Nothing sent: {err}"), None);
+                        if let Some(composer) = this.answering.composer.as_mut().filter(|c| c.session_id == id) {
+                            composer.sending = false;
+                        }
+                    }
+                }
+                this.refresh_agents(cx);
+            },
+        );
+    }
+
+    fn stop_session(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        let title = agent.title();
+        self.background(cx, move || crate::sandbox::stop_agent(&agent), move |this, result, cx| {
+            match result {
+                Ok(()) => this.toast(ToastKind::Done, format!("Stopped “{title}”: Resume picks the conversation up again"), None),
+                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't stop “{title}”: {err}"), None),
+            }
+            this.refresh_agents(cx);
+        });
+    }
+
+    /// Asks before ending a session: which one, where, and how to come back.
+    pub(crate) fn confirm_stop(&mut self, agent: &Agent, cx: &mut Context<Self>) {
+        let id = agent.session_id.clone();
+        let left = crate::agents::outcome(agent).filter(|(_, hex)| *hex == AMBER).map(|(text, _)| text);
+        let mut confirm = Confirm::new(format!("stop {id}"), IconName::CircleStop, RED, format!("Stop “{}”?", agent.title()), "Ends the Claude Code session, as closing its terminal tab would.", "Stop session")
+            .fact("Where", self.agent_place(agent))
+            .fact("Process", agent.pid.map_or("unknown".to_string(), |pid| format!("pid {pid}")))
+            .note("Its conversation is kept: Resume in a new terminal (on its row once it ended) picks it up where it was.");
+        if let Some(left) = left {
+            confirm = confirm.warning(format!("It leaves {left} in its checkout: they stay there."));
+        }
+        self.ask(confirm.run(move |this, cx| this.answer_agent(&id, Answer::Stop, cx)), cx);
+    }
+
+    fn open_composer(&mut self, agent: &Agent, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
+        let (placeholder, text) = match purpose {
+            Purpose::Reply => ("Your reply", ""),
+            Purpose::Nudge if agent.status == "idle" => ("What it should do", NUDGE_IDLE),
+            Purpose::Nudge => ("What it should do", NUDGE_WORKING),
+            Purpose::DenyNote(_) => ("What it should do instead (optional)", ""),
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(text));
+        let changes = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => this.send_composer(cx),
+            _ => {}
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+        if self.answering.refocus.is_none() {
+            self.answering.refocus = Some(cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx)));
+        }
+        let session_id = agent.session_id.clone();
+        if !matches!(purpose, Purpose::DenyNote(_)) {
+            let (target, terminal, id) = (agent.clone(), Terminal::from_id(&self.config.agents.terminal), session_id.clone());
+            self.background(cx, move || crate::sandbox::agent_seat(&target, terminal), move |this, seat, _| {
+                if let Some(composer) = this.answering.composer.as_mut().filter(|c| c.session_id == id) {
+                    composer.seat = Some(seat);
+                }
+            });
+        }
+        self.answering.composer = Some(Composer { session_id, purpose, input, seat: None, sending: false, _changes: changes });
+        cx.notify();
+    }
+
+    pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
+        self.answering.composer = None;
+        cx.notify();
+    }
+
+    /// Enter or Send in the text box: the note with a denial, else the line into the tab, or
+    /// onto the clipboard where the tab takes no typing.
+    fn send_composer(&mut self, cx: &mut Context<Self>) {
+        let Some(composer) = self.answering.composer.as_mut().filter(|c| !c.sending) else { return };
+        let text = one_line(&composer.input.read(cx).value());
+        let id = composer.session_id.clone();
+        match (composer.purpose, &composer.seat) {
+            (Purpose::DenyNote(ask), _) => self.answer_agent(&id, Answer::Deny(ask, (!text.is_empty()).then_some(text)), cx),
+            _ if text.is_empty() => {}
+            (_, Some(Ok(seat))) if !ultira_agents::can_type(seat.terminal) => self.hand_over(&id, text, cx),
+            (_, Some(Err(_))) => self.hand_over(&id, text, cx),
+            _ => {
+                composer.sending = true;
+                self.answer_agent(&id, Answer::Reply(text), cx);
+            }
+        }
+    }
+
+    /// Where Ultira can't type: the text on the clipboard and the session's tab in front.
+    fn hand_over(&mut self, session_id: &str, text: String, cx: &mut Context<Self>) {
+        let Some(agent) = self.agents.iter().find(|a| a.session_id == session_id).cloned() else { return };
+        crate::sandbox::copy(cx, text);
+        self.answering.composer = None;
+        self.toast(ToastKind::Info, "Copied: paste it in the session's tab (⌘V) and press Return", None);
+        self.open_agent(&agent, cx);
+    }
+
+    /// Under an agent's row while it waits for you or stalled: how to answer it from here, or why
+    /// that's not possible and where to go instead.
+    pub(crate) fn render_answer(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let body = match self.answering.composer.as_ref().filter(|c| c.session_id == agent.session_id) {
+            Some(composer) => self.render_composer(place, agent, composer, cx),
+            None => match agent.state {
+                State::NeedsInput => match self.current_ask(&agent.session_id) {
+                    Some(ask) => self.render_ask(place, agent, ask, cx),
+                    None => self.render_no_ask(place, agent, cx),
+                },
+                State::YourTurn => self.render_your_turn(place, agent, cx),
+                State::Stalled => self.render_stalled(place, agent, cx),
+                _ => return None,
+            },
+        };
+        Some(v_flex().flex_shrink_0().pl(px(72.)).pr_5().pb_3().gap_2().child(body).into_any_element())
+    }
+
+    /// A permission request from the hook, exactly as Claude Code asked it.
+    fn render_ask(&self, place: &'static str, agent: &Agent, ask: &Ask, cx: &mut Context<Self>) -> AnyElement {
+        let (label, detail) = request_lines(&ask.tool, &ask.input);
+        let waiting = self.answering.asks.iter().filter(|a| a.session_id == agent.session_id).count();
+        let (session, id) = (agent.session_id.clone(), ask.id);
+        let deny_target = agent.clone();
+        v_flex()
+            .gap_2()
+            .child(
+                v_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .rounded(px(8.))
+                    .bg(c(SURFACE))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_size(px(13.))
+                            .child(div().flex_1().min_w_0().text_color(c(TEXT_MUTED)).truncate().child(label))
+                            .when(waiting > 1, |el| el.child(ui::faint(format!("1 of {waiting} waiting")))),
+                    )
+                    .child(div().font_family("JetBrains Mono").text_size(px(12.)).text_color(c(TEXT)).child(detail)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        small(ui::accent_button(button_id(place, "allow", agent), Some(IconName::Check), "Allow once"))
+                            .tooltip_text("Lets it go ahead this once, as Yes in its prompt would")
+                            .on_click(cx.listener({
+                                let session = session.clone();
+                                move |this, _, _, cx| this.answer_agent(&session, Answer::Allow(id), cx)
+                            })),
+                    )
+                    .child(
+                        small(ui::outline_button(button_id(place, "deny", agent), Some(IconName::X), "Deny"))
+                            .tooltip_text("Says no; Claude hears it was denied and carries on")
+                            .on_click(cx.listener({
+                                let session = session.clone();
+                                move |this, _, _, cx| this.answer_agent(&session, Answer::Deny(id, None), cx)
+                            })),
+                    )
+                    .child(
+                        small(ui::outline_button(button_id(place, "deny-note", agent), Some(IconName::MessageSquareReply), "Deny and say why…"))
+                            .tooltip_text("Says no with a note: what to do instead")
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_composer(&deny_target, Purpose::DenyNote(id), window, cx))),
+                    )
+                    .child(hint("It's up in the session too: the first answer counts")),
+            )
+            .into_any_element()
+    }
+
+    /// Waiting on something that didn't reach Ultira: why, and where to answer it.
+    fn render_no_ask(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> AnyElement {
+        if agent.surface != Surface::Cli {
+            return self.render_in_app(place, agent, "Answer it in the Claude app: its prompts don't reach Ultira.", cx);
+        }
+        let permission = agent.waiting_for.as_deref().is_none_or(|w| w == "permission prompt");
+        let hook_on = matches!(self.answering.hook, Some(HookSetup::On | HookSetup::Elsewhere(_)));
+        let why = match (permission, hook_on) {
+            (false, _) => "It shows a question or a dialog in its terminal: answer it there.",
+            (true, false) => "To allow or deny prompts like this one here, turn on Answer agents from Ultira.",
+            (true, true) => "This prompt didn't reach Ultira (the session started before answering was on, or a subagent asks): answer it in its terminal.",
+        };
+        let target = agent.clone();
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child(small(ui::outline_button(button_id(place, "front", agent), Some(IconName::AppWindow), "Bring to front")).on_click(cx.listener(move |this, _, _, cx| this.open_agent(&target, cx))))
+            .when(permission && !hook_on, |el| {
+                el.child(small(ui::outline_button(button_id(place, "turn-on", agent), Some(IconName::Settings), "Turn on…")).on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_section = SettingsSection::Agents;
+                    this.set_view(View::Settings, cx);
+                })))
+            })
+            .child(hint(why))
+            .into_any_element()
+    }
+
+    fn render_your_turn(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> AnyElement {
+        if agent.surface != Surface::Cli {
+            return self.render_in_app(place, agent, "Reply in the Claude app: Ultira can't type into it.", cx);
+        }
+        let target = agent.clone();
+        h_flex()
+            .gap_2()
+            .child(
+                small(ui::accent_button(button_id(place, "reply", agent), Some(IconName::Reply), "Reply…"))
+                    .tooltip_text("Type your answer here: Ultira types it into its terminal tab")
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_composer(&target, Purpose::Reply, window, cx))),
+            )
+            .child(hint("or answer in its terminal"))
+            .into_any_element()
+    }
+
+    /// Why it stalled is on the row; here what to do about it.
+    fn render_stalled(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> AnyElement {
+        if agent.surface != Surface::Cli {
+            return self.render_in_app(place, agent, "Look at it in the Claude app: Ultira can't interrupt sessions there.", cx);
+        }
+        let idle = agent.status == "idle";
+        let threshold = if idle {
+            "Stalled: idle for over a day on uncommitted changes in its own worktree".to_string()
+        } else {
+            format!("Stalled: no output for over {} min (Settings › AI agents)", self.config.agents.stalled_minutes)
+        };
+        let (front, nudge, interrupt, stop) = (agent.clone(), agent.clone(), agent.session_id.clone(), agent.clone());
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child(
+                small(ui::outline_button(button_id(place, "front", agent), Some(IconName::AppWindow), "Bring to front"))
+                    .tooltip_text("Look at it in its terminal tab")
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_agent(&front, cx))),
+            )
+            .when(!idle, |el| {
+                el.child(
+                    small(ui::outline_button(button_id(place, "interrupt", agent), Some(IconName::CirclePause), "Interrupt"))
+                        .tooltip_text("Presses Esc in its tab: Claude stops the step it's stuck on and waits for you")
+                        .on_click(cx.listener(move |this, _, _, cx| this.answer_agent(&interrupt, Answer::Interrupt, cx))),
+                )
+            })
+            .child(
+                small(ui::outline_button(button_id(place, "nudge", agent), Some(IconName::MessageSquareReply), "Nudge…"))
+                    .tooltip_text(if idle { "Write to it: Ultira types it into its terminal tab" } else { "Write to it: Claude reads it once the current step ends" })
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_composer(&nudge, Purpose::Nudge, window, cx))),
+            )
+            .child(
+                small(ui::outline_button(button_id(place, "stop", agent), Some(IconName::CircleStop), "Stop…"))
+                    .tooltip_text("Ends the session (asks first); Resume picks it up again")
+                    .on_click(cx.listener(move |this, _, _, cx| this.confirm_stop(&stop, cx))),
+            )
+            .child(div().id(button_id(place, "threshold", agent)).child(ui::faint("Why stalled?")).tooltip_text(threshold))
+            .into_any_element()
+    }
+
+    /// A Claude app session: Ultira can't answer for it, the app can.
+    fn render_in_app(&self, place: &'static str, agent: &Agent, why: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let target = agent.clone();
+        h_flex()
+            .gap_2()
+            .when(agent.open_url().is_some(), |el| {
+                el.child(small(ui::outline_button(button_id(place, "app", agent), Some(IconName::ExternalLink), "Open in Claude")).on_click(cx.listener(move |this, _, _, cx| this.open_agent(&target, cx))))
+            })
+            .child(hint(why))
+            .into_any_element()
+    }
+
+    /// The text box, with exactly what Send does with it.
+    fn render_composer(&self, place: &'static str, agent: &Agent, composer: &Composer, cx: &mut Context<Self>) -> AnyElement {
+        let text = one_line(&composer.input.read(cx).value());
+        let quoted = if text.is_empty() { "what you write".to_string() } else { format!("“{text}”") };
+        let typed = matches!(&composer.seat, Some(Ok(seat)) if ultira_agents::can_type(seat.terminal));
+        let (button, preview) = match (composer.purpose, &composer.seat) {
+            (Purpose::DenyNote(_), _) if text.is_empty() => ("Deny", format!("Denies the request; Claude reads “{DENIED}” and carries on.")),
+            (Purpose::DenyNote(_), _) => ("Deny", format!("Denies the request; Claude reads {quoted} and carries on.")),
+            (_, None) => ("Send", "Finding its terminal tab…".to_string()),
+            (_, Some(Ok(seat))) if typed => {
+                let busy = agent.state == State::Working || (agent.state == State::Stalled && agent.status != "idle");
+                let queued = if busy { " It's working: Claude reads it once the current step ends." } else { "" };
+                ("Send", format!("Types {quoted} into {} after anything typed there already, then Return.{queued}", seat.label()))
+            }
+            (_, Some(Ok(seat))) => ("Copy & show", format!("{} takes no typing from other apps: Ultira copies {quoted} and brings its tab to the front, to paste there.", seat.label())),
+            (_, Some(Err(err))) => ("Copy & show", format!("{err}: Ultira copies {quoted} and tries to bring it to the front.")),
+        };
+        let ready = !composer.sending && (!text.is_empty() || matches!(composer.purpose, Purpose::DenyNote(_)));
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&composer.input).small()))
+                    .child(
+                        small(ui::accent_button(button_id(place, "send", agent), Some(IconName::SendHorizontal), button))
+                            .when(!ready, |el| el.opacity(0.5).cursor_default())
+                            .tooltip_key(preview.clone(), "⏎")
+                            .on_click(cx.listener(|this, _, _, cx| this.send_composer(cx))),
+                    )
+                    .child(small(ui::outline_button(button_id(place, "cancel", agent), None, "Cancel")).on_click(cx.listener(|this, _, _, cx| this.close_composer(cx)))),
+            )
+            .child(ui::faint(preview))
+            .into_any_element()
+    }
+}
+
+/// Whether the prompt behind `ask` is still up: its session waits on a permission and the call is
+/// still without a result (when the transcript shows calls at all). A fresh request may not show
+/// in the session's files yet; one older than the hook's timeout has no hook left to answer.
+fn still_open(ask: &Ask, agent: Option<&Agent>) -> bool {
+    let age = ask.at.elapsed();
+    if age < SETTLING {
+        return true;
+    }
+    age < ultira_mcp::hook::TIMEOUT && agent.is_some_and(|a| a.state == State::NeedsInput && (a.open_calls.is_empty() || a.open_calls.contains(&ask.key)))
+}
+
+/// What a request asks, in two lines: the tool with its own description, and exactly what it
+/// would run, change or open.
+fn request_lines(tool: &str, input: &Value) -> (String, String) {
+    let about = input["description"].as_str().map(|d| format!("{tool} · {d}")).unwrap_or_else(|| tool.to_string());
+    let path = |p: &str| crate::projects::short_home(std::path::Path::new(p));
+    let detail = match tool {
+        "Bash" => input["command"].as_str().map(str::to_string),
+        "Edit" | "MultiEdit" | "Write" | "Read" | "NotebookEdit" => input["file_path"].as_str().or(input["notebook_path"].as_str()).map(path),
+        "WebFetch" => input["url"].as_str().map(str::to_string),
+        "WebSearch" => input["query"].as_str().map(str::to_string),
+        _ => None,
+    }
+    .unwrap_or_else(|| input.to_string());
+    (about, clip_lines(&detail, 4, 400))
+}
+
+/// At most `lines` lines and `chars` characters, marked when cut.
+fn clip_lines(text: &str, lines: usize, chars: usize) -> String {
+    let mut out: String = text.lines().take(lines).collect::<Vec<_>>().join("\n");
+    if let Some((at, _)) = out.char_indices().nth(chars) {
+        out.truncate(at);
+    }
+    if out.len() < text.trim_end().len() {
+        out.push('…');
+    }
+    out
+}
+
+/// What the text box holds as one line to type.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A line beside the buttons, or under them where a narrow card leaves it too little room (in
+/// a wrapping row a basis of 0 would keep it beside them, a letter wide).
+fn hint(text: &'static str) -> Div {
+    div().flex_grow_1().flex_basis(px(200.)).min_w_0().child(ui::faint(text))
+}
+
+fn small(button: Stateful<Div>) -> Stateful<Div> {
+    button.h(px(28.)).text_size(px(13.))
+}
+
+fn button_id(place: &str, what: &str, agent: &Agent) -> SharedString {
+    format!("{place}-{what}-{}", agent.session_id).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use serde_json::Value;
+    use ultira_agents::{Agent, State, Surface};
+
+    use super::{Ask, clip_lines, one_line, request_lines, still_open};
+
+    fn agent(state: State, status: &str, open: Vec<u64>) -> Agent {
+        Agent {
+            tool: ultira_agents::Tool::Claude,
+            session_id: "s1".into(),
+            pid: Some(1),
+            cwd: "/p".into(),
+            name: None,
+            state,
+            status: status.into(),
+            waiting_for: None,
+            surface: Surface::Cli,
+            started: None,
+            last_activity: None,
+            branch: None,
+            dirty_files: None,
+            ahead: None,
+            pending: None,
+            last_message: None,
+            steps: Vec::new(),
+            usage: None,
+            counting: false,
+            open_calls: open,
+        }
+    }
+
+    fn ask(key: u64, age: Duration) -> Ask {
+        let (reply, _) = std::sync::mpsc::channel();
+        Ask { id: 1, session_id: "s1".into(), tool: "Bash".into(), input: Value::Null, key, at: Instant::now() - age, reply }
+    }
+
+    #[test]
+    fn a_request_stays_while_its_prompt_is_up() {
+        let old = Duration::from_secs(30);
+        // Just in: the session file may not say "waiting" yet.
+        assert!(still_open(&ask(7, Duration::ZERO), None));
+        assert!(still_open(&ask(7, old), Some(&agent(State::NeedsInput, "waiting", vec![7, 8]))));
+        // No transcript to tell: the waiting session is enough.
+        assert!(still_open(&ask(7, old), Some(&agent(State::NeedsInput, "waiting", vec![]))));
+        // Answered in the terminal: its call got a result, the next prompt is another call's.
+        assert!(!still_open(&ask(7, old), Some(&agent(State::NeedsInput, "waiting", vec![8]))));
+        assert!(!still_open(&ask(7, old), Some(&agent(State::Working, "busy", vec![]))));
+        assert!(!still_open(&ask(7, old), None));
+    }
+
+    #[test]
+    fn requests_read_as_what_they_would_do() {
+        let bash = serde_json::json!({ "command": "npm test -- CouponField", "description": "Run the coupon tests" });
+        assert_eq!(request_lines("Bash", &bash), ("Bash · Run the coupon tests".into(), "npm test -- CouponField".into()));
+        let mcp = serde_json::json!({ "key": "SHOP-142" });
+        assert_eq!(request_lines("mcp__ultira__get_ticket", &mcp).1, r#"{"key":"SHOP-142"}"#);
+        assert_eq!(clip_lines("a\nb\nc", 2, 100), "a\nb…");
+        assert_eq!(clip_lines("abcdef", 4, 3), "abc…");
+        assert_eq!(one_line("  yes,\n go   ahead "), "yes, go ahead");
+    }
+}

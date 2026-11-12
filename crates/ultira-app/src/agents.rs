@@ -51,7 +51,7 @@ pub struct AgentWatch {
 
 pub(crate) fn state_hex(state: State) -> u32 {
     match state {
-        State::NeedsInput => AMBER,
+        State::NeedsInput | State::YourTurn => AMBER,
         State::Stalled => RED,
         State::Working => GREEN,
         State::Idle => TEXT_FAINT,
@@ -120,7 +120,7 @@ impl AgentFilter {
     pub(crate) fn matches(self, agent: &Agent) -> bool {
         match self {
             AgentFilter::All => true,
-            AgentFilter::NeedsYou => matches!(agent.state, State::NeedsInput | State::Stalled),
+            AgentFilter::NeedsYou => matches!(agent.state, State::NeedsInput | State::YourTurn | State::Stalled),
             AgentFilter::Working => agent.state == State::Working,
             AgentFilter::Idle => agent.state == State::Idle,
             AgentFilter::Ended => agent.state == State::Done,
@@ -330,6 +330,7 @@ impl Hub {
                     }
                     cx.notify();
                 }
+                this.release_answered_asks();
                 if std::mem::take(&mut this.agent_tracking.again) {
                     this.refresh_agents(cx);
                 }
@@ -417,7 +418,10 @@ impl Hub {
             }
             let tool = agent.tool.name();
             let title = match agent.state {
+                State::NeedsInput if agent.waiting_for.as_deref() == Some("permission prompt") => Some(format!("{tool} asks for your permission")),
                 State::NeedsInput => Some(format!("{tool} needs you")),
+                // Not "finished": it asked you something and waits for the answer.
+                State::YourTurn => Some(format!("{tool} is waiting for your reply")),
                 State::Stalled if before.state == State::Working => {
                     Some(format!("{tool} seems stuck · nothing for {} min", self.config.agents.stalled_minutes))
                 }
@@ -432,7 +436,12 @@ impl Hub {
                 notes.push(SystemNotification {
                     tag: Link::Agent(id.clone()).tag().into(),
                     title: title.into(),
-                    body: [Some(agent.title()), agent.ask(), Some(self.agent_place(agent))].into_iter().flatten().collect::<Vec<_>>().join("\n").into(),
+                    body: [Some(agent.title()), agent.ask().or_else(|| agent.stalled_why(SystemTime::now())), Some(self.agent_place(agent))]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .into(),
                     actions: Vec::new(),
                 });
             }
@@ -442,9 +451,9 @@ impl Hub {
         }
     }
 
-    /// Hides ended, idle or stalled agents until they do something new, with Undo. A live one
-    /// stays in `agents`, so its checkout is still kept safe from switches and removals; one that
-    /// left uncommitted or unpushed work stays listed on its project's page.
+    /// Hides ended, idle, asking or stalled agents until they do something new, with Undo. A live
+    /// one stays in `agents`, so its checkout is still kept safe from switches and removals; one
+    /// that left uncommitted or unpushed work stays listed on its project's page.
     pub(crate) fn dismiss_agents(&mut self, agents: Vec<Agent>, cx: &mut Context<Self>) {
         let ids: Vec<&str> = agents.iter().map(|a| a.session_id.as_str()).collect();
         let tracking = &mut self.agent_tracking;
@@ -688,17 +697,23 @@ impl Hub {
         parts.join(" · ")
     }
 
-    /// An agent: what it is, where it works, what it asks or said last, how it's doing. A click
-    /// unfolds what it changed (here only, see [`AgentsPage`]); the button next to ⋯ names where
-    /// the session is and brings it to the front; ⋯ has the rest.
+    /// An agent: what it is, where it works, what it asks or said last (or why it stalled), how
+    /// it's doing, and under it how to answer it. A click unfolds what it changed (here only, see
+    /// [`AgentsPage`]); the button next to ⋯ names where the session is and brings it to the
+    /// front; ⋯ has the rest.
     pub(crate) fn render_agent(&self, place: &'static str, agent: &Agent, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         let hex = state_hex(agent.state);
         let target = agent.clone();
         let since = agent.last_activity.map(crate::tickets::ago_time).unwrap_or_default();
-        let left = outcome(agent).filter(|_| matches!(agent.state, State::Done | State::Idle | State::Stalled));
-        let said = match agent.ask() {
-            Some(ask) => Some(said_line(&ask, false).text_color(c(AMBER))),
-            None => agent.last_message.as_ref().map(|m| said_line(m, true).text_color(c(TEXT_MUTED))),
+        let left = outcome(agent).filter(|_| matches!(agent.state, State::Done | State::Idle | State::YourTurn | State::Stalled));
+        let said = match (agent.ask(), agent.stalled_why(SystemTime::now())) {
+            (Some(ask), _) | (None, Some(ask)) => Some(said_line(&ask, false).text_color(c(AMBER))),
+            (None, None) => agent.last_message.as_ref().map(|m| said_line(m, true).text_color(c(TEXT_MUTED))),
+        };
+        let stalled = if agent.state == State::Stalled && agent.status != "idle" {
+            format!("\nStalled: no output for over {} min (Settings › AI agents)", self.config.agents.stalled_minutes)
+        } else {
+            String::new()
         };
         let row = ui::table_row(SharedString::from(format!("{place}-{}", agent.session_id)), selected)
             .min_h(px(54.))
@@ -722,7 +737,7 @@ impl Hub {
                     .flex_1()
                     .min_w_0()
                     // Not on the whole row: it would cover the buttons.
-                    .tooltip_text(format!("{}\n{}\n{} · {}\nClick to see what it changed", agent.title(), self.agent_place(agent), agent.tool.name(), agent.doing()))
+                    .tooltip_text(format!("{}\n{}\n{} · {}{stalled}\nClick to see what it changed", agent.title(), self.agent_place(agent), agent.tool.name(), agent.doing()))
                     .child(div().text_size(px(15.)).font_medium().truncate().child(agent.title()))
                     // What it left comes first: the place may be cut, that mustn't be.
                     .child(
@@ -749,6 +764,7 @@ impl Hub {
         v_flex()
             .flex_shrink_0()
             .child(row)
+            .when_some(self.render_answer(place, agent, cx), |el, answer| el.child(answer))
             .when_some(self.render_agent_peek(place, agent), |el, peek| el.child(peek))
             .when_some(self.render_agent_changes(place, agent, cx), |el, changes| el.child(changes))
             .into_any_element()
@@ -805,7 +821,16 @@ impl Hub {
                 menu = menu
                     .item(item("Copy resume command".into(), IconName::Copy, Rc::new(Hub::copy_resume_command)))
                     .item(item(if unfolded { "Hide changes" } else { "Show changes" }.into(), IconName::FileDiff, toggle));
-                if matches!(agent.state, State::Done | State::Idle | State::Stalled) {
+                // A terminal session can be stopped from here; the Claude app keeps its own.
+                if agent.surface == Surface::Cli && agent.state != State::Done {
+                    menu = menu.separator();
+                    if agent.status == "busy" {
+                        let interrupt = |this: &mut Hub, agent: &Agent, cx: &mut Context<Hub>| this.answer_agent(&agent.session_id, crate::answer::Answer::Interrupt, cx);
+                        menu = menu.item(item("Interrupt (Esc)".into(), IconName::CirclePause, Rc::new(interrupt)));
+                    }
+                    menu = menu.item(item("Stop session…".into(), IconName::CircleStop, Rc::new(Hub::confirm_stop)));
+                }
+                if matches!(agent.state, State::Done | State::Idle | State::YourTurn | State::Stalled) {
                     menu = menu.separator().item(item("Dismiss".into(), IconName::X, Rc::new(|this: &mut Hub, agent: &Agent, cx: &mut Context<Hub>| this.dismiss_agents(vec![agent.clone()], cx))));
                 }
                 menu
@@ -1129,6 +1154,14 @@ impl Hub {
             }))
             .child(self.render_mcp_registration(cx))
             .child(ui::faint("The registration covers all your Claude Code sessions (CLI and desktop app). Tool calls go to this running app — agents get no credentials of their own."))
+            .child(ui::label("Answer agents from Ultira"))
+            .child(ui::muted(
+                "Allow or deny a Claude Code session's permission prompts on its row here, while the prompt stays up in the session too: the first answer counts. For that Ultira adds a PermissionRequest hook to Claude Code's user settings; sessions started from then on use it (running ones may need a restart).",
+            ))
+            .child(self.render_hook_setup(cx))
+            .child(ui::faint(
+                "Subagents' prompts, multiple-choice questions and plan approvals stay in the session. Replies to questions and nudges need no setup: Ultira types them into the agent's iTerm2 or WezTerm tab (macOS asks once to let Ultira control it). The Claude app takes no input from other apps: Ultira opens its session instead.",
+            ))
             .child(ui::label("Notify me"))
             .child(h_flex().child(notify))
             .child(ui::faint(
@@ -1238,6 +1271,7 @@ pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
         name: Some(name.into()),
         state,
         status: status.into(),
+        waiting_for: (state == State::NeedsInput).then(|| "permission prompt".into()),
         surface: Surface::Desktop { session: Some("local_demo".into()) },
         started: ago(mins + 30),
         last_activity: ago(mins),
@@ -1249,6 +1283,7 @@ pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
         steps: Vec::new(),
         usage: Some(ultira_agents::Usage { input: 1_200, cache_write: 48_000, cache_read: 1_400_000 + mins * 9_000, output: 21_000, context: 64_000 }),
         counting: false,
+        open_calls: Vec::new(),
     };
     vec![
         agent("Fix HAProxy log shipping", project(0).join(".claude/worktrees/haproxy-logs"), "FFMTF-1531-haproxy-logs", State::NeedsInput, "requires_action", 2),
@@ -1277,6 +1312,7 @@ mod tests {
             name: None,
             state,
             status: String::new(),
+            waiting_for: None,
             surface: Surface::Cli,
             started: None,
             last_activity: None,
@@ -1288,11 +1324,12 @@ mod tests {
             steps: Vec::new(),
             usage: None,
             counting: false,
+            open_calls: Vec::new(),
         };
-        let agents = [agent(State::NeedsInput), agent(State::Stalled), agent(State::Working), agent(State::Done)];
+        let agents = [agent(State::NeedsInput), agent(State::YourTurn), agent(State::Stalled), agent(State::Working), agent(State::Done)];
         let counts = AgentCounts::of(&agents);
-        assert_eq!((counts.get(AgentFilter::All), counts.get(AgentFilter::NeedsYou), counts.get(AgentFilter::Idle)), (4, 2, 0));
-        assert_eq!(counts.summary(), "2 need you (1 stalled) · 1 working · 1 ended");
+        assert_eq!((counts.get(AgentFilter::All), counts.get(AgentFilter::NeedsYou), counts.get(AgentFilter::Idle)), (5, 3, 0));
+        assert_eq!(counts.summary(), "3 need you (1 stalled) · 1 working · 1 ended");
         assert_eq!(AgentCounts::of(&agents[..1]).summary(), "1 needs you");
         assert_eq!(AgentCounts::default().summary(), "none running");
     }

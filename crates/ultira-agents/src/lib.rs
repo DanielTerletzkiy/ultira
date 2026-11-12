@@ -4,6 +4,7 @@
 //! find its running sessions and which folders change when they do. Everything above this crate
 //! only sees [`Agent`], never a particular tool.
 
+mod answer;
 mod claude;
 mod focus;
 mod launch;
@@ -12,7 +13,8 @@ mod transcript;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub use claude::ClaudeCode;
+pub use answer::{Keys, Seat, can_type, seat, send, stop};
+pub use claude::{ClaudeCode, call_key, describe_call};
 
 /// The status of a session whose folder was removed (with its worktree) while it was open.
 pub const FOLDER_GONE: &str = "worktree removed";
@@ -40,6 +42,8 @@ impl Tool {
 pub enum State {
     /// Waiting for you: a permission prompt, a question, a blocked tool.
     NeedsInput,
+    /// Finished its turn by asking you something ("Shall I go ahead?"): your reply is next.
+    YourTurn,
     /// Said it's working but nothing happened for longer than the stalled threshold.
     Stalled,
     Working,
@@ -53,6 +57,7 @@ impl State {
     pub fn label(self) -> &'static str {
         match self {
             State::NeedsInput => "Needs you",
+            State::YourTurn => "Your turn",
             State::Stalled => "Stalled",
             State::Working => "Working",
             State::Idle => "Idle",
@@ -83,9 +88,12 @@ pub struct Agent {
     /// The tool's own word for the state (`busy`, `requires_action`, …); [`Agent::doing`] says
     /// it in plain words.
     pub status: String,
+    /// What a waiting session shows, in the tool's words (`permission prompt`, `input needed`),
+    /// or `question` / `plan approval` for a prompt that asks more than yes or no.
+    pub waiting_for: Option<String>,
     pub surface: Surface,
     pub started: Option<SystemTime>,
-    /// Last sign of life: a status change or a transcript write.
+    /// Last sign of life: a status change or a transcript write (its own or a subagent's).
     pub last_activity: Option<SystemTime>,
     /// Branch checked out in `cwd`.
     pub branch: Option<String>,
@@ -105,6 +113,9 @@ pub struct Agent {
     /// A long transcript is still being read from its start (over a few refreshes): its tokens
     /// aren't known yet.
     pub counting: bool,
+    /// [`call_key`]s of the tool calls without a result yet, to tell which permission request
+    /// is still open.
+    pub open_calls: Vec<u64>,
 }
 
 impl Agent {
@@ -121,16 +132,29 @@ impl Agent {
         }
     }
 
-    /// What a waiting agent asks for, when its transcript says: "Asks to run `go test ./...`".
+    /// What a waiting agent asks for, when its transcript says: "Asks to run `go test ./...`", or
+    /// the question it ended its turn with: "Asks “Shall I go ahead?”".
     pub fn ask(&self) -> Option<String> {
-        self.pending.as_ref().filter(|_| self.state == State::NeedsInput).map(|p| format!("Asks {p}"))
+        match self.state {
+            State::NeedsInput => self.pending.as_ref().map(|p| format!("Asks {p}")),
+            State::YourTurn => self.last_message.as_ref().map(|q| format!("Asks “{q}”")),
+            _ => None,
+        }
     }
 
     /// The state in plain words, for tooltips: the one place the tool's own statuses
     /// (`requires_action`, `busy`, …) turn into something a person reads.
     pub fn doing(&self) -> String {
         match self.state {
-            State::NeedsInput => "Waiting for your input".into(),
+            State::NeedsInput => match self.waiting_for.as_deref() {
+                Some("permission prompt") => "Waiting for your permission".into(),
+                Some("input needed") => "Waiting for your answer".into(),
+                Some("question") => "Waiting for you to pick an answer to its question".into(),
+                Some("plan approval") => "Waiting for you to approve its plan".into(),
+                Some(what) => format!("Waiting for you ({what})"),
+                None => "Waiting for your input".into(),
+            },
+            State::YourTurn => "Asked you something and waits for your reply".into(),
             State::Stalled if self.status == "idle" => "Left idle for a day on uncommitted changes".into(),
             State::Stalled => "Said it's working, but nothing happened for a while: may be stuck".into(),
             State::Working => "Working".into(),
@@ -139,6 +163,24 @@ impl Agent {
             State::Done if self.status == FOLDER_GONE => "Ended: its worktree was removed".into(),
             State::Done => "Session ended".into(),
         }
+    }
+
+    /// Why a stalled agent counts as stalled: how long it has been silent and the step it never
+    /// finished ("No output for 25 min · stuck on: run `ssh db-1`"), or the uncommitted work it
+    /// was left idle on.
+    pub fn stalled_why(&self, now: SystemTime) -> Option<String> {
+        if self.state != State::Stalled {
+            return None;
+        }
+        let silent = self.last_activity.and_then(|at| now.duration_since(at).ok()).map(span).unwrap_or_else(|| "a while".into());
+        if self.status == "idle" {
+            let files = self.dirty_files.unwrap_or(0);
+            return Some(format!("Idle for {silent} on {files} uncommitted file{}", if files == 1 { "" } else { "s" }));
+        }
+        Some(match self.pending.as_deref() {
+            Some(step) => format!("No output for {silent} · stuck on: {}", step.strip_prefix("to ").unwrap_or(step)),
+            None => format!("No output for {silent}"),
+        })
     }
 
     /// A command that picks the conversation up again in a terminal.
@@ -256,6 +298,12 @@ impl Agents {
     /// Ends a running session; refuses when its process isn't that session's any more.
     pub fn end(&self, agent: &Agent) -> Result<(), NotEnded> {
         self.sources.iter().find(|s| s.tool() == agent.tool).ok_or_else(|| NotEnded::refused("its tool isn't watched"))?.end(agent)
+    }
+
+    /// One running session as its tool sees it right now (without the worktree and stalled
+    /// checks): to confirm what it shows before typing into it.
+    pub fn fresh(&self, session_id: &str) -> Option<Agent> {
+        self.sources.iter().flat_map(|s| s.agents()).find(|a| a.session_id == session_id)
     }
 }
 
@@ -420,6 +468,16 @@ pub(crate) fn terminate(pid: u32) -> Result<(), String> {
     }
 }
 
+/// "40 s", "25 min", "3 h", "2 days".
+fn span(d: Duration) -> String {
+    match d.as_secs() {
+        s @ 0..60 => format!("{s} s"),
+        s @ 60..3600 => format!("{} min", s / 60),
+        s @ 3600..172_800 => format!("{} h", s / 3600),
+        s => format!("{} days", s / 86_400),
+    }
+}
+
 pub(crate) fn millis(ms: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
 }
@@ -441,6 +499,7 @@ mod tests {
             name: None,
             state,
             status: String::new(),
+            waiting_for: None,
             surface: Surface::Cli,
             started: None,
             last_activity: Some(SystemTime::now() - idle_for),
@@ -452,6 +511,7 @@ mod tests {
             steps: Vec::new(),
             usage: None,
             counting: false,
+            open_calls: Vec::new(),
         }
     }
 
@@ -500,6 +560,28 @@ mod tests {
         a.state = State::NeedsInput;
         assert_eq!(a.ask().as_deref(), Some("Asks to run `go test ./...`"));
         assert_eq!(a.doing(), "Waiting for your input");
+        a.waiting_for = Some("permission prompt".into());
+        assert_eq!(a.doing(), "Waiting for your permission");
+        // A turn that ended on a question asks it.
+        a.state = State::YourTurn;
+        a.last_message = Some("Shall I go ahead?".into());
+        assert_eq!(a.ask().as_deref(), Some("Asks “Shall I go ahead?”"));
+    }
+
+    #[test]
+    fn a_stalled_agent_says_why() {
+        let now = SystemTime::now();
+        let mut stuck = agent(State::Stalled, Duration::from_secs(25 * 60 + 5));
+        stuck.status = "busy".into();
+        stuck.pending = Some("to run `ssh db-1 'psql'`".into());
+        assert_eq!(stuck.stalled_why(now).as_deref(), Some("No output for 25 min · stuck on: run `ssh db-1 'psql'`"));
+        stuck.pending = None;
+        assert_eq!(stuck.stalled_why(now).as_deref(), Some("No output for 25 min"));
+        let mut forgotten = agent(State::Stalled, Duration::from_secs(2 * 86_400 + 60));
+        forgotten.status = "idle".into();
+        forgotten.dirty_files = Some(3);
+        assert_eq!(forgotten.stalled_why(now).as_deref(), Some("Idle for 2 days on 3 uncommitted files"));
+        assert_eq!(agent(State::Working, Duration::ZERO).stalled_why(now), None);
     }
 
     #[test]

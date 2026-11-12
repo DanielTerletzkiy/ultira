@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RESERVED = {"bin"}  # target/sbx/bin holds the app binary
 MARKER = ".sbx-sandbox"  # written by world.py first: sbx only ever deletes folders that have it
-CLAUDE_VERSION = "2.1.30"
+CLAUDE_VERSION = "2.1.267"
 
 
 def repo_root():
@@ -167,11 +167,14 @@ def _tool_result(agent, name, arg):
 
 
 def transcript_lines(agent, entries, times, context, parent=None, waiting=False):
-    """Claude Code transcript lines for `entries` — (role, text) or ("tool", name, arg) — at `times`.
+    """Claude Code transcript lines for `entries` at `times`: (role, text), ("tool", name, arg) with
+    arg the command or a path in the agent's folder, ("call", id, name, input) for a call with its
+    own id and input, which stays open until a ("result", id, text, is_error) answers it.
     As Claude Code writes them, a reply (its text, then its tool calls) is one line per part, all
     with the reply's message id and usage, the output count growing to the final one on the last
-    part; then come the tool results, except for a last reply still `waiting` on its tool calls
-    (running them, or asking permission). `context`: the conversation's tokens so far (all cached)."""
+    part; then come the "tool" calls' results, except for a last reply still `waiting` on its tool
+    calls (running them, or asking permission). `context`: the conversation's tokens so far (all
+    cached)."""
     lines, reply = [], []
     cached, fresh = context, 0
 
@@ -185,11 +188,13 @@ def transcript_lines(agent, entries, times, context, parent=None, waiting=False)
         if not reply:
             return
         message_id, request_id = "msg_01" + uuid.uuid4().hex[:22], "req_011C" + uuid.uuid4().hex[:20]
-        output = 24 + sum(_tokens(e[1]) if e[0] == "assistant" else _tokens(e[2]) + 12 for e, _ in reply)
+        output = 24 + sum(_tokens(e[1]) if e[0] == "assistant" else _tokens(e[-1]) + 12 for e, _ in reply)
         calls = []
         for n, (entry, at) in enumerate(reply):
             if entry[0] == "assistant":
                 part = {"type": "text", "text": entry[1]}
+            elif entry[0] == "call":
+                part = {"type": "tool_use", "id": entry[1], "name": entry[2], "input": entry[3]}
             else:
                 part = {"type": "tool_use", "id": "toolu_01" + uuid.uuid4().hex[:22], "name": entry[1], "input": _tool_input(agent, entry[1], entry[2])}
                 calls.append((part["id"], entry, at))
@@ -198,7 +203,7 @@ def transcript_lines(agent, entries, times, context, parent=None, waiting=False)
                      "cache_creation": {"ephemeral_5m_input_tokens": fresh, "ephemeral_1h_input_tokens": 0},
                      "output_tokens": output if final else min(output, 8 * (n + 1)), "service_tier": "standard"}
             message = {"model": MODEL, "id": message_id, "type": "message", "role": "assistant", "content": [part],
-                       "stop_reason": ("tool_use" if calls else "end_turn") if final else None, "stop_sequence": None, "usage": usage}
+                       "stop_reason": ("tool_use" if part["type"] == "tool_use" else "end_turn") if final else None, "stop_sequence": None, "usage": usage}
             add(_line(agent, at, parent, message=message, requestId=request_id, type="assistant"))
         # The reply is part of the next prompt, not cached yet; so are the results that follow.
         cached, fresh = cached + fresh, output
@@ -215,8 +220,14 @@ def transcript_lines(agent, entries, times, context, parent=None, waiting=False)
             add(_line(agent, at, parent, type="user", message={"role": "user", "content": entry[1]}))
             fresh += _tokens(entry[1])
             continue
+        if entry[0] == "result":
+            flush(False)
+            content = [{"tool_use_id": entry[1], "type": "tool_result", "content": entry[2], "is_error": bool(entry[3])}]
+            add(_line(agent, at, parent, type="user", message={"role": "user", "content": content}))
+            fresh += _tokens(entry[2])
+            continue
         # Text after a tool call starts the next reply.
-        if entry[0] == "assistant" and reply and reply[-1][0][0] == "tool":
+        if entry[0] == "assistant" and reply and reply[-1][0][0] in ("tool", "call"):
             flush(False)
         reply.append((entry, at))
     flush(True)
@@ -272,7 +283,9 @@ def append_transcript(sbx, agent, entries, at=None):
     usage = next((line["message"]["usage"] for line in reversed(tail) if isinstance(line.get("message"), dict) and line["message"].get("usage")), None)
     context = sum(usage.get(k, 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")) if usage else BASE_CONTEXT
     parent, out = last.get("uuid"), []
-    for call in reply:
+    # The last reply's calls ran, unless `entries` say how one ended (a permission prompt's).
+    answered = {e[1] for e in entries if e[0] == "result"}
+    for call in (c for c in reply if c.get("id") not in answered):
         name, arg = call.get("name", ""), next(iter((call.get("input") or {}).values()), "")
         shown = os.path.relpath(arg, agent["cwd"]) if name in ("Read", "Edit", "Write") and os.path.isabs(str(arg)) else str(arg)
         result = _line(agent, at, parent, type="user", message={"role": "user", "content": [{"tool_use_id": call.get("id"), "type": "tool_result", "content": _tool_result(agent, name, shown)}]})
@@ -284,17 +297,40 @@ def append_transcript(sbx, agent, entries, at=None):
             f.write(json.dumps(line) + "\n")
 
 
+def open_call(sbx, agent):
+    """The id of the agent's last tool call without a result in its transcript, if any."""
+    try:
+        lines = transcript_path(sbx, agent).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    calls = []
+    for line in lines:
+        try:
+            content = json.loads(line).get("message", {}).get("content")
+        except ValueError:
+            continue
+        for part in content if isinstance(content, list) else []:
+            if part.get("type") == "tool_use":
+                calls.append(part.get("id"))
+            elif part.get("type") == "tool_result" and part.get("tool_use_id") in calls:
+                calls.remove(part["tool_use_id"])
+    return calls[-1] if calls else None
+
+
 def session_file(sbx, pid):
     return claude_home(sbx) / "sessions" / f"{pid}.json"
 
 
-def write_session(sbx, agent, pid, status, started, updated):
-    """~/.claude/sessions/<pid>.json as Claude Code writes it for a running session."""
+def write_session(sbx, agent, pid, status, started, updated, waiting_for=None):
+    """~/.claude/sessions/<pid>.json as Claude Code writes it for a running session; a waiting one says
+    what it shows (`waitingFor`: "permission prompt", "input needed", …)."""
     entry = {
         "pid": pid, "sessionId": agent["sessionId"], "cwd": agent["cwd"], "name": agent["name"], "status": status,
         "kind": "interactive", "entrypoint": agent["entrypoint"], "version": CLAUDE_VERSION,
         "startedAt": millis(started), "updatedAt": millis(updated), "statusUpdatedAt": millis(updated),
     }
+    if status == "waiting":
+        entry["waitingFor"] = waiting_for or "permission prompt"
     if agent["entrypoint"] == "claude-desktop":
         entry["hostSessionId"] = agent["hostSessionId"]
     path = session_file(sbx, pid)

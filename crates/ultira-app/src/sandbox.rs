@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
-use ultira_agents::{Agent, Focused, NotEnded, Start, Started, Target, Terminal};
+use ultira_agents::{Agent, Focused, Keys, NotEnded, Seat, Start, Started, Surface, Target, Terminal};
 
 fn dir() -> Option<PathBuf> {
     std::env::var_os("ULTIRA_SANDBOX").filter(|_| cfg!(feature = "screenshot")).map(PathBuf::from)
@@ -87,6 +87,72 @@ pub(crate) fn end_agent(sources: &ultira_agents::Agents, agent: &Agent) -> Resul
     if let Some(sessions) = dirs::home_dir().map(|h| h.join(".claude/sessions")).filter(|s| s.starts_with(&dir)) {
         let _ = std::fs::remove_file(sessions.join(format!("{pid}.json")));
     }
+    Ok(())
+}
+
+/// The terminal tab a CLI agent runs in. A sandbox's sessions run in none: there they sit in
+/// `terminal` (Settings' choice) on a made-up TTY.
+pub(crate) fn agent_seat(agent: &Agent, terminal: Terminal) -> Result<Seat, String> {
+    if active() && agent.surface == Surface::Cli {
+        let pid = agent.pid.ok_or("The session has ended")?;
+        return Ok(Seat { terminal, tty: format!("/dev/ttys{:03}", pid % 1000) });
+    }
+    ultira_agents::seat(agent)
+}
+
+/// Types into an agent's tab; in a sandbox, records what would be typed where (the stand-in
+/// Claude Code in `mock.py` reads it there and answers).
+pub(crate) fn type_into_agent(agent: &Agent, seat: &Seat, keys: &Keys) -> Result<(), String> {
+    let what = match keys {
+        Keys::Reply(text) => format!("types “{text}”, then Return"),
+        Keys::Interrupt => "presses Esc".into(),
+    };
+    if intercept("terminal-input", &format!("{} · session {} · {what}", seat.label(), agent.session_id)) {
+        return Ok(());
+    }
+    ultira_agents::send(seat, keys)
+}
+
+/// Ends a terminal session; in a sandbox, records which (the mock ends it).
+pub(crate) fn stop_agent(agent: &Agent) -> Result<(), String> {
+    let pid = agent.pid.map_or("ended".to_string(), |p| format!("pid {p}"));
+    if intercept("agent-stop", &format!("{} · session {} ({pid})", agent.title(), agent.session_id)) {
+        return Ok(());
+    }
+    ultira_agents::stop(agent)
+}
+
+/// Replaces Claude Code's user settings file with `text`; in a sandbox only the sandbox's own
+/// copy, with what changed in the log.
+pub(crate) fn write_claude_settings(path: &Path, text: &str, what: &str) -> Result<(), String> {
+    // A file linked from elsewhere (dotfiles) changes where it lives: renaming onto the link
+    // would put a copy in its place.
+    let path = if path.is_symlink() { std::fs::canonicalize(path).map_err(|e| e.to_string())? } else { path.to_path_buf() };
+    if let Some(dir) = dir() {
+        intercept("claude-settings", &format!("{what} in {}", path.display()));
+        // Never the real home's.
+        if !path.starts_with(&dir) {
+            return Ok(());
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("json.ultira-tmp");
+    std::fs::write(&tmp, text).and_then(|()| keep_permissions(&path, &tmp)).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())
+}
+
+/// Gives the new copy the old file's permissions; a new settings file is private to you, as
+/// Claude Code makes it.
+#[cfg(unix)]
+fn keep_permissions(old: &Path, new: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let permissions = std::fs::metadata(old).map(|m| m.permissions()).unwrap_or_else(|_| std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(new, permissions)
+}
+
+#[cfg(not(unix))]
+fn keep_permissions(_old: &Path, _new: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -171,4 +237,21 @@ fn fake_session(start: &Start, target: Target) -> Result<(), String> {
         "uuid": format!("sbx-{now}-0"), "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
     std::fs::write(transcripts.join(format!("{session}.jsonl")), format!("{line}\n")).map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn a_linked_settings_file_stays_a_link() {
+        let dir = std::env::temp_dir().join(format!("ultira-settings-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("dotfiles-settings.json"), dir.join("settings.json"));
+        std::fs::write(&file, "{}\n").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        super::write_claude_settings(&link, "{\"model\": \"opus\"}\n", "test").unwrap();
+        let (linked, written) = (link.is_symlink(), std::fs::read_to_string(&file).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(linked);
+        assert_eq!(written, "{\"model\": \"opus\"}\n");
+    }
 }

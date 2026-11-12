@@ -360,6 +360,8 @@ impl Hub {
             }
         } else if self.confirm_remove.is_some() {
             self.confirm_remove = None;
+        } else if self.answering.composing() {
+            self.close_composer(cx);
         } else if let Some(input) = typed_in {
             self.clear_search(&input, window, cx);
         } else if !self.focus.is_focused(window) {

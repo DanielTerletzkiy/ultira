@@ -1,6 +1,7 @@
 mod adf_view;
 mod agent_dialog;
 mod agents;
+mod answer;
 mod avatars;
 mod branches;
 mod branch_dialog;
@@ -13,6 +14,7 @@ mod details;
 mod dialog;
 mod doc_links;
 mod gitwatch;
+mod hook_setup;
 mod mcp;
 mod modal;
 mod home;
@@ -71,6 +73,11 @@ fn main() {
             eprintln!("ultira mcp: {err}");
             std::process::exit(1);
         }
+        return;
+    }
+    // `ultira hook`: Claude Code's PermissionRequest hook, asking the running app.
+    if std::env::args().nth(1).as_deref() == Some("hook") {
+        ultira_mcp::hook::run(ultira_mcp::socket_path());
         return;
     }
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
