@@ -95,6 +95,11 @@ impl Hub {
                     None => {
                         this.jira_answered();
                         this.hidden_spaces = hidden;
+                        // Jira didn't answer when it connected (a refresh found it back): who you
+                        // are is still missing, and the footer and Settings still say "Connecting…".
+                        if this.me.is_none() {
+                            this.identify(false, cx);
+                        }
                     }
                 }
                 match (&result, assigned) {
