@@ -13,10 +13,10 @@ use ultira_forge::Provider;
 use std::path::{Path, PathBuf};
 
 use crate::hub::Hub;
+use crate::jira_status::Trouble;
 use crate::projects::short_home;
 use crate::scan;
 use crate::shell::{page_body, page_header};
-use crate::pulls::status_line;
 use crate::theme::{AMBER, BORDER, GREEN, RED, TEXT, TEXT_FAINT, c};
 use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
@@ -118,6 +118,8 @@ pub struct SettingsForm {
     pub(crate) error: Option<(Field, SharedString)>,
     /// A provider whose typed login is being checked before it is saved.
     checking: Option<Provider>,
+    /// The typed Jira login is being checked before it replaces the saved one.
+    checking_jira: bool,
 }
 
 fn input(window: &mut Window, cx: &mut App, placeholder: &str, value: Option<String>, masked: bool) -> Entity<InputState> {
@@ -150,6 +152,7 @@ impl SettingsForm {
             hide: input(window, cx, "A folder to leave out, like ~/Projects/archive", None, false),
             error: None,
             checking: None,
+            checking_jira: false,
         }
     }
 
@@ -193,15 +196,43 @@ impl Hub {
             };
             return self.field_error(Field::Token, missing, cx);
         };
-        if let Err(err) = ultira_atlassian::store_token(&config, &token) {
-            return self.field_error(Field::Token, format!("Couldn't keep the token in the keychain: {err:#}"), cx);
-        }
-        self.settings.token.update(cx, |input, cx| input.set_value("", window, cx));
-        self.config.jira = Some(config.clone());
-        self.save_config();
-        self.issues.clear();
-        self.assigned.clear();
-        self.connect(&config, &token, true, cx);
+        // Checked before anything is replaced: a login Jira turns down (or that can't be checked)
+        // leaves the working one in place, and the typed token in its field to correct.
+        self.settings.checking_jira = true;
+        let busy = "Connecting Jira…";
+        self.set_message(busy);
+        let probe = {
+            let (config, token) = (config.clone(), token.clone());
+            move || ultira_atlassian::Jira::new(&config, &token).myself()
+        };
+        self.background_in(window, cx, probe, move |this, result, window, cx| {
+            this.settings.checking_jira = false;
+            this.settle_message(busy);
+            if let Err(err) = result {
+                // Like Bitbucket's: only a saved login that works is worth pointing to.
+                let works = this.me.is_some() && !this.jira_trouble.as_ref().is_some_and(|t| t.trouble.needs_you());
+                let kept = if works { " The saved login stays in use." } else { "" };
+                let why = format!("{err:#}");
+                let text = match Trouble::of(&err) {
+                    Trouble::Rejected => format!("Jira didn't accept this email and API token (401).{kept}"),
+                    _ => format!("Couldn't check this login: {}.{kept}", why.trim_end_matches('.')),
+                };
+                return this.field_error(Field::Token, text, cx);
+            }
+            if let Err(err) = ultira_atlassian::store_token(&config, &token) {
+                return this.field_error(Field::Token, format!("Couldn't keep the token in the keychain: {err:#}"), cx);
+            }
+            this.settings.token.update(cx, |input, cx| input.set_value("", window, cx));
+            // Another account's tickets aren't yours: only a new token for the same login keeps them.
+            if this.config.jira.as_ref() != Some(&config) {
+                this.issues.clear();
+                this.assigned.clear();
+                this.tickets_synced = None;
+            }
+            this.config.jira = Some(config.clone());
+            this.save_config();
+            this.connect(&config, &token, true, cx);
+        });
     }
 
     fn disconnect_jira(&mut self, cx: &mut Context<Self>) {
@@ -212,6 +243,9 @@ impl Hub {
         self.save_config();
         self.jira = None;
         self.me = None;
+        // A failure or a ticket age left behind would still show next to "Jira not connected".
+        self.jira_trouble = None;
+        self.tickets_synced = None;
         self.issues.clear();
         self.assigned.clear();
         self.issue = None;
@@ -507,16 +541,18 @@ impl Hub {
     /// not set up. Other sections have no state to show.
     pub(crate) fn section_hex(&self, section: SettingsSection) -> Option<u32> {
         let forge = |p: Provider| match self.forge_status.iter().find(|s| s.provider == p) {
+            Some(s) if s.ok && self.provider_trouble(p).is_some() => AMBER,
             Some(s) if s.ok => GREEN,
             Some(_) => RED,
             None => TEXT_FAINT,
         };
         Some(match section {
-            SettingsSection::Jira => match (&self.jira, &self.me, &self.jira_error) {
-                (Some(_), Some(_), _) => GREEN,
-                (Some(_), None, Some(_)) => RED,
-                (Some(_), None, None) => AMBER,
-                (None, ..) => TEXT_FAINT,
+            SettingsSection::Jira => match (&self.jira, &self.jira_trouble) {
+                (Some(_), Some(t)) if t.trouble.needs_you() => RED,
+                (Some(_), Some(_)) => AMBER,
+                (Some(_), None) if self.me.is_some() => GREEN,
+                (Some(_), None) => AMBER,
+                (None, _) => TEXT_FAINT,
             },
             SettingsSection::BitbucketCloud => forge(Provider::BitbucketCloud),
             SettingsSection::BitbucketServer => forge(Provider::BitbucketServer),
@@ -668,9 +704,9 @@ impl Hub {
     pub(crate) fn render_settings_page(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section;
         let field = |label: &'static str, input: &Entity<InputState>, which: Field| v_flex().gap_2().child(ui::label(label)).child(Input::new(input)).children(self.settings.error_at(which));
-        let checking = self.settings.checking;
+        let (checking, checking_jira) = (self.settings.checking, self.settings.checking_jira);
         let save_row = |provider: Option<Provider>, connected: bool, status: AnyElement| {
-            let busy = provider.is_some() && provider == checking;
+            let busy = if provider.is_some() { provider == checking } else { checking_jira };
             h_flex()
                 .gap_3()
                 .pt_2()
@@ -700,11 +736,15 @@ impl Hub {
             SettingsSection::Jira => {
                 // Names the site it applies to: what the form shows may not be saved yet.
                 let site = self.config.jira.as_ref().map(|j| j.site.trim_start_matches("https://").to_string()).unwrap_or_default();
-                let (hex, text) = match (&self.jira, &self.me, &self.jira_error) {
-                    (Some(_), Some(me), _) => (GREEN, format!("Connected to {site} as {}", me.name)),
-                    (Some(_), None, Some(err)) => (RED, err.to_string()),
-                    (Some(_), None, None) => (AMBER, format!("Connecting to {site}…")),
-                    (None, ..) => (TEXT_FAINT, "Not connected".to_string()),
+                let who = self.me.as_ref().map(|me| format!(" as {}", me.name)).unwrap_or_default();
+                let (hex, text) = match (&self.jira, &self.jira_trouble) {
+                    (Some(_), Some(t)) if t.trouble == Trouble::Rejected => (RED, "Jira rejected the saved token (401): paste a new one".to_string()),
+                    (Some(_), Some(t)) if t.trouble == Trouble::Forbidden => (RED, "Jira refused access (403): log in to Jira in a browser once".to_string()),
+                    // Still the login in use: it just can't be used right now.
+                    (Some(_), Some(_)) => (AMBER, format!("{} ({site}{who})", self.jira_note().unwrap_or_default())),
+                    (Some(_), None) if self.me.is_some() => (GREEN, format!("Connected to {site}{who}")),
+                    (Some(_), None) => (AMBER, format!("Connecting to {site}…")),
+                    (None, _) => (TEXT_FAINT, "Not connected".to_string()),
                 };
                 v_flex()
                     .gap_5()
@@ -739,7 +779,7 @@ impl Hub {
                 .child(save_row(
                     Some(Provider::BitbucketCloud),
                     self.config.bitbucket_cloud_login.is_some(),
-                    status_line(self.forge_status.iter().find(|s| s.provider == Provider::BitbucketCloud)).into_any_element(),
+                    self.forge_status_line(Provider::BitbucketCloud),
                 )),
             SettingsSection::BitbucketServer => {
                 let detected = self.detected_server().filter(|d| Some(d) != self.config.bitbucket_server_url.as_ref());
@@ -771,7 +811,7 @@ impl Hub {
                     .child(save_row(
                         Some(Provider::BitbucketServer),
                         self.config.bitbucket_server_url.is_some(),
-                        status_line(self.forge_status.iter().find(|s| s.provider == Provider::BitbucketServer)).into_any_element(),
+                        self.forge_status_line(Provider::BitbucketServer),
                     ))
             }
             SettingsSection::GitHub => v_flex()
@@ -804,7 +844,7 @@ impl Hub {
                 .child(save_row(
                     Some(Provider::GitHub),
                     load_secret(secret::GITHUB).is_some() || self.config.github_use_gh,
-                    status_line(self.forge_status.iter().find(|s| s.provider == Provider::GitHub)).into_any_element(),
+                    self.forge_status_line(Provider::GitHub),
                 )),
             SettingsSection::Projects => self.render_projects_settings(cx),
             SettingsSection::Updates => self.render_updates(cx),
@@ -847,9 +887,10 @@ fn field_error(text: SharedString) -> Div {
     h_flex().gap_2().items_start().text_size(px(13.)).text_color(c(RED)).child(Icon::new(IconName::CircleX).xsmall().mt(px(2.))).child(div().flex_1().min_w_0().child(text))
 }
 
-/// A connection status: coloured dot and text.
+/// A connection status: coloured dot and text. Wraps: with a long site it's wider than the space
+/// beside the buttons.
 fn status_dot(hex: u32, text: String) -> Div {
-    h_flex().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.)).child(text)
+    h_flex().min_w_0().items_start().gap_2().text_size(px(14.)).text_color(c(hex)).child(ui::dot(hex, 8.).mt(px(6.))).child(div().min_w_0().child(text))
 }
 
 /// Choices for hiding quiet Jira spaces, in days (0: only archived spaces).

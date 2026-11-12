@@ -8,7 +8,8 @@ Serves on 127.0.0.1 only:
   /bitbucket/2.0/...     Bitbucket Cloud REST 2.0
   /github/...            GitHub REST
   /bitbucket-server/...  404 (Acme has no Bitbucket Data Center)
-  /__control/...         state, ratelimit?on=1|0|auto, event?name=…, events, log?n=…  (no auth)
+  /__control/...         state, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|off, event?name=…,
+                         events, log?n=…  (no auth)
 
 Starts from SBX/world.json (or SBX/state.json from an earlier run of the same world) and keeps all
 changes in memory, flushed to SBX/state.json. Writes SBX/mock.json ({port, pid, url}) once
@@ -607,7 +608,25 @@ class Mock:
         return None, None
 
     # ============================================================================================ Jira
+    def jira_outage(self):
+        """What `/__control/jira?fail=` makes every Jira request answer, like Jira Cloud does."""
+        fail = self.state.get("jira_fail")
+        if fail == 401:  # the saved token was revoked or expired
+            return ApiError(401, {"errorMessages": ["Client must be authenticated to access this resource."], "errors": {}},
+                            {"WWW-Authenticate": 'OAuth realm="https%3A%2F%2Facme.atlassian.net"', "X-Seraph-LoginReason": "AUTHENTICATED_FAILED"})
+        if fail == 403:  # too many failed logins: Atlassian wants a captcha in the browser first
+            return ApiError(403, {"errorMessages": ["CAPTCHA_CHALLENGE: log in to Jira in a browser to continue."], "errors": {}},
+                            {"X-Seraph-LoginReason": "AUTHENTICATION_DENIED", "X-Authentication-Denied-Reason": "CAPTCHA_CHALLENGE; login-url=https://acme.atlassian.net/login.jsp"})
+        if fail == 429:
+            return ApiError(429, {"errorMessages": ["Rate limit exceeded."], "errors": {}}, {"Retry-After": "120", "X-RateLimit-NearLimit": "true"})
+        if fail == 503:
+            return ApiError(503, {"errorMessages": ["Service Unavailable"], "errors": {}})
+        return None
+
     def jira(self, method, path, query, body, headers):
+        outage = self.jira_outage()
+        if outage:
+            raise outage
         user, secret = self.credentials(headers)
         if not secret or secret.strip() == "wrong":
             raise ApiError(401, {"errorMessages": ["Client must be authenticated to access this resource."], "errors": {}},
@@ -2028,6 +2047,15 @@ class Mock:
                 self.touch()
                 self.log_line("CONTROL", f"ratelimit manual={self.state['ratelimit']['manual']}")
                 return 200, {"ok": True, "ratelimited": self.rate_limited(), "ratelimit": self.state["ratelimit"]}, {}
+        if path == "/jira":
+            fail = (q("fail", "") or "").lower()
+            if fail not in ("401", "403", "429", "503", "off"):
+                raise ApiError(400, {"ok": False, "error": "jira?fail=401|403|429|503|off"})
+            with self.lock:
+                self.state["jira_fail"] = None if fail == "off" else int(fail)
+                self.touch()
+                self.log_line("CONTROL", f"jira fail={self.state['jira_fail']}")
+                return 200, {"ok": True, "jira_fail": self.state["jira_fail"]}, {}
         if path == "/event":
             name = q("name", "")
             event = next((e for e in self.events() if e["name"] == name), None)
@@ -2042,7 +2070,7 @@ class Mock:
             except OSError:
                 lines = []
             return 200, {"lines": lines}, {}
-        raise ApiError(404, {"ok": False, "error": "control endpoints: state, events, ratelimit?on=1|0|auto, event?name=…, log?n=…"})
+        raise ApiError(404, {"ok": False, "error": "control endpoints: state, events, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|off, event?name=…, log?n=…"})
 
     def timeline_view(self):
         elapsed = time.time() - self.state["origin"]

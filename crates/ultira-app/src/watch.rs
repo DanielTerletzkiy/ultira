@@ -108,6 +108,15 @@ impl Snapshot {
         let assigned = assigned.iter().map(|i| (i.key.clone(), TicketSnapshot { summary: i.summary.clone(), updated: parse_time(&i.updated) })).collect();
         Snapshot { taken, assigned, prs }
     }
+
+    /// For a check Jira didn't answer: the tickets stay `last`'s, and so does the time they're new
+    /// since, so only PR changes are news now and a ticket handed to you meanwhile still is once
+    /// Jira answers.
+    pub fn keep_tickets_of(mut self, last: &Snapshot) -> Self {
+        self.assigned.clone_from(&last.assigned);
+        self.taken = last.taken;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -493,6 +502,17 @@ mod tests {
         now.approvers.insert("Alex".into());
         now.build = Some(BuildState::Failed);
         assert!(diff(&snap(t(3), vec![before_pr], &[]), &snap(t(0), vec![now], &[])).is_empty());
+    }
+
+    #[test]
+    fn checks_without_jira_report_prs_and_keep_tickets_for_later() {
+        let before = snap(t(90), vec![pr(1)], &[("ABC-1", 600)]);
+        // Jira didn't answer (no tickets came back); a PR got a comment.
+        let outage = snap(t(20), vec![pr(2)], &[]).keep_tickets_of(&before);
+        assert!(matches!(diff(&before, &outage)[..], [Event::Comments { new: 1, .. }]));
+        // Jira answers again: ABC-2, handed over 40 min ago during the outage, is still news.
+        let events = diff(&outage, &snap(t(0), vec![pr(2)], &[("ABC-1", 600), ("ABC-2", 40)]));
+        assert!(matches!(&events[..], [Event::Assigned { key, .. }] if key == "ABC-2"));
     }
 
     #[test]

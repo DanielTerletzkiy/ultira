@@ -31,12 +31,18 @@ impl Hub {
     pub(crate) fn connect(&mut self, config: &JiraConfig, token: &str, announce: bool, cx: &mut Context<Self>) {
         let jira = Arc::new(Jira::new(config, token));
         jira.set_dormant_days(self.config.dormant_days);
-        self.jira = Some(jira.clone());
+        self.jira = Some(jira);
         self.me = None;
         self.mentions_known = false;
-        self.jira_error = None;
+        self.jira_trouble = None;
+        self.identify(announce, cx);
+    }
+
+    /// Asks Jira who you are (again, when it didn't answer at the start), then loads the tickets.
+    pub(crate) fn identify(&mut self, announce: bool, cx: &mut Context<Self>) {
+        let Some(jira) = self.jira.clone() else { return };
         let context_key = self.config.context_issue.clone();
-        let site = config.site.trim_start_matches("https://").to_string();
+        let site = self.config.jira.as_ref().map(|j| j.site.trim_start_matches("https://").to_string()).unwrap_or_default();
         self.background(
             cx,
             move || {
@@ -60,8 +66,8 @@ impl Hub {
                     }
                     this.load_issues(cx);
                 }
-                // The footer and Settings show it for as long as it lasts.
-                Err(err) => this.jira_error = Some(format!("{err:#}").into()),
+                // Home, the sidebar, Tickets and Settings show it for as long as it lasts.
+                Err(err) => this.jira_failed(&err),
             },
         );
     }
@@ -73,12 +79,23 @@ impl Hub {
         self.background(
             cx,
             move || {
-                let assigned = (query != IssueQuery::Assigned).then(|| jira.search(IssueQuery::Assigned.jql(), 50));
-                (jira.search(query.jql(), 50), assigned, jira.hidden_spaces())
+                let result = jira.search(query.jql(), 50);
+                // After a failure the rest would only fail too: with a rejected token, each one
+                // more failed login towards Atlassian's captcha.
+                let answered = result.is_ok();
+                let assigned = (answered && query != IssueQuery::Assigned).then(|| jira.search(IssueQuery::Assigned.jql(), 50));
+                (result, assigned, if answered { jira.hidden_spaces() } else { Vec::new() })
             },
             move |this, (result, assigned, hidden), cx| {
                 this.issues_loading = false;
-                this.hidden_spaces = hidden;
+                // A failure keeps the lists as they were, so they show the last answer, marked stale.
+                match result.as_ref().err().or(assigned.as_ref().and_then(|a| a.as_ref().err())) {
+                    Some(err) => this.jira_failed(err),
+                    None => {
+                        this.jira_answered();
+                        this.hidden_spaces = hidden;
+                    }
+                }
                 match (&result, assigned) {
                     (_, Some(Ok(assigned))) => this.assigned = assigned,
                     (Ok(issues), None) => this.assigned = issues.clone(),
@@ -87,18 +104,14 @@ impl Hub {
                 if this.query != query {
                     return;
                 }
-                match result {
-                    Ok(issues) => {
-                        this.issues = issues;
-                        this.jira_error = None;
-                        this.fetch_avatars(cx);
-                        if this.selected_issue.is_none()
-                            && let Some(first) = this.issues.first().map(|i| i.key.clone())
-                        {
-                            this.select_issue(first, cx);
-                        }
+                if let Ok(issues) = result {
+                    this.issues = issues;
+                    this.fetch_avatars(cx);
+                    if this.selected_issue.is_none()
+                        && let Some(first) = this.issues.first().map(|i| i.key.clone())
+                    {
+                        this.select_issue(first, cx);
                     }
-                    Err(err) => this.jira_error = Some(format!("{err:#}").into()),
                 }
             },
         );
@@ -329,12 +342,19 @@ impl Hub {
             .child(ui::refresh_button("refresh-tickets", self.issues_loading).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.load_issues(cx))));
 
         let stat_caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
+        // Jira didn't answer and nothing is left from before: "—", never a 0.
+        let note = self.jira_note();
+        let stat = |n: usize| if note.is_some() && self.issues.is_empty() { "—".to_string() } else { n.to_string() };
+        let first_caption = match &note {
+            Some(note) => stat_caption(note.clone()).text_color(c(AMBER)),
+            None => stat_caption(format!("of {} in this view", self.issues.len())),
+        };
         let stats = h_flex()
             .flex_shrink_0()
             .gap_4()
-            .child(ui::stat_card(IconName::CircleDot, "In progress", doing.to_string(), stat_caption(format!("of {} in this view", self.issues.len()))))
-            .child(ui::stat_card(IconName::ListTodo, "To do", todo.to_string(), stat_caption(if done > 0 { format!("{done} done") } else { "not started".into() })))
-            .child(ui::stat_card(IconName::ChevronsUp, "Urgent", urgent.to_string(), stat_caption("high or highest priority".into())));
+            .child(ui::stat_card(IconName::CircleDot, "In progress", stat(doing), first_caption))
+            .child(ui::stat_card(IconName::ListTodo, "To do", stat(todo), stat_caption(if done > 0 { format!("{done} done") } else { "not started".into() })))
+            .child(ui::stat_card(IconName::ChevronsUp, "Urgent", stat(urgent), stat_caption("high or highest priority".into())));
 
         let jira_order = if self.query == IssueQuery::Recent { "Last viewed" } else { "Updated" };
         let sort = |id: &'static str, label: &'static str, value: TicketSort| {
@@ -343,11 +363,19 @@ impl Hub {
         let table = ui::card()
             .flex_shrink_0()
             .child(
-                ui::card_header(self.query.label(), if shown == self.issues.len() { ui::count(shown, "ticket") } else { format!("{shown} of {}", ui::count(self.issues.len(), "ticket")) })
+                ui::card_header(self.query.label(), {
+                    let count = if shown == self.issues.len() { ui::count(shown, "ticket") } else { format!("{shown} of {}", ui::count(self.issues.len(), "ticket")) };
+                    match self.tickets_age() {
+                        _ if self.issues.is_empty() && note.is_some() => String::new(),
+                        Some(age) => format!("{count} · as of {age}"),
+                        None => count,
+                    }
+                })
                     .when(self.issues_loading, |el| el.child(ui::faint("Loading…")))
                     .child(ui::faint("Sort"))
                     .child(ui::segmented().child(sort("sort-jira", jira_order, TicketSort::Jira)).child(sort("sort-priority", "Priority", TicketSort::Priority))),
             )
+            .children(self.render_jira_trouble("tickets-fix-jira", !self.issues.is_empty(), cx))
             .child(
                 h_flex()
                     .px_5()
@@ -359,7 +387,6 @@ impl Hub {
                     .when(self.query != IssueQuery::Assigned, |el| el.child(ui::th("Assignee").w(px(170.))))
                     .child(ui::th("Updated").w(px(80.)).text_right()),
             )
-            .when_some(self.jira_error.clone(), |el, err| el.child(div().px_5().pb_3().text_size(px(13.)).text_color(c(RED)).child(err)))
             .when_some(direct_key, |el, key| {
                 el.child(
                     ui::table_row("load-key", false)
@@ -369,7 +396,9 @@ impl Hub {
                 )
             })
             .when(shown == 0 && !self.issues_loading, |el| {
-                el.child(if query_text.is_empty() {
+                el.child(if note.is_some() && self.issues.is_empty() {
+                    ui::empty(IconName::Ticket, "No answer from Jira", "The tickets of this view show up once Jira answers.")
+                } else if query_text.is_empty() {
                     ui::empty(IconName::Ticket, "Nothing here", "No tickets match this view.")
                 } else {
                     ui::no_matches(format!("No ticket in {} matches “{}”.", self.query.label().to_lowercase(), self.ticket_search.read(cx).value().trim()), self.clear_search_button("tickets-clear-search", cx))

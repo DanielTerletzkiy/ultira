@@ -164,6 +164,7 @@ impl Hub {
         if crate::pulls::demo_mode() {
             return;
         }
+        self.plan_next_check();
         cx.spawn(async move |this, cx| {
             let mut waited = Duration::ZERO;
             loop {
@@ -185,13 +186,23 @@ impl Hub {
 
     /// One scheduled refresh: light every interval, full every few minutes.
     fn tick(&mut self, cx: &mut Context<Self>) {
+        self.plan_next_check();
         let full = self.last_full.is_none_or(|at| at.elapsed() >= FULL_EVERY);
         // A light check reuses the last full scan's Bitbucket Cloud review requests; after that
         // scan failed there is nothing to reuse (it would read as "none waiting"), so scan them
         // again. Other providers are asked on every check anyway.
         let rescan = full || self.reviewing.failed.contains(&ultira_forge::Provider::BitbucketCloud);
         self.check_for_changes(rescan, cx);
-        self.refresh_open_ticket(full, cx);
+        // A resting Jira isn't asked about the open ticket either (see `jira_resting`).
+        if !self.jira_resting() {
+            self.refresh_open_ticket(full, cx);
+        }
+    }
+
+    /// Notes when the next scheduled check runs, for "retrying at 14:32".
+    fn plan_next_check(&mut self) {
+        // Checked: a hand-edited interval can be too large for an `Instant`.
+        self.next_check = std::time::Instant::now().checked_add(Duration::from_secs(self.config.refresh_secs.max(30)));
     }
 
     /// Re-reads the open ticket now (after an agent commented or moved it).
@@ -230,7 +241,7 @@ impl Hub {
     /// Refreshes assigned tickets and PRs, then notifies about differences to the last check.
     /// Light checks reuse PR details that can't have changed and skip the per-repo review scan.
     pub(crate) fn check_for_changes(&mut self, full: bool, cx: &mut Context<Self>) {
-        let jira = self.jira.clone();
+        let jira = self.jira.clone().filter(|_| !self.jira_resting());
         let forges = self.forges.clone();
         let repos = self.repos(None);
         let previous: Vec<ultira_forge::PullRequest> = self.mine.pull_requests.iter().chain(&self.reviewing.pull_requests).cloned().collect();
@@ -247,7 +258,7 @@ impl Hub {
             cx,
             move || {
                 // Unfiltered: a ticket handed to you in a quiet space is still news.
-                let assigned = jira.as_ref().and_then(|j| j.search_all(IssueQuery::Assigned.jql(), 100).ok());
+                let assigned = jira.as_ref().map(|j| j.search_all(IssueQuery::Assigned.jql(), 100));
                 let mentions = jira.as_ref().zip(mentions_of).and_then(|(j, me)| j.mentions(&me, MENTION_DAYS).ok());
                 let mut mine = forges.find(&Query::Mine, &repos);
                 let mut reviewing = forges.find_with(&Query::Reviewing, &repos, full);
@@ -275,12 +286,17 @@ impl Hub {
                 (assigned, mentions, mine, reviewing, me)
             },
             move |this, (assigned, mentions, mut mine, mut reviewing, mut me), cx| {
-                // A failed lookup must not look like "everything disappeared" next time.
-                let assigned = match assigned {
-                    Some(list) => list,
-                    None if this.jira.is_some() => return,
-                    None => Vec::new(),
+                // Jira failed (or rests): the PR lists still update below, and only they are
+                // compared, never a ticket list that only looks empty.
+                let jira_answered = match &assigned {
+                    Some(Ok(_)) => true,
+                    Some(Err(err)) => {
+                        this.jira_failed(err);
+                        false
+                    }
+                    None => this.jira.is_none(),
                 };
+                let assigned = assigned.and_then(Result::ok).unwrap_or_default();
                 // A provider that failed would make its PRs look gone and later "new" again: keep
                 // comparing against the last complete picture until every provider answers.
                 let complete = mine.errors.is_empty() && reviewing.errors.is_empty();
@@ -320,16 +336,27 @@ impl Hub {
                 this.mark_synced(full);
                 this.recheck_logins(cx);
                 this.fetch_avatars(cx);
-                if this.jira.is_some() {
-                    this.load_issues(cx);
+                if this.jira.is_some() && jira_answered {
+                    // Jira didn't answer when it connected: who you are is still missing.
+                    if this.me.is_none() {
+                        this.identify(false, cx);
+                    } else {
+                        this.load_issues(cx);
+                    }
                 }
                 if !complete && this.watch.is_some() {
                     return;
                 }
+                let snapshot = if jira_answered {
+                    snapshot
+                } else {
+                    let Some(previous) = &this.watch else { return };
+                    snapshot.keep_tickets_of(previous)
+                };
                 if let Some(previous) = this.watch.replace(snapshot.clone()) {
                     // Record even with notifications off, so turning them on doesn't replay history.
-                    let events = this.notified.take_new(watch::diff(&previous, &snapshot), snapshot.taken);
-                    this.activity.add(events.iter().map(|e| entry(e, snapshot.taken)).collect());
+                    let events = this.notified.take_new(watch::diff(&previous, &snapshot), now);
+                    this.activity.add(events.iter().map(|e| entry(e, now)).collect());
                     if this.config.notifications {
                         this.notify_events(events, cx);
                     }

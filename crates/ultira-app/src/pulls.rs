@@ -527,7 +527,9 @@ impl Hub {
         if demo_mode() {
             return;
         }
-        let jira = self.jira.clone();
+        // A resting Jira's development panel could only fail: each of its requests one more failed
+        // login (see `jira_resting`). Refreshing the tickets is what finds out it answers again.
+        let jira = self.jira.clone().filter(|_| !self.jira_resting());
         if self.forges.is_empty() && jira.is_none() {
             self.prs_looking.remove(&key);
             self.ticket_prs.insert(key, Found::default());
@@ -1381,11 +1383,48 @@ impl Hub {
         self.overview_loading || !self.prs_looking.is_empty()
     }
 
-    /// "Bitbucket ✓ · GitHub ✓" style connection summary.
+    /// "Connected: GitHub · Bitbucket rate limited · retrying at 14:32": a provider that doesn't
+    /// answer is still connected (it's kept), but never reads as fine.
     pub(crate) fn provider_summary(&self) -> String {
-        // A provider that didn't answer is still connected (it's kept); its lists say what's missing.
-        let connected: Vec<&str> = self.forge_status.iter().filter(|s| self.forges.supports(s.provider)).map(|s| s.provider.label()).collect();
-        if connected.is_empty() { "No provider connected yet".into() } else { format!("Connected: {}", connected.join(", ")) }
+        let connected: Vec<Provider> = self.forge_status.iter().filter(|s| self.forges.supports(s.provider)).map(|s| s.provider).collect();
+        if connected.is_empty() {
+            return "No provider connected yet".into();
+        }
+        let (failing, fine): (Vec<Provider>, Vec<Provider>) = connected.into_iter().partition(|p| self.provider_trouble(*p).is_some());
+        let mut parts: Vec<String> = Vec::new();
+        if !fine.is_empty() {
+            parts.push(format!("Connected: {}", fine.iter().map(|p| p.label()).collect::<Vec<_>>().join(", ")));
+        }
+        parts.extend(failing.into_iter().map(|p| format!("{} {}", p.label(), self.provider_trouble(p).unwrap_or_default())));
+        parts.join(" · ")
+    }
+
+    /// "rate limited · retrying at 14:32" while a connected provider's lists don't answer.
+    pub(crate) fn provider_trouble(&self, provider: Provider) -> Option<String> {
+        let error = [&self.reviewing, &self.mine].into_iter().find_map(|found| found.failed.iter().zip(&found.errors).find(|(p, _)| **p == provider).map(|(_, e)| e))?;
+        let retry = self.next_check.map_or("retrying".into(), ui::retry_note);
+        Some(if error.contains("(429)") { format!("rate limited · {retry}") } else { format!("unavailable · {retry}") })
+    }
+
+    /// A provider's Settings status: its login, unless its lists don't answer right now.
+    pub(crate) fn forge_status_line(&self, provider: Provider) -> AnyElement {
+        let status = self.forge_status.iter().find(|s| s.provider == provider);
+        match (status, self.provider_trouble(provider)) {
+            (Some(s), Some(trouble)) if s.ok => {
+                let text = format!("{} {trouble} ({})", provider.label(), s.message.replacen("Connected", "connected", 1));
+                // Wraps: with a server's long host it's wider than the space beside the buttons.
+                h_flex()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
+                    .text_size(px(14.))
+                    .text_color(c(theme::AMBER))
+                    .child(ui::dot(theme::AMBER, 8.).mt(px(6.)))
+                    .child(div().min_w_0().child(text))
+                    .into_any_element()
+            }
+            _ => status_line(status).into_any_element(),
+        }
     }
 }
 

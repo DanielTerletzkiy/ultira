@@ -60,6 +60,7 @@ worktree; `SBX_ROOT` overrides). Names: `a-z0-9_-`, up to 32 characters, not `bi
 | `sbx ctl NAME state\|events\|log` | The fake world's state, the timeline (with what fired when), the mock's log. |
 | `sbx ctl NAME event EVENT` | Fires a timeline event now (once). |
 | `sbx ctl NAME ratelimit on\|off\|auto` | Bitbucket answers 429 to everything (`on`), never (`off`), or as the timeline says (`auto`). |
+| `sbx ctl NAME jira 401\|403\|429\|503\|off` | Jira answers every request like a revoked token (401), a captcha lock (403), a rate limit (429, `Retry-After: 120`) or an outage (503), until `off`. |
 | `sbx env NAME` / `sbx path NAME` | The app's environment as `export` lines (to run it under a debugger), the sandbox folder. |
 
 Drive commands print the app's JSON reply; errors exit non-zero with a message (1: usage, 2: the
@@ -257,7 +258,7 @@ NAME` fires one now.
   `commits/{sha}/check-runs`, `rate_limit`.
 - **Auth**: any Basic or Bearer credentials, except the token `wrong` (401 with each service's real
   error body). **Rate limit**: Bitbucket only, 429 with `Retry-After: 60`.
-- `/__control/state`, `/events`, `/event?name=`, `/ratelimit?on=1|0|auto`, `/log?n=` (no auth).
+- `/__control/state`, `/events`, `/event?name=`, `/ratelimit?on=1|0|auto`, `/jira?fail=401|403|429|503|off`, `/log?n=` (no auth).
   Unknown paths answer 404 JSON; a crash in a handler answers 500 JSON and is logged, the server
   keeps going.
 

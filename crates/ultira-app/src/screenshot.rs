@@ -102,6 +102,7 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
     }
     hub.issues = std::iter::once(issue.summary.clone()).chain(others).collect();
     hub.assigned = hub.issues.clone();
+    hub.tickets_synced = Some(std::time::Instant::now());
     hub.selected_issue = Some(issue.summary.key.clone());
     use ultira_atlassian::StatusCategory::{Done, InProgress, ToDo};
     hub.transitions = [

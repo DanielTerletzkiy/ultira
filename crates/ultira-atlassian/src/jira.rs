@@ -423,8 +423,26 @@ fn project_key(issue_key: &str) -> &str {
     issue_key.rsplit_once('-').map_or(issue_key, |(project, _)| project)
 }
 
+/// Jira answered with an error status. Lets callers tell a rejected login (401, 403) or a rate
+/// limit (429) from an outage, and how long Jira asked them to wait.
+#[derive(Debug)]
+pub struct JiraError {
+    pub code: u16,
+    pub retry_after: Option<Duration>,
+    pub message: String,
+}
+
+impl std::fmt::Display for JiraError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for JiraError {}
+
 fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     let code = response.status().as_u16();
+    let retry_after = response.headers().get("Retry-After").and_then(|v| v.to_str().ok()?.trim().parse().ok()).map(Duration::from_secs);
     let text = response.body_mut().read_to_string().unwrap_or_default();
     if !(200..300).contains(&code) {
         let detail = serde_json::from_str::<Value>(&text)
@@ -438,12 +456,14 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
                 (!messages.is_empty()).then(|| messages.join("; "))
             })
             .unwrap_or_else(|| text.chars().take(200).collect());
-        match code {
-            401 => bail!("Jira rejected the credentials (401). Check email and API token."),
-            403 => bail!("No permission (403): {detail}"),
-            404 => bail!("Not found (404): {detail}"),
-            _ => bail!("Jira returned {code}: {detail}"),
-        }
+        let message = match code {
+            401 => "Jira rejected the credentials (401). Check email and API token.".to_string(),
+            403 => format!("No permission (403): {detail}"),
+            404 => format!("Not found (404): {detail}"),
+            429 => "Too many requests (429): Jira is rate limiting Ultira for a while".to_string(),
+            _ => format!("Jira returned {code}: {detail}"),
+        };
+        return Err(JiraError { code, retry_after, message }.into());
     }
     if text.trim().is_empty() {
         return Ok(Value::Null);
