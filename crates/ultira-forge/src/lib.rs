@@ -158,9 +158,9 @@ impl Build {
 }
 
 impl PullRequest {
-    /// Takes reviewers, tasks, build and comments from an earlier fetch of the same PR. A comment
-    /// count the list itself has is the freshest there is, so it stays: a new comment doesn't
-    /// always move the PR's update time.
+    /// Takes reviewers, tasks, build and comments from an earlier fetch of the same PR, and the
+    /// branches GitHub's search doesn't name. A comment count the list itself has is the freshest
+    /// there is, so it stays: a new comment doesn't always move the PR's update time.
     pub fn reuse_details(&mut self, earlier: &PullRequest) {
         self.reviewers = earlier.reviewers.clone();
         self.tasks = earlier.tasks;
@@ -168,6 +168,9 @@ impl PullRequest {
         self.checks = earlier.checks.clone();
         self.open_tasks = earlier.open_tasks.clone();
         self.head = self.head.take().or_else(|| earlier.head.clone());
+        self.source_branch = self.source_branch.take().or_else(|| earlier.source_branch.clone());
+        self.target_branch = self.target_branch.take().or_else(|| earlier.target_branch.clone());
+        self.from_fork |= earlier.from_fork;
         self.comments = self.comments.or(earlier.comments);
         self.details = earlier.details;
     }
@@ -788,6 +791,16 @@ mod tests {
         now.comments = None;
         now.reuse_details(&earlier);
         assert_eq!(now.comments, Some(3), "a list without a count (GitHub's search) keeps the last one");
+    }
+
+    #[test]
+    fn reused_details_keep_the_branches_a_search_leaves_out() {
+        let mut earlier = pr("https://x/1", PrState::Open, "2026-11-10");
+        (earlier.source_branch, earlier.target_branch, earlier.from_fork) = (Some("fix".into()), Some("main".into()), true);
+        let mut now = pr("https://x/1", PrState::Open, "2026-11-10");
+        now.source_branch = None;
+        now.reuse_details(&earlier);
+        assert_eq!((now.source_branch.as_deref(), now.target_branch.as_deref(), now.from_fork), (Some("fix"), Some("main"), true));
     }
 
     #[test]

@@ -187,8 +187,13 @@ impl Hub {
     pub(crate) fn act_on_pr(&mut self, pr: &PullRequest, act: Act, cx: &mut Context<Self>) {
         let id = pr.identity();
         // Two at once could reach the provider in either order.
-        if act.exclusive() && let Some(running) = self.review.busy.iter().find(|r| r.pr == id && r.exclusive) {
-            self.toast(ToastKind::Info, format!("#{} is busy: {}", pr.number, running.what), None);
+        if act.exclusive() && let Some(running) = self.review.busy.iter().find(|r| r.pr == id && r.exclusive).map(|r| r.what) {
+            let busy = format!("#{} is busy: {running}", pr.number);
+            match act.text() {
+                // What you wrote waits in the composer.
+                Some((text, kind)) => self.write_again(pr, kind, text.to_string(), busy, cx),
+                None => self.toast(ToastKind::Info, busy, None),
+            }
             cx.notify();
             return;
         }
@@ -212,7 +217,7 @@ impl Hub {
         }
         let (forges, target, pr) = (self.forges.clone(), pr.clone(), pr.clone());
         let run = act.clone();
-        let work = move || run.run(&forges, &target).map_err(|err| (failure(&err, target.provider), err.downcast_ref::<ReasonNotPosted>().is_some()));
+        let work = move || run.run(&forges, &target).map_err(|err| refusal(err, target.provider));
         self.background(cx, work, move |this, result, cx| {
             this.review.busy.retain(|r| r.ticket != ticket);
             let sent = this.review.outbox.iter().position(|(t, ..)| *t == ticket).map(|i| this.review.outbox.remove(i).2);
@@ -265,12 +270,12 @@ impl Hub {
     }
 
     /// Opens the composer again with a text that didn't post, unless you are writing something
-    /// else meanwhile: then the toast brings it back.
+    /// else meanwhile (or are about to, on another PR): then the toast brings it back.
     fn write_again(&mut self, pr: &PullRequest, kind: Compose, text: String, why: String, cx: &mut Context<Self>) {
-        if self.review.composer.as_ref().is_some_and(|open| !open.typed(cx).trim().is_empty()) {
+        if self.review.composer.as_ref().is_some_and(|open| open.pr.identity() != pr.identity() || !open.typed(cx).trim().is_empty()) {
             let kept = format!("Your {} on #{} is kept", kind.noun(), pr.number);
             let pr = pr.clone();
-            let again = ToastAction::new("Write again", move |this, cx| this.open_composer(&pr, kind.clone(), text.clone(), cx));
+            let again = ToastAction::new("Write again", move |this, cx| this.compose(&pr, kind.clone(), text.clone(), cx));
             self.toast(ToastKind::Info, kept, Some(again));
             return;
         }
@@ -320,8 +325,10 @@ impl Hub {
         pr.my_review(&self.me_names()).map(|r| r.review)
     }
 
-    fn is_mine(&self, pr: &PullRequest) -> bool {
-        self.me_names().iter().any(|m| m.eq_ignore_ascii_case(&pr.author))
+    /// You opened it: its author is you, or it is among your PRs (Bitbucket Data Center may name
+    /// you differently from Jira).
+    pub(crate) fn is_mine(&self, pr: &PullRequest) -> bool {
+        self.me_names().iter().any(|m| m.eq_ignore_ascii_case(&pr.author)) || self.mine.pull_requests.iter().any(|p| p.identity() == pr.identity())
     }
 
     /// Your verdict on the PR that can be taken back, or why there is none.
@@ -357,18 +364,18 @@ impl Hub {
     /// Opens the composer to request changes: they go with a reason.
     pub(crate) fn request_changes_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
         match self.can_request_changes(pr) {
-            Ok(()) => self.compose(pr, Compose::RequestChanges, cx),
+            Ok(()) => self.compose(pr, Compose::RequestChanges, String::new(), cx),
             Err(why) => self.toast(ToastKind::Failed, format!("Can't request changes on #{}: {why}", pr.number), None),
         }
         cx.notify();
     }
 
     pub(crate) fn comment_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
-        self.compose(pr, Compose::Comment, cx);
+        self.compose(pr, Compose::Comment, String::new(), cx);
     }
 
     pub(crate) fn reply_to(&mut self, pr: &PullRequest, comment: Comment, cx: &mut Context<Self>) {
-        self.compose(pr, Compose::Reply(comment), cx);
+        self.compose(pr, Compose::Reply(comment), String::new(), cx);
     }
 
     /// Declining can't always be undone: it asks first, saying what happens to the branch and
@@ -398,12 +405,22 @@ impl Hub {
         self.ask(ask, cx);
     }
 
+    /// Only its author takes a draft out of draft: one key mustn't publish someone else's.
+    pub(crate) fn can_mark_ready(&self, pr: &PullRequest) -> Result<(), &'static str> {
+        if pr.state != PrState::Draft {
+            Err("it isn't a draft")
+        } else if !self.is_mine(pr) {
+            Err("it isn't yours: its author marks it ready")
+        } else {
+            Ok(())
+        }
+    }
+
     /// Takes your draft out of draft, so its reviewers are asked.
     pub(crate) fn ready_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
-        if pr.state == PrState::Draft {
-            self.act_on_pr(pr, Act::Ready, cx);
-        } else {
-            self.toast(ToastKind::Failed, format!("#{} isn't a draft", pr.number), None);
+        match self.can_mark_ready(pr) {
+            Ok(()) => self.act_on_pr(pr, Act::Ready, cx),
+            Err(why) => self.toast(ToastKind::Failed, format!("Can't mark #{} ready for review: {why}", pr.number), None),
         }
         cx.notify();
     }
@@ -425,17 +442,19 @@ impl Hub {
         cx.notify();
     }
 
-    /// The composer for `kind` under the PR's preview, which opens on the PR page if needed.
-    fn compose(&mut self, pr: &PullRequest, kind: Compose, cx: &mut Context<Self>) {
+    /// The composer for `kind`, starting with `draft`, under the PR's preview, which opens on the
+    /// PR page if needed (a composer brought back from a toast shows too).
+    fn compose(&mut self, pr: &PullRequest, kind: Compose, draft: String, cx: &mut Context<Self>) {
         let id = pr.identity();
         if self.view != View::PullRequests || self.pr_preview.as_ref() != Some(&id) {
             if self.pr_tab_of(&id).is_none() {
                 self.toast(ToastKind::Failed, format!("#{} isn't in your lists: write on {}", pr.number, pr.provider.label()), None);
+                cx.notify();
                 return;
             }
             self.open_pr(&id, None, cx);
         }
-        self.open_composer(pr, kind, String::new(), cx);
+        self.open_composer(pr, kind, draft, cx);
     }
 
     /// Opens the composer on the PR for `kind`, starting with `draft`. One already open on the
@@ -464,7 +483,7 @@ impl Hub {
         }
         let (pr, kind) = (open.pr, open.kind);
         let what = format!("Discarded your {} on #{}", kind.noun(), pr.number);
-        self.toast(ToastKind::Info, what, Some(ToastAction::new("Undo", move |this, cx| this.open_composer(&pr, kind.clone(), text.clone(), cx))));
+        self.toast(ToastKind::Info, what, Some(ToastAction::new("Undo", move |this, cx| this.compose(&pr, kind.clone(), text.clone(), cx))));
     }
 
     pub(crate) fn cancel_composer(&mut self, cx: &mut Context<Self>) {
@@ -739,6 +758,15 @@ fn comment_card(author: &str, when: SharedString, file: Option<&str>, text: &str
         .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).line_clamp(3).child(text.to_string()))
 }
 
+/// [`failure`], and whether only the reason of a change request didn't post: the request
+/// stands, so its reason goes again as a comment.
+fn refusal(err: anyhow::Error, provider: Provider) -> (String, bool) {
+    match err.downcast::<ReasonNotPosted>() {
+        Ok(ReasonNotPosted(why)) => (failure(&anyhow::Error::msg(why), provider), true),
+        Err(err) => (failure(&err, provider), false),
+    }
+}
+
 /// The provider's refusal in plain words: what the token lacks, or what the provider said.
 fn failure(err: &anyhow::Error, provider: Provider) -> String {
     let text = crate::pulls::write_hint(err, provider);
@@ -753,8 +781,8 @@ fn failure(err: &anyhow::Error, provider: Provider) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Act, Compose, failure};
-    use ultira_forge::{Comment, Provider, Review};
+    use super::{Act, Compose, failure, refusal};
+    use ultira_forge::{Comment, Provider, ReasonNotPosted, Review};
 
     #[test]
     fn refusals_read_plainly() {
@@ -764,6 +792,14 @@ mod tests {
         assert!(failure(&read_only, Provider::GitHub).ends_with("it needs write access to pull requests"));
         assert!(failure(&anyhow::anyhow!("no permission (403): x"), Provider::BitbucketCloud).contains("write:pullrequest"));
         assert_eq!(failure(&anyhow::anyhow!("not found (404): gone"), Provider::BitbucketServer), "not found (404): gone");
+    }
+
+    #[test]
+    fn a_reason_that_didnt_post_is_said_once() {
+        let lost = ReasonNotPosted("HTTP 400: content.raw: This field is required.".into()).into();
+        assert_eq!(refusal(lost, Provider::BitbucketCloud), ("Bitbucket said: content.raw: This field is required.".to_string(), true));
+        let refused = anyhow::anyhow!("HTTP 409: You are attempting to modify a pull request based on out-of-date information.");
+        assert!(!refusal(refused, Provider::BitbucketServer).1, "a refusal of the request itself");
     }
 
     #[test]

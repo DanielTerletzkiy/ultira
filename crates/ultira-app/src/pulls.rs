@@ -807,7 +807,7 @@ impl Hub {
         let me = self.me_names();
         if !pr.state.is_open() {
             Err("it isn't open")
-        } else if me.iter().any(|m| m.eq_ignore_ascii_case(&pr.author)) {
+        } else if self.is_mine(pr) {
             Err("it's your own")
         } else if pr.my_review(&me).is_some_and(|r| r.review == Review::Approved) {
             Err("you approved it already")
@@ -1354,6 +1354,7 @@ impl Hub {
         let taken_back = self.can_unapprove(&pr).ok();
         let changes = self.can_request_changes(&pr).map_err(str::to_string);
         let merge = if pr.standing() == Standing::Ready { Ok(()) } else { Err(standing_note(&pr, &self.me_names()).to_lowercase()) };
+        let ready = self.can_mark_ready(&pr).map_err(str::to_string);
         let decline = if pr.state.is_open() { Ok(()) } else { Err("it isn't open".to_string()) };
         let build = pr.build_link().map(|_| ()).ok_or_else(|| "no build link".to_string());
         let open = format!("Open in {}", pr.provider.label());
@@ -1388,7 +1389,7 @@ impl Hub {
             })
             .item(item("Comment…", IconName::MessageSquarePlus, Hub::comment_pr))
             .separator()
-            .map(|menu| if pr.state == PrState::Draft { menu.item(item("Ready for review", IconName::GitPullRequestArrow, Hub::ready_pr)) } else { menu })
+            .map(|menu| if pr.state == PrState::Draft { menu.item(maybe(&ready, "Ready for review", IconName::GitPullRequestArrow, Hub::ready_pr)) } else { menu })
             .item(maybe(&merge, "Merge", IconName::GitMerge, Hub::merge_pr))
             .item(maybe(&decline, &decline_label, IconName::GitPullRequestClosed, Hub::decline_pr))
             .item(maybe(&build, "Open its build", IconName::ExternalLink, Hub::open_build))
