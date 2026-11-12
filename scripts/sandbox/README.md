@@ -60,6 +60,7 @@ worktree; `SBX_ROOT` overrides). Names: `a-z0-9_-`, up to 32 characters, not `bi
 | `sbx ctl NAME state\|events\|log` | The fake world's state, the timeline (with what fired when), the mock's log. |
 | `sbx ctl NAME event EVENT` | Fires a timeline event now (once). |
 | `sbx ctl NAME ratelimit on\|off\|auto` | Bitbucket answers 429 to everything (`on`), never (`off`), or as the timeline says (`auto`). |
+| `sbx ctl NAME ask AGENT [COMMAND…]` | A running session (world agent id like `a-pay311`, or a session id) shows a permission prompt to run COMMAND (default `npm test`), running the PermissionRequest hooks like Claude Code. |
 | `sbx env NAME` / `sbx path NAME` | The app's environment as `export` lines (to run it under a debugger), the sandbox folder. |
 
 Drive commands print the app's JSON reply; errors exit non-zero with a message (1: usage, 2: the
@@ -86,7 +87,11 @@ app/socket). The whole command may also be quoted as one argument: `sbx drive NA
 
 `actions.log` lines are `<rfc3339>\t<kind>\t<detail>`. The app writes kinds like `browser`,
 `notification`, `ide`, `agent`, `clipboard`, `terminal-focus` (a terminal agent's tab brought to
-the front), `terminal` (a terminal window opened in a folder) and `finder` (Reveal in Finder).
+the front), `terminal` (a terminal window opened in a folder), `finder` (Reveal in Finder),
+`terminal-input` (what Ultira would type into an agent's tab: `iTerm2 (ttys123) · session <id> ·
+types “…”, then Return` or `· presses Esc`), `agent-stop` (a terminal session Ultira would end) and
+`claude-settings` (Claude Code's user settings changed, e.g. Ultira's PermissionRequest hook added;
+the sandbox's own `SBX/home/.claude/settings.json` really is written).
 Two more come from the sandbox's safety nets:
 
 - `exec`: `SBX/bin` holds stand-ins for `open`, `osascript`, `pbcopy`, `gh` (always "not logged
@@ -197,14 +202,30 @@ branches whose name mentions the key, commits whose message does, PRs by title o
 | Session | Where | State at start |
 |---|---|---|
 | "PAY-311 Add jitter to webhook retry backoff" (CLI) | payments-api Claude worktree | busy; its transcript keeps moving (Working) |
-| "SHOP-142 Address review feedback on coupon validation" (desktop) | web-shop main checkout | requires_action (Needs you) |
+| "SHOP-142 Address review feedback on coupon validation" (desktop) | web-shop main checkout | waiting on a permission prompt to run `npm test -- CouponField` (Needs you; the Claude app's prompt, so Ultira can only open it) |
 | "OPS-91 Why does the nightly backup skip orders?" (CLI) | infra-ansible | busy, silent for 25 min (Stalled) |
 | "SHOP-149 Delivery estimate polish" (desktop) | merged SHOP-149 worktree | idle |
 
 Agents a tester starts from Ultira are stand-ins (the app registers an `sbx-…` session and a
 sleeping process instead of launching Claude Code). The mock plays them like a real session:
-transcript lines after 20 s, 45 s, 90 s and 150 s, then the turn ends (`idle`) after ~3.5 minutes,
-so they read Working → Idle ("Claude finished" for terminal agents) instead of going Stalled.
+transcript lines after 20 s, 45 s, 90 s and 150 s, then the turn ends (`idle`) after ~3.5 minutes
+with a question ("Shall I go ahead?"), so they read Working → Your turn instead of going Stalled.
+
+The mock is the sessions' Claude Code (2.1.x) in other ways too:
+
+- A permission prompt (the `agent-needs-input` event) sets the session to `waiting` with
+  `waitingFor: "permission prompt"`, writes the call to the transcript and runs every
+  `PermissionRequest` command hook in `SBX/home/.claude/settings.json` with the request on stdin,
+  as Claude Code does while the prompt is up. With answering from Ultira on (Settings › AI agents),
+  that is `ultira hook`, which asks the app over `SBX/mcp.sock`; Allow or Deny there answers the
+  prompt, and the agent carries on. The hooks are read each time a session asks, so turning
+  answering on applies to the sandbox's running sessions too (real ones started earlier may need a
+  restart). `sbx log NAME --mock` shows `HOOK` and `AGENT` lines.
+- What the app types into a session's tab (`terminal-input`) reaches it: a line and Return is the
+  next message (queued until the turn ends while it works, the first option of an open prompt),
+  Esc interrupts a working session (rejects an open prompt). World agents answer with their
+  `on_reply` script (PAY-311 adds a test), stand-ins go ahead with their plan. `agent-stop` ends
+  the session like the `agent-ended` event.
 
 ## Timeline
 
@@ -215,7 +236,7 @@ NAME` fires one now.
 | At | Event | What Ultira should notice |
 |---|---|---|
 | +3 min | `review-request` — Maria opens a web-shop PR for SHOP-160 (Sam, Alex reviewers); SHOP-160 → In Code Review | Review requested (on the next full check, ≤5 min) |
-| +5 min | `agent-needs-input` — the PAY-311 CLI agent asks to run `go test -race` | "Claude needs you" |
+| +5 min | `agent-needs-input` — the PAY-311 CLI agent asks permission to run `go test -race`; once answered (Ultira or nothing: the sandbox has no terminal) it ends its turn asking about a test | "Claude asks for your permission", then "Claude is waiting for your reply" |
 | +6 min | `reviews` — Maria requests changes on #87 and says why in a comment; Jonas approves #216 | Changes requested, approved, 1 new comment |
 | +7 min | `ticket-comment` — Priya comments on PAY-311, mentions Sam | ticket updated |
 | +8 min | `pr-comments` — Priya leaves 2 new comments on #216 | 2 new comments, the newest in the preview |
@@ -270,7 +291,8 @@ NAME` fires one now.
   unpushed commits, worktrees, uncommitted changes).
 - Timeline operations (`Mock.apply_op`): `pr_create`, `pr_review`, `pr_comments` (`said`: who
   writes what, now), `pr_status`, `pr_merge`, `jira_transition`, `jira_comment`, `jira_create`,
-  `ratelimit`, `agent_status`, `agent_end`.
+  `ratelimit`, `agent_status`, `agent_permission` (a prompt: `tool`, `input`, `output`, then the
+  `allowed` or `denied` script), `agent_end`.
 - `sbxlib.py`: paths, time formats, Claude Code session files and transcripts.
 
 Then `sbx new NAME --force`. Times are relative to generation: create the world right before

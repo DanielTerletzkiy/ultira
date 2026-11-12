@@ -201,6 +201,8 @@ pub struct Hub {
     pub(crate) agent_watch: Option<crate::agents::AgentWatch>,
     pub(crate) agent_tracking: crate::agents::AgentTracking,
     pub(crate) agents_page: crate::agents::AgentsPage,
+    /// Permission requests from Claude Code's hook, the reply being typed, the hook's setup.
+    pub(crate) answering: crate::answer::Answering,
     /// Worktree whose Remove button was clicked once (asks to confirm).
     pub(crate) confirm_remove: Option<crate::cleanup::Armed>,
     pub(crate) cleanup: crate::cleanup::CleanupSheet,
@@ -348,6 +350,7 @@ impl Hub {
             agent_watch: None,
             agent_tracking: Default::default(),
             agents_page: Default::default(),
+            answering: Default::default(),
             confirm_remove: None,
             cleanup: Default::default(),
             confirm: None,

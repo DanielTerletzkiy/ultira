@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve().parent
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 RESERVED = {"bin"}  # target/sbx/bin holds the app binary
 MARKER = ".sbx-sandbox"  # written by world.py first: sbx only ever deletes folders that have it
-CLAUDE_VERSION = "2.1.30"
+CLAUDE_VERSION = "2.1.267"
 
 
 def repo_root():
@@ -108,7 +108,9 @@ def transcript_path(sbx, agent):
 
 
 def transcript_line(agent, entry, at, parent=None):
-    """One JSONL line in Claude Code's transcript format. entry: (role, text) or ("tool", name, arg)."""
+    """One JSONL line in Claude Code's transcript format. entry: (role, text), ("tool", name, arg) with
+    arg the command or a path in the agent's folder, ("call", id, name, input) for a call with its
+    own id and input, or ("result", id, text, is_error) for what answered it."""
     base = {
         "parentUuid": parent, "isSidechain": False, "userType": "external", "cwd": agent["cwd"],
         "sessionId": agent["sessionId"], "version": CLAUDE_VERSION, "gitBranch": agent.get("branch") or "",
@@ -117,6 +119,15 @@ def transcript_line(agent, entry, at, parent=None):
     role = entry[0]
     if role == "user":
         base.update(type="user", message={"role": "user", "content": entry[1]})
+    elif role == "call":
+        call_id, name, tool_input = entry[1], entry[2], entry[3]
+        base.update(type="assistant", message={
+            "id": "msg_" + uuid.uuid4().hex[:24], "type": "message", "role": "assistant", "model": "claude-opus-4-5",
+            "content": [{"type": "tool_use", "id": call_id, "name": name, "input": tool_input}], "stop_reason": "tool_use"})
+    elif role == "result":
+        call_id, text, is_error = entry[1], entry[2], entry[3]
+        base.update(type="user", message={"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call_id, "content": text, "is_error": bool(is_error)}]})
     elif role == "tool":
         name, arg = entry[1], entry[2]
         key = {"Bash": "command", "Read": "file_path", "Edit": "file_path", "Write": "file_path"}.get(name, "input")
@@ -158,17 +169,40 @@ def append_transcript(sbx, agent, entries, at=None):
             f.write(json.dumps(transcript_line(agent, entry, at)) + "\n")
 
 
+def open_call(sbx, agent):
+    """The id of the agent's last tool call without a result in its transcript, if any."""
+    try:
+        lines = transcript_path(sbx, agent).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    calls = []
+    for line in lines:
+        try:
+            content = json.loads(line).get("message", {}).get("content")
+        except ValueError:
+            continue
+        for part in content if isinstance(content, list) else []:
+            if part.get("type") == "tool_use":
+                calls.append(part.get("id"))
+            elif part.get("type") == "tool_result" and part.get("tool_use_id") in calls:
+                calls.remove(part["tool_use_id"])
+    return calls[-1] if calls else None
+
+
 def session_file(sbx, pid):
     return claude_home(sbx) / "sessions" / f"{pid}.json"
 
 
-def write_session(sbx, agent, pid, status, started, updated):
-    """~/.claude/sessions/<pid>.json as Claude Code writes it for a running session."""
+def write_session(sbx, agent, pid, status, started, updated, waiting_for=None):
+    """~/.claude/sessions/<pid>.json as Claude Code writes it for a running session; a waiting one says
+    what it shows (`waitingFor`: "permission prompt", "input needed", …)."""
     entry = {
         "pid": pid, "sessionId": agent["sessionId"], "cwd": agent["cwd"], "name": agent["name"], "status": status,
         "kind": "interactive", "entrypoint": agent["entrypoint"], "version": CLAUDE_VERSION,
         "startedAt": millis(started), "updatedAt": millis(updated), "statusUpdatedAt": millis(updated),
     }
+    if status == "waiting":
+        entry["waitingFor"] = waiting_for or "permission prompt"
     if agent["entrypoint"] == "claude-desktop":
         entry["hostSessionId"] = agent["hostSessionId"]
     path = session_file(sbx, pid)

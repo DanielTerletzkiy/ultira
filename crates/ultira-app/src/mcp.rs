@@ -22,7 +22,7 @@ const POLL: Duration = Duration::from_millis(100);
 const TAKEOVER_EVERY: Duration = Duration::from_secs(10);
 use ultira_mcp::ANSWER_TIMEOUT;
 
-type Reply = Sender<Result<String, String>>;
+pub(crate) type Reply = Sender<Result<String, String>>;
 
 pub(crate) struct McpCall {
     tool: String,
@@ -238,6 +238,7 @@ impl Hub {
                 );
             }
             "create_pull_request" => self.mcp_create_pr(&args, reply, cx),
+            ultira_mcp::hook::PERMISSION_REQUEST => self.permission_request(&args, reply, cx),
             other => {
                 let _ = reply.send(Err(format!("Unknown tool {other}")));
             }
@@ -378,9 +379,11 @@ fn claude_cli() -> Option<std::path::PathBuf> {
 }
 
 impl Hub {
-    /// Re-reads whether Claude Code has Ultira registered (Settings shows it).
+    /// Re-reads whether Claude Code has Ultira registered and its hook set up (Settings shows
+    /// both).
     pub(crate) fn check_mcp_registration(&mut self, cx: &mut Context<Self>) {
         self.background(cx, registration, |this, registration, _| this.mcp_registration = registration);
+        self.check_hook_setup(cx);
     }
 
     /// Registers Ultira with Claude Code (replacing an older registration, e.g. another path).
@@ -485,10 +488,12 @@ fn serve(stream: std::os::unix::net::UnixStream, tx: Sender<McpCall>) {
             Ok(request) => {
                 let (reply, answer): (Reply, Receiver<Result<String, String>>) = mpsc::channel();
                 let call = McpCall { tool: request["tool"].as_str().unwrap_or_default().to_string(), args: request["args"].clone(), reply };
+                // A permission prompt waits for you; it ends sooner when let go (answered elsewhere).
+                let wait = if call.tool == ultira_mcp::hook::PERMISSION_REQUEST { ultira_mcp::hook::TIMEOUT } else { ANSWER_TIMEOUT };
                 if tx.send(call).is_err() {
                     return;
                 }
-                answer.recv_timeout(ANSWER_TIMEOUT).unwrap_or_else(|_| Err("Ultira didn't answer in time.".into()))
+                answer.recv_timeout(wait).unwrap_or_else(|_| Err("Ultira didn't answer in time.".into()))
             }
             Err(e) => Err(format!("bad request: {e}")),
         };

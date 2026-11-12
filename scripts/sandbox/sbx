@@ -404,7 +404,8 @@ def cmd_start(args):
         started = now + _seconds(agent["started"])
         updated = now + _seconds(agent["updated"]) if not override.get("status") else now - _seconds(60)
         sbxlib.write_transcript(sbx, agent, started, now - _seconds(agent["transcript_age"]))
-        sbxlib.write_session(sbx, agent, sleeper.pid, override.get("status") or agent["status"], started, updated)
+        sbxlib.write_session(sbx, agent, sleeper.pid, override.get("status") or agent["status"], started, updated,
+                             override.get("waiting_for") or agent.get("waiting_for"))
         pids["agents"][agent["id"]] = sleeper.pid
     sbxlib.write_json(sbx / "pids.json", pids)
 
@@ -612,8 +613,10 @@ def cmd_ctl(args):
         url = "/__control/event?name=" + urllib.parse.quote(args.arg, safe="")
     elif what == "ratelimit" and args.arg in ("on", "off", "auto"):
         url = "/__control/ratelimit?on=" + {"on": "1", "off": "0", "auto": "auto"}[args.arg]
+    elif what == "ask" and args.arg:
+        url = "/__control/ask?" + urllib.parse.urlencode({"agent": args.arg, "command": " ".join(args.more)})
     else:
-        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto")
+        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto | ask AGENT [COMMAND…]")
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{url}", timeout=10) as resp:
             body = json.loads(resp.read().decode())
@@ -685,10 +688,11 @@ def main():
     p.add_argument("--app", action="store_true", help="the app's stdout/stderr instead")
     p.set_defaults(func=cmd_log)
 
-    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, log")
+    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, ask AGENT [COMMAND…], log")
     p.add_argument("name")
     p.add_argument("what")
     p.add_argument("arg", nargs="?")
+    p.add_argument("more", nargs="*")
     p.set_defaults(func=cmd_ctl)
 
     p = sub.add_parser("env", help="print the app's environment (to run it by hand)")

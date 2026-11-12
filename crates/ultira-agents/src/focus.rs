@@ -23,9 +23,7 @@ pub fn focus(agent: &Agent) -> Result<Focused, String> {
         return Err("Not a terminal session".into());
     }
     let pid = agent.pid.ok_or("The session has ended")?;
-    let out = Command::new("ps").args(["-A", "-o", "pid=,ppid=,tty=,comm="]).output().map_err(|e| e.to_string())?;
-    let procs = parse_ps(&String::from_utf8_lossy(&out.stdout));
-    let (terminal, tty) = hosting(&procs, pid).ok_or("Couldn't tell which terminal it runs in")?;
+    let (terminal, tty) = terminal_of(pid)?;
     let found = match (terminal, &tty) {
         (Terminal::ITerm2, Some(tty)) => osascript(&iterm_select(tty))?,
         (Terminal::Terminal, Some(tty)) => osascript(&terminal_select(tty))?,
@@ -39,6 +37,13 @@ pub fn focus(agent: &Agent) -> Result<Focused, String> {
     let app = app_name(terminal);
     let _ = Command::new("open").args(["-a", app]).output();
     Ok(Focused::App(app))
+}
+
+/// The terminal app `pid` runs in and its TTY device, from the process table.
+pub(crate) fn terminal_of(pid: u32) -> Result<(Terminal, Option<String>), String> {
+    let out = Command::new("ps").args(["-A", "-o", "pid=,ppid=,tty=,comm="]).output().map_err(|e| e.to_string())?;
+    let procs = parse_ps(&String::from_utf8_lossy(&out.stdout));
+    hosting(&procs, pid).ok_or_else(|| "Couldn't tell which terminal it runs in".to_string())
 }
 
 pub(crate) fn app_name(terminal: Terminal) -> &'static str {
@@ -129,7 +134,7 @@ fn terminal_select(tty: &str) -> String {
     )
 }
 
-fn osascript(script: &str) -> Result<bool, String> {
+pub(crate) fn osascript(script: &str) -> Result<bool, String> {
     let out = Command::new("osascript").args(["-e", script]).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -137,17 +142,19 @@ fn osascript(script: &str) -> Result<bool, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim() == "ok")
 }
 
-/// Activates the WezTerm pane on `tty` (`wezterm cli`, from PATH or the app bundle).
+/// Activates the WezTerm pane on `tty`.
 fn wezterm_select(tty: &str) -> bool {
-    let cli = ["wezterm", "/Applications/WezTerm.app/Contents/MacOS/wezterm"];
-    let Some((bin, list)) = cli.iter().find_map(|bin| Some((*bin, Command::new(bin).args(["cli", "list", "--format", "json"]).output().ok()?))) else {
-        return false;
-    };
-    let panes: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap_or_default();
-    let Some(pane) = panes.as_array().into_iter().flatten().find(|p| p["tty_name"] == tty).and_then(|p| p["pane_id"].as_u64()) else {
-        return false;
-    };
+    let Some((bin, pane)) = wezterm_pane(tty) else { return false };
     Command::new(bin).args(["cli", "activate-pane", "--pane-id", &pane.to_string()]).output().is_ok_and(|o| o.status.success())
+}
+
+/// The `wezterm` CLI (from PATH or the app bundle) and the id of its pane on `tty`.
+pub(crate) fn wezterm_pane(tty: &str) -> Option<(&'static str, u64)> {
+    let cli = ["wezterm", "/Applications/WezTerm.app/Contents/MacOS/wezterm"];
+    let (bin, list) = cli.iter().find_map(|bin| Some((*bin, Command::new(bin).args(["cli", "list", "--format", "json"]).output().ok()?)))?;
+    let panes: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap_or_default();
+    let pane = panes.as_array().into_iter().flatten().find(|p| p["tty_name"] == tty).and_then(|p| p["pane_id"].as_u64())?;
+    Some((bin, pane))
 }
 
 #[cfg(test)]

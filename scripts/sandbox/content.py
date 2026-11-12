@@ -741,6 +741,12 @@ def agents(projects):
                 ("tool", "Write", "internal/webhooks/jitter_test.go"),
                 ("assistant", "Running the webhook tests now."),
             ],
+            # What it does with your next message (typed into its tab from Ultira).
+            "on_reply": [
+                (6, [("assistant", "Got it. Adding TestBackoffCapWithJitter next to the other backoff tests.")], None),
+                (20, [("tool", "Edit", "internal/webhooks/jitter_test.go")], None),
+                (40, [("assistant", "Added the test: 10 000 draws, every delay stays under the 6 h cap. Nothing else is open on my side.")], "idle"),
+            ],
             "heartbeat_lines": [
                 "Running go test ./internal/webhooks/... (attempt bounds, cap, zero base).",
                 "TestBackoffCap failed: the cap was applied before the jitter. Fixing the order.",
@@ -751,7 +757,8 @@ def agents(projects):
         },
         {
             "id": "a-shop142", "cwd": f"{p}/web-shop", "branch": "SHOP-142-coupon-codes",
-            "name": "SHOP-142 Address review feedback on coupon validation", "status": "requires_action", "entrypoint": "claude-desktop",
+            "name": "SHOP-142 Address review feedback on coupon validation", "status": "waiting", "waiting_for": "permission prompt",
+            "entrypoint": "claude-desktop",
             "started": -72 * 60, "updated": -4 * 60, "transcript_age": 4 * 60, "heartbeat": False,
             "transcript": [
                 ("user", "Maria found an edge case in SHOP-142: removing the last item from the cart keeps the discount. Fix it and add a test."),
@@ -825,9 +832,15 @@ Probably the captured amount is `nil` when the payment was captured in several p
                               {"key": "e2e", "name": "Pipeline #2291 · e2e", "state": "INPROGRESS", "resolve_after": 240, "final": "SUCCESSFUL"}]}},
              {"op": "jira_transition", "key": "SHOP-160", "to": "In Code Review", "by": "maria"},
          ]},
-        {"name": "agent-needs-input", "at": 300, "summary": "The busy CLI agent on PAY-311 asks for permission to run the race tests",
-         "ops": [{"op": "agent_status", "agent": "a-pay311", "status": "requires_action",
-                  "say": [("assistant", "The jitter is in. I want to run the whole webhook package with the race detector."), ("tool", "Bash", "go test -race -count=3 ./internal/webhooks/...")]}]},
+        {"name": "agent-needs-input", "at": 300, "summary": "The busy CLI agent on PAY-311 asks for permission to run the race tests (its hook asks "
+                                                           "Ultira too when answering from Ultira is on); answered, it ends its turn with a question",
+         "ops": [{"op": "agent_permission", "agent": "a-pay311",
+                  "say": "The jitter is in. I want to run the whole webhook package with the race detector.",
+                  "tool": "Bash", "input": {"command": "go test -race -count=3 ./internal/webhooks/...", "description": "Run the webhook tests with the race detector"},
+                  "output": "ok  \tacme.dev/payments-api/internal/webhooks\t4.812s",
+                  "allowed": [(8, [("assistant", "All webhook tests pass with -race, three runs in a row.")], None),
+                              (14, [("assistant", "The jitter is done and tested. Shall I also add a test that the 6 h cap still holds with jitter?")], "idle")],
+                  "denied": [(5, [("assistant", "Understood, I won't run them. The jitter itself is done: shall I add a test for the 6 h cap instead?")], "idle")]}]},
         {"name": "reviews", "at": 360, "summary": "Maria requests changes on Sam's web-shop#87 (with a comment); Jonas approves Sam's payments-api#216",
          "ops": [
              {"op": "pr_review", "repo": "web-shop", "id": 87, "user": "maria", "state": "changes_requested"},

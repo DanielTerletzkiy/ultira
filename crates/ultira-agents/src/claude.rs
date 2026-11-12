@@ -54,12 +54,18 @@ impl ClaudeCode {
             .chain(transcript.as_deref().and_then(modified))
             .max();
         let tail = transcript.as_deref().map(read_tail).unwrap_or_default();
+        let state = match state(&status) {
+            // Finished its turn, but on a question: the session itself only knows it's idle.
+            State::Idle if tail.asked => State::YourTurn,
+            state => state,
+        };
         Some(Agent {
             tool: Tool::Claude,
             pid: Some(pid),
             name: v["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string),
-            state: state(&status),
+            state,
             status,
+            waiting_for: v["waitingFor"].as_str().filter(|w| !w.is_empty()).map(str::to_string),
             surface,
             started: v["startedAt"].as_u64().map(millis),
             last_activity,
@@ -68,6 +74,7 @@ impl ClaudeCode {
             ahead: None,
             pending: tail.pending,
             last_message: tail.said,
+            open_calls: tail.open,
             session_id,
             cwd,
         })
@@ -113,6 +120,10 @@ struct Tail {
     said: Option<String>,
     /// A tool call without its result yet: what a waiting agent asks permission for.
     pending: Option<String>,
+    /// The last thing in the turn is the agent's question to you.
+    asked: bool,
+    /// [`call_key`]s of the tool calls without a result yet.
+    open: Vec<u64>,
 }
 
 fn read_tail(path: &Path) -> Tail {
@@ -128,48 +139,105 @@ fn read_tail(path: &Path) -> Tail {
 }
 
 /// Walks the transcript lines in order: assistant text and tool calls, and the results that
-/// answer them. Subagents' lines (`isSidechain`) are their own conversation.
+/// answer them. Subagents' lines (`isSidechain`) are their own conversation, and meta lines
+/// (slash command output) answer nothing.
 fn tail(text: &str) -> Tail {
     let mut out = Tail::default();
+    // Calls without their result yet: (tool_use id, message id, key, what it asks).
+    let mut open: Vec<(Option<String>, Option<String>, u64, String)> = Vec::new();
     for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
-        if v["isSidechain"].as_bool() == Some(true) {
+        if v["isSidechain"].as_bool() == Some(true) || v["isMeta"].as_bool() == Some(true) {
             continue;
         }
         let Some(content) = v["message"]["content"].as_array() else {
             if v["type"] == "user" && v["message"]["content"].is_string() {
-                out.pending = None;
+                open.clear();
+                out.asked = false;
             }
             continue;
         };
+        if v["type"] == "assistant" {
+            // The next message only comes once every call of the last one had its result (each
+            // of a message's parts is a line of its own, with the message's id).
+            let message = v["message"]["id"].as_str();
+            open.retain(|(_, of, ..)| of.is_some() && of.as_deref() == message);
+        }
         for part in content {
             match (v["type"].as_str(), part["type"].as_str()) {
                 (Some("assistant"), Some("text")) => {
-                    if let Some(line) = part["text"].as_str().and_then(last_line) {
-                        out.said = Some(line);
+                    let text = part["text"].as_str().unwrap_or_default();
+                    if let Some(line) = last_line(text) {
+                        out.said = Some(clip(line, 200));
                     }
-                    out.pending = None;
+                    out.asked = last_line(text).is_some_and(is_question);
                 }
-                (Some("assistant"), Some("tool_use")) => out.pending = Some(tool_call(part)),
-                (Some("user"), _) => out.pending = None,
+                (Some("assistant"), Some("tool_use")) => {
+                    let (name, input) = (part["name"].as_str().unwrap_or("a tool"), &part["input"]);
+                    let ids = (part["id"].as_str().map(str::to_string), v["message"]["id"].as_str().map(str::to_string));
+                    open.push((ids.0, ids.1, call_key(name, input), describe_call(name, input)));
+                    out.asked = false;
+                }
+                (Some("user"), Some("tool_result")) => {
+                    match part["tool_use_id"].as_str() {
+                        Some(id) => open.retain(|(call, ..)| call.as_deref() != Some(id)),
+                        None => open.clear(),
+                    }
+                    out.asked = false;
+                }
+                (Some("user"), _) => {
+                    open.clear();
+                    out.asked = false;
+                }
                 _ => {}
             }
         }
     }
+    // Calls of one message run (and ask) in order: the first open one is up now.
+    out.pending = open.first().map(|(.., what)| what.clone());
+    out.open = open.into_iter().map(|(_, _, key, _)| key).collect();
     out
 }
 
 /// The last line of a message worth showing (questions and conclusions come last), without
-/// Markdown list or heading marks.
-fn last_line(text: &str) -> Option<String> {
+/// Markdown list, heading or bold marks.
+fn last_line(text: &str) -> Option<&str> {
     let line = text.lines().map(str::trim).rfind(|l| !l.is_empty() && !l.starts_with("```") && *l != "---")?;
-    let line = line.trim_start_matches(['#', '>', '-', '*', ' ']).trim();
-    (!line.is_empty()).then(|| clip(line, 200))
+    let line = line.trim_start_matches(['#', '>', '-', '*', ' ']).trim_end_matches('*').trim();
+    (!line.is_empty()).then_some(line)
+}
+
+/// "Shall I go ahead?", also under emphasis or in quotes ("**Shall I?**").
+fn is_question(line: &str) -> bool {
+    line.trim_end_matches(['*', '_', '`', ')', '"', '”', '\'', '’', ' ']).ends_with(['?', '？'])
+}
+
+/// Identifies a tool call by what it would do, the same whether it comes from the transcript or
+/// from a permission request (whose input may differ in optional fields): the command, file or
+/// address, else the whole input.
+pub fn call_key(name: &str, input: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let what = ["command", "file_path", "notebook_path", "url", "query"].iter().find_map(|k| input[*k].as_str()).map_or_else(|| canonical(input), str::to_string);
+    let mut hasher = std::hash::DefaultHasher::new();
+    (name, what).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// JSON with object keys sorted, so equal inputs print the same whatever their key order.
+fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys.into_iter().map(|k| format!("{}:{}", Value::from(k.as_str()), canonical(&map[k]))).collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        other => other.to_string(),
+    }
 }
 
 /// A tool call as the rest of "Asks …": "to run `go test`", or the question it puts to you.
-fn tool_call(part: &Value) -> String {
-    let name = part["name"].as_str().unwrap_or("a tool");
-    let input = &part["input"];
+pub fn describe_call(name: &str, input: &Value) -> String {
     let file = || input["file_path"].as_str().or(input["notebook_path"].as_str()).map(|p| Path::new(p).file_name().map_or(p.to_string(), |n| n.to_string_lossy().into_owned()));
     match name {
         "Bash" => match input["command"].as_str().and_then(|c| c.lines().next()) {
@@ -254,9 +322,13 @@ mod tests {
         let result = line(serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "content": "ok" }] } }));
         let half = "ssistant\", \"message\": {}}\n";
 
+        let race = serde_json::json!({ "command": "go test -race ./...\necho done" });
         let waiting = format!("{half}{}{}{result}{}", said("Reading it."), tool("Read", serde_json::json!({ "file_path": "/p/a.go" })), said("Done.\n\n- Shall I run the tests?\n```"))
-            + &tool("Bash", serde_json::json!({ "command": "go test -race ./...\necho done" }));
-        assert_eq!(tail(&waiting), Tail { said: Some("Shall I run the tests?".into()), pending: Some("to run `go test -race ./...`".into()) });
+            + &tool("Bash", race.clone());
+        assert_eq!(
+            tail(&waiting),
+            Tail { said: Some("Shall I run the tests?".into()), pending: Some("to run `go test -race ./...`".into()), asked: false, open: vec![call_key("Bash", &race)] }
+        );
 
         let answered = format!("{waiting}{result}");
         assert_eq!(tail(&answered).pending, None);
@@ -270,6 +342,90 @@ mod tests {
         // A subagent's lines don't count.
         let sidechain = line(serde_json::json!({ "type": "assistant", "isSidechain": true, "message": { "content": [{ "type": "text", "text": "sub" }] } }));
         assert_eq!(tail(&(said("Main.") + &sidechain)).said.as_deref(), Some("Main."));
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_a_question_asks_you() {
+        let line = |v: serde_json::Value| format!("{v}\n");
+        let said = |text: &str| line(serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": text }] } }));
+        let you = |text: &str| line(serde_json::json!({ "type": "user", "message": { "role": "user", "content": text } }));
+        let meta = line(serde_json::json!({ "type": "user", "isMeta": true, "message": { "content": "<local-command-stdout>Total cost: $0.12</local-command-stdout>" } }));
+        let tool = line(serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "Read", "input": {} }] } }));
+
+        let plan = said("My plan for SHOP-151:\n\n1. Count line items\n2. Add a test\n\n**Shall I go ahead?**");
+        assert!(tail(&plan).asked);
+        assert_eq!(tail(&plan).said.as_deref(), Some("Shall I go ahead?"));
+        // Running `/cost` afterwards answers nothing.
+        assert!(tail(&(plan.clone() + &meta)).asked);
+        assert!(!tail(&(plan.clone() + &you("yes"))).asked);
+        assert!(!tail(&(plan + &tool)).asked);
+        assert!(!tail(&said("Is it the cap? It was: fixed it.")).asked);
+        assert!(!tail(&said("Done. Want a test too?\n```\nfn main() {}\n```\nThat's all.")).asked);
+    }
+
+    #[test]
+    fn calls_are_open_until_their_result_comes() {
+        let line = |v: serde_json::Value| format!("{v}\n");
+        let calls = line(serde_json::json!({ "type": "assistant", "message": { "content": [
+            { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "npm test" } },
+            { "type": "tool_use", "id": "t2", "name": "Bash", "input": { "command": "npm run lint" } },
+        ] } }));
+        let result = |id: &str| line(serde_json::json!({ "type": "user", "message": { "content": [{ "type": "tool_result", "tool_use_id": id, "content": "ok" }] } }));
+        let lint = serde_json::json!({ "command": "npm run lint", "description": "Lint" });
+        let both = tail(&calls);
+        assert_eq!(both.pending.as_deref(), Some("to run `npm test`"));
+        assert_eq!(both.open.len(), 2);
+        // The first was answered in the terminal: the second is what it asks now.
+        let one = tail(&(calls + &result("t1")));
+        assert_eq!(one.pending.as_deref(), Some("to run `npm run lint`"));
+        // A permission request carries optional fields the transcript may not: the command decides.
+        assert_eq!(one.open, vec![call_key("Bash", &lint)]);
+        // Each part of a message is a line of its own; the next message means they all ran.
+        let part = |message: &str, id: &str, command: &str| {
+            line(serde_json::json!({ "type": "assistant", "message": { "id": message, "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": { "command": command } }] } }))
+        };
+        let same = part("m1", "a", "make") + &part("m1", "b", "make test");
+        assert_eq!(tail(&same).open.len(), 2);
+        let next = tail(&(same + &part("m2", "c", "ssh db-1")));
+        assert_eq!((next.open.len(), next.pending.as_deref()), (1, Some("to run `ssh db-1`")));
+    }
+
+    #[test]
+    fn call_keys_ignore_key_order_but_not_content() {
+        let a = serde_json::json!({ "plan": "x", "steps": [1, { "b": 1, "a": 2 }] });
+        let b: serde_json::Value = serde_json::from_str(r#"{"steps": [1, {"a": 2, "b": 1}], "plan": "x"}"#).unwrap();
+        assert_eq!(call_key("ExitPlanMode", &a), call_key("ExitPlanMode", &b));
+        assert_ne!(call_key("ExitPlanMode", &a), call_key("Other", &a));
+        assert_ne!(call_key("Bash", &serde_json::json!({ "command": "ls" })), call_key("Bash", &serde_json::json!({ "command": "ls -a" })));
+    }
+
+    #[test]
+    fn waiting_and_asking_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let me = std::process::id();
+        let project = tmp.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let session = |status: &str, waiting: Option<&str>| {
+            serde_json::json!({ "pid": me, "sessionId": "s1", "cwd": project, "status": status, "waitingFor": waiting, "kind": "interactive", "entrypoint": "cli" })
+        };
+        let transcripts = tmp.path().join("projects").join(slug(&project));
+        std::fs::create_dir_all(&transcripts).unwrap();
+        let asking = serde_json::json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "Ready. Shall I commit it?" }] } });
+        std::fs::write(transcripts.join("s1.jsonl"), format!("{asking}\n")).unwrap();
+        let source = ClaudeCode::at(tmp.path());
+
+        write(&sessions, &format!("{me}.json"), session("waiting", Some("permission prompt")));
+        let a = source.agents().remove(0);
+        assert_eq!((a.state, a.waiting_for.as_deref()), (State::NeedsInput, Some("permission prompt")));
+        write(&sessions, &format!("{me}.json"), session("idle", None));
+        let a = source.agents().remove(0);
+        assert_eq!((a.state, a.waiting_for.as_deref()), (State::YourTurn, None));
+        assert_eq!(a.ask().as_deref(), Some("Asks “Ready. Shall I commit it?”"));
+        // Still busy after writing the question: not its turn's end yet.
+        write(&sessions, &format!("{me}.json"), session("busy", None));
+        assert_eq!(source.agents()[0].state, State::Working);
     }
 
     #[test]

@@ -8,11 +8,14 @@
 //!
 //! The broker protocol on the socket is one JSON line each way:
 //! `{"tool": "<name>", "args": {…}}` → `{"ok": <text>}` or `{"error": "<message>"}`.
+//! `ultira hook` asks the app about Claude Code's permission prompts the same way ([`hook`]).
 
+pub mod hook;
 mod tools;
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -20,7 +23,7 @@ pub use tools::{TOOLS, Tool};
 
 /// How long the app may take to answer a tool call (a ticket's PR lookup asks every provider).
 /// The client waits a bit longer, so an answer that arrives in time is never reported as lost.
-pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// Protocol versions this server understands, newest first.
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -49,23 +52,28 @@ pub struct SocketBackend {
 }
 
 impl Backend for SocketBackend {
-    #[cfg(unix)]
     fn call(&self, tool: &str, args: &Value) -> Result<String, String> {
-        use std::os::unix::net::UnixStream;
-        let mut stream = UnixStream::connect(&self.path).map_err(|_| "Ultira isn't running. Open Ultira.app and try again.".to_string())?;
-        stream.set_read_timeout(Some(ANSWER_TIMEOUT + std::time::Duration::from_secs(15))).ok();
-        let mut line = json!({ "tool": tool, "args": args }).to_string();
-        line.push('\n');
-        stream.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
-        let mut reply = String::new();
-        BufReader::new(stream).read_line(&mut reply).map_err(|e| format!("no answer from Ultira: {e}"))?;
-        decode_reply(&reply)
+        ask(&self.path, tool, args, ANSWER_TIMEOUT + Duration::from_secs(15))
     }
+}
 
-    #[cfg(not(unix))]
-    fn call(&self, _tool: &str, _args: &Value) -> Result<String, String> {
-        Err("The Ultira MCP bridge needs Unix sockets (macOS/Linux)".into())
-    }
+/// One call on the socket, waiting up to `wait` for the answer.
+#[cfg(unix)]
+fn ask(path: &Path, tool: &str, args: &Value, wait: Duration) -> Result<String, String> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(path).map_err(|_| "Ultira isn't running. Open Ultira.app and try again.".to_string())?;
+    stream.set_read_timeout(Some(wait)).ok();
+    let mut line = json!({ "tool": tool, "args": args }).to_string();
+    line.push('\n');
+    stream.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply).map_err(|e| format!("no answer from Ultira: {e}"))?;
+    decode_reply(&reply)
+}
+
+#[cfg(not(unix))]
+fn ask(_path: &Path, _tool: &str, _args: &Value, _wait: Duration) -> Result<String, String> {
+    Err("The Ultira MCP bridge needs Unix sockets (macOS/Linux)".into())
 }
 
 /// Parses a broker reply line.

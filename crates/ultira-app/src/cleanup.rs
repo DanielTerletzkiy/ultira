@@ -101,7 +101,7 @@ impl Hub {
 
     /// An agent working or waiting for you in the worktree at `path`: removal waits for it.
     pub(crate) fn busy_agent_in(&self, path: &Path) -> Option<&Agent> {
-        self.agent_in_worktree(path).filter(|a| matches!(a.state, State::Working | State::NeedsInput))
+        self.agent_in_worktree(path).filter(|a| matches!(a.state, State::Working | State::NeedsInput | State::YourTurn))
     }
 
     /// The worktree's branch is done for good (merged, or its remote branch deleted), so
@@ -420,6 +420,7 @@ pub(crate) fn busy_refusal(agent: &Agent) -> String {
 pub(crate) fn agent_doing(agent: &Agent) -> &'static str {
     match agent.state {
         State::NeedsInput => "is waiting for you",
+        State::YourTurn => "is waiting for your reply",
         State::Stalled => "stalled",
         State::Working => "is working",
         State::Idle => "is idle",
