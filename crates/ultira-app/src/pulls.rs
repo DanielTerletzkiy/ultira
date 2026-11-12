@@ -560,7 +560,9 @@ impl Hub {
                     found.keep_failed_from(earlier);
                 }
                 this.prs_looking.remove(&key);
-                this.ticket_prs.insert(key, found);
+                let before = this.prs_for_ticket(&key).pull_requests;
+                this.ticket_prs.insert(key.clone(), found);
+                this.notice_merged(&key, &before, cx);
                 // A teammate's PR on the Ticket tab is in no other list that refreshes it.
                 this.refresh_preview(cx);
                 this.fetch_avatars(cx);
@@ -889,10 +891,14 @@ impl Hub {
         let done = format!("Merged {label}{into} ({})", strategy.label);
         let busy = format!("Merging {label}…");
         self.set_message(busy.clone());
+        let merged = pr.clone();
         self.background(cx, move || forges.merge(&pr, &strategy).map_err(|e| write_hint(&e, pr.provider)), move |this, result, cx| {
             this.settle_message(&busy);
             match result {
-                Ok(()) => this.toast(ToastKind::Done, done, None),
+                Ok(()) => {
+                    this.toast(ToastKind::Done, done, None);
+                    this.merged_here(merged, cx);
+                }
                 Err(err) => this.toast(ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
             }
             this.load_pr_overview(cx);

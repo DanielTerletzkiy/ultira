@@ -192,6 +192,7 @@ impl Hub {
         let rescan = full || self.reviewing.failed.contains(&ultira_forge::Provider::BitbucketCloud);
         self.check_for_changes(rescan, cx);
         self.refresh_open_ticket(full, cx);
+        self.follow_pinned_prs(full, cx);
     }
 
     /// Re-reads the open ticket now (after an agent commented or moved it).

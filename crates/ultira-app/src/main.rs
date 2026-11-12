@@ -31,6 +31,7 @@ mod tickets;
 mod toast;
 mod ui;
 mod watch;
+mod wrap_up;
 #[cfg(feature = "screenshot")]
 mod drive;
 #[cfg(feature = "screenshot")]

@@ -169,6 +169,17 @@ impl Hub {
         context
     }
 
+    /// A dialog, a sheet or the cheat sheet is open: it has the keyboard.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.shortcuts_open
+            || self.agent_dialog.is_some()
+            || self.branch_dialog.is_some()
+            || self.pr_dialog.is_some()
+            || self.confirm.is_some()
+            || self.cleanup.open
+            || self.wrap_ups.sheet.is_some()
+    }
+
     /// After moving to another page (a click on a row, the rail, a section key), the page takes
     /// focus so its shortcuts work right away.
     pub(crate) fn refocus_on_page_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -176,13 +187,9 @@ impl Hub {
         // closes, give focus back to the page — its fields are gone with it.
         // The status menu restores focus itself when it closes, so it only counts for `Modal`.
         self.settle_status_menu(window, cx);
-        let dialog_open = self.shortcuts_open
-            || self.agent_dialog.is_some()
-            || self.branch_dialog.is_some()
-            || self.pr_dialog.is_some()
-            || self.confirm.is_some()
-            || self.cleanup.open;
+        let dialog_open = self.dialog_open();
         self.focus_confirm(window, cx);
+        self.focus_wrap_up(window, cx);
         if self.dialog_was_open && !dialog_open {
             window.focus(&self.focus, cx);
         }
@@ -335,6 +342,8 @@ impl Hub {
             self.shortcuts_open = false;
         } else if self.confirm.is_some() {
             self.confirm = None;
+        } else if self.wrap_ups.sheet.is_some() {
+            self.close_wrap_up(cx);
         } else if self.agent_dialog.is_some() {
             // A running start keeps its dialog (and its error, if any).
             if !self.agent_dialog.as_ref().is_some_and(|d| d.busy) {
