@@ -6,9 +6,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+
+/// First-parent answers kept at most (see [`on_first_parent_line`]): tips move on, old pairs are
+/// dead weight.
+const KNOWN_LINES: usize = 4096;
 
 /// Directories that never contain projects worth listing and are expensive to walk.
 const SKIP_DIRS: &[&str] = &[
@@ -463,11 +468,24 @@ fn committed_on(common: Option<&Path>, branch: &str) -> bool {
 
 /// Whether the commit `tip` is one the commit `base` made on its own line (its first parents),
 /// rather than one it took in with a merge: then a branch at `tip` never had commits of its own.
+/// Commits don't change, so an answer holds until either tip moves: every scan and refresh asks
+/// git only about the branches whose tips (or whose default branch) moved since.
 fn on_first_parent_line(repo: &Path, base: &str, tip: &str) -> bool {
+    static KNOWN: LazyLock<Mutex<HashMap<(String, String), bool>>> = LazyLock::new(Mutex::default);
+    let key = (base.to_string(), tip.to_string());
+    if let Some(&on) = KNOWN.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+        return on;
+    }
     // Walking `base`'s first parents down to the first commit the branch has: on its line, that
     // is the branch's tip itself.
     let Ok(walk) = git(repo, &["rev-list", "--first-parent", "--parents", base, &format!("^{tip}")]) else { return false };
-    walk.lines().last().is_none_or(|last| last.split_whitespace().nth(1) == Some(tip))
+    let on = walk.lines().last().is_none_or(|last| last.split_whitespace().nth(1) == Some(tip));
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if known.len() >= KNOWN_LINES {
+        known.clear();
+    }
+    known.insert(key, on);
+    on
 }
 
 /// What git is in the middle of in the checkout with this git dir, from the files it keeps
@@ -1773,6 +1791,20 @@ mod tests {
             delete_branch(&repo, branch).unwrap();
         }
         assert!(status(&repo).unwrap().branches.contains(&"PAY-1-new".to_string()), "the fresh branch stays");
+    }
+
+    #[test]
+    fn first_parent_answers_hold_until_a_tip_moves() {
+        let (_tmp, repo) = fixture();
+        sh(&repo, &["branch", "ABC-1-new"]);
+        let tip = |r: &str| git(&repo, &["rev-parse", r]).unwrap().trim().to_string();
+        let (base, branch) = (tip("main"), tip("ABC-1-new"));
+        assert!(on_first_parent_line(&repo, &base, &branch));
+        // Known now: git isn't asked again (it couldn't answer here).
+        assert!(on_first_parent_line(Path::new("/nonexistent"), &base, &branch));
+        commit(&repo, "main moves on");
+        assert!(on_first_parent_line(&repo, &tip("main"), &branch), "still on its line, asked anew");
+        assert!(!on_first_parent_line(Path::new("/nonexistent"), &tip("HEAD~1"), &tip("main")), "a new pair is asked, and git fails here");
     }
 
     #[test]

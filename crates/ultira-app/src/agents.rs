@@ -241,6 +241,10 @@ impl Hub {
                 this.notify_agent_changes(&agents, cx);
                 if this.agents != agents {
                     this.agents = agents;
+                    // Whether a worktree is finished depends on who works in it.
+                    if this.project_filter == crate::hub::ProjectFilter::Cleanup {
+                        this.apply_filter(cx);
+                    }
                     cx.notify();
                 }
                 if std::mem::take(&mut this.agent_tracking.again) {
