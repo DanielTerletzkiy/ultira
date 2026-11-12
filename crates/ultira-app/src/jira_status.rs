@@ -45,6 +45,16 @@ impl Trouble {
     pub(crate) fn needs_you(self) -> bool {
         matches!(self, Trouble::Rejected | Trouble::Forbidden)
     }
+
+    /// "Jira rejected the saved token": what it is, in a few words.
+    pub(crate) fn said(self) -> &'static str {
+        match self {
+            Trouble::Rejected => "Jira rejected the saved token",
+            Trouble::Forbidden => "Jira refused access (403)",
+            Trouble::RateLimited => "Jira rate limited",
+            Trouble::Down => "Jira unavailable",
+        }
+    }
 }
 
 pub(crate) struct JiraTrouble {
@@ -87,10 +97,8 @@ impl Hub {
     pub(crate) fn jira_note(&self) -> Option<String> {
         let t = self.jira_trouble.as_ref()?;
         Some(match t.trouble {
-            Trouble::Rejected => "Jira rejected the saved token".to_string(),
-            Trouble::Forbidden => "Jira refused access (403)".to_string(),
-            Trouble::RateLimited => format!("Jira rate limited · {}", ui::retry_note(t.retry_at)),
-            Trouble::Down => format!("Jira unavailable · {}", ui::retry_note(t.retry_at)),
+            Trouble::RateLimited | Trouble::Down => format!("{} · {}", t.trouble.said(), ui::retry_note(t.retry_at)),
+            trouble => trouble.said().to_string(),
         })
     }
 

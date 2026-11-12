@@ -480,6 +480,12 @@ impl Hub {
             .child(div().w(px(80.)).text_right().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(ago(&issue.updated)))
     }
 
+    /// The ticket you opened is still loading, and its own page says so
+    /// ([`Hub::render_ticket_loading`]) rather than the list meanwhile.
+    pub(crate) fn ticket_loading_shown(&self) -> bool {
+        self.ticket_open && self.issue_loading.is_some() && self.issue_loading == self.selected_issue
+    }
+
     /// The page of a ticket that is still loading (opened from a link, the sidebar or Cmd-K):
     /// its key and title as far as Ultira knows them, never the list it was opened over.
     pub(crate) fn render_ticket_loading(&self, cx: &mut Context<Self>) -> AnyElement {

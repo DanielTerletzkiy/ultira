@@ -151,6 +151,8 @@ impl Hub {
         match self.view {
             View::Home => "home",
             View::Tickets if self.ticket_open && self.current_issue().is_some() => "ticket",
+            // No list under it for j/k, Enter or W to act on unseen.
+            View::Tickets if self.ticket_loading_shown() => "ticket-loading",
             View::Tickets => "tickets",
             View::PullRequests => "pulls",
             View::Projects if self.project_open && self.selected.is_some() => "project",

@@ -10,9 +10,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp
 use gpui_kit::component::{Icon, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_atlassian::IssueSummary;
+use ultira_atlassian::{IssueSummary, JiraError};
 
 use crate::hub::{Hub, View};
+use crate::jira_status::Trouble;
 use crate::matcher::{Score, score};
 use crate::theme::{self, BLUE, BORDER, CARD, SELECTED, SIDEBAR, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::ui;
@@ -42,6 +43,19 @@ enum Lookup {
     Running,
     Found(Box<IssueSummary>),
     Missing,
+    /// Jira didn't answer (a rejected login, an outage), so the ticket may well exist: why.
+    Unanswered(&'static str),
+}
+
+impl Lookup {
+    /// What Jira's answer says: only a 404 means there's no such ticket (or none you may see).
+    fn of(answer: anyhow::Result<IssueSummary>) -> Self {
+        match answer {
+            Ok(issue) => Lookup::Found(Box::new(issue)),
+            Err(err) if err.downcast_ref::<JiraError>().is_some_and(|e| e.code == 404) => Lookup::Missing,
+            Err(err) => Lookup::Unanswered(Trouble::of(&err).said()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -176,18 +190,19 @@ impl Hub {
         cx.notify();
     }
 
-    /// Asks Jira for a ticket typed by key, if the palette still asks for it.
+    /// Asks Jira for a ticket typed by key, if the palette still asks for it. Not while Jira rests:
+    /// one more failed login (see `jira_resting`); the result says why instead.
     fn look_up_ticket(&mut self, key: String, cx: &mut Context<Self>) {
-        let Some(jira) = self.jira.clone() else { return };
+        let Some(jira) = self.jira.clone().filter(|_| !self.jira_resting()) else { return };
         let Some(palette) = self.palette.as_mut() else { return };
         if exact_key(&palette.input.read(cx).value()).as_ref() != Some(&key) || palette.lookups.contains_key(&key) {
             return;
         }
         palette.lookups.insert(key.clone(), Lookup::Running);
         let k = key.clone();
-        self.background(cx, move || jira.issue(&k), move |this, result, _| {
+        self.background(cx, move || jira.issue(&k).map(|issue| issue.summary), move |this, result, _| {
             if let Some(palette) = this.palette.as_mut() {
-                palette.lookups.insert(key, result.map_or(Lookup::Missing, |issue| Lookup::Found(Box::new(issue.summary))));
+                palette.lookups.insert(key, Lookup::of(result));
             }
         });
     }
@@ -412,10 +427,13 @@ impl Hub {
         if let Some(key) = exact_key(q).filter(|k| !seen.contains(k)) {
             let detail = match lookups.and_then(|l| l.get(&key)) {
                 Some(Lookup::Missing) => return hits,
-                Some(Lookup::Running) | None if self.jira.is_some() => "Looking it up in Jira…",
-                _ => "Jira isn't connected",
+                _ if self.jira.is_none() => "Jira isn't connected".to_string(),
+                Some(Lookup::Unanswered(why)) => why.to_string(),
+                // Not asked while Jira rests: why, never "nothing matches".
+                None if self.jira_resting() => self.jira_note().unwrap_or_default(),
+                _ => "Looking it up in Jira…".to_string(),
             };
-            hits.push(Hit { rank: own((0, 0)), icon: IconName::Ticket, hex: TEXT_MUTED, title: format!("Open {key}"), detail: detail.into(), keys: None, target: Target::Ticket(key) });
+            hits.push(Hit { rank: own((0, 0)), icon: IconName::Ticket, hex: TEXT_MUTED, title: format!("Open {key}"), detail, keys: None, target: Target::Ticket(key) });
         }
         hits
     }
@@ -689,7 +707,9 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_key, own_or_branch};
+    use ultira_atlassian::JiraError;
+
+    use super::{Lookup, exact_key, own_or_branch};
 
     #[test]
     fn a_ticket_that_matches_its_own_text_beats_a_branch_name() {
@@ -699,6 +719,15 @@ mod tests {
         assert!(pr.0 && ticket < pr, "{ticket:?} {pr:?}");
         assert!(ticket.1 > pr.1, "the branch name alone scores better: it's shorter");
         assert_eq!(own_or_branch("payments", &["Webhook delivery backoff", "acme/payments-api"], &["feature/PAY-311-retry-webhooks"]).map(|r| r.0), Some(false));
+    }
+
+    #[test]
+    fn only_jira_saying_not_found_hides_a_typed_key() {
+        let failed = |code| Lookup::of(Err(JiraError { code, retry_after: None, message: format!("HTTP {code}") }.into()));
+        assert!(matches!(failed(404), Lookup::Missing));
+        assert!(matches!(failed(401), Lookup::Unanswered("Jira rejected the saved token")));
+        assert!(matches!(failed(503), Lookup::Unanswered("Jira unavailable")));
+        assert!(matches!(Lookup::of(Err(anyhow::anyhow!("connection refused"))), Lookup::Unanswered("Jira unavailable")));
     }
 
     #[test]

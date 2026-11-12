@@ -546,8 +546,7 @@ impl Render for Hub {
         let page = match self.view {
             View::Home => self.render_home_page(cx),
             View::Tickets if self.ticket_open && self.current_issue().is_some() => self.render_ticket_page(cx),
-            // Another ticket loads in its place: say so, rather than show the list meanwhile.
-            View::Tickets if self.ticket_open && self.issue_loading.is_some() && self.issue_loading == self.selected_issue => self.render_ticket_loading(cx),
+            View::Tickets if self.ticket_loading_shown() => self.render_ticket_loading(cx),
             View::Tickets => self.render_tickets_page(cx),
             View::Projects if self.project_open && self.selected.is_some() => self.render_project_page(cx),
             View::Projects => self.render_projects_page(cx),

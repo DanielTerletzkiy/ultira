@@ -889,7 +889,6 @@ fn standing(status: &RepoStatus) -> String {
     }
 }
 
-/// The project table's title under a stat card's filter.
 /// How the project search finds `project`: by its name or path (`Some(None)`), else by the
 /// branch that fits best (`Some(Some(branch))`), words in any order (see [`crate::matcher`]).
 pub(crate) fn search_match<'a>(project: &'a scan::Project, query: &str) -> Option<Option<&'a str>> {
@@ -900,6 +899,7 @@ pub(crate) fn search_match<'a>(project: &'a scan::Project, query: &str) -> Optio
     branches.filter_map(|b| Some((crate::matcher::score(query, &[b])?, b))).min_by_key(|(score, _)| *score).map(|(_, b)| Some(b))
 }
 
+/// The project table's title under a stat card's filter.
 fn filter_title(filter: ProjectFilter) -> &'static str {
     match filter {
         ProjectFilter::All => "All projects",

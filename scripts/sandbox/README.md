@@ -31,8 +31,8 @@ $S stop alice                       # or: $S rm alice
 Bitbucket and GitHub aren't connected yet.
 
 The app binary is `target/sbx/bin/ultira` of the main checkout (`SBX_BIN` overrides it). Build it
-with the sandbox hooks (the `screenshot` feature turns on `ultira-atlassian/sandbox` and
-`ultira-forge/sandbox`):
+with the sandbox hooks (the `screenshot` feature turns on `ultira-atlassian/sandbox`,
+`ultira-forge/sandbox` and `ultira-agents/sandbox`):
 
 ```sh
 cargo build --release -p ultira-app --features screenshot

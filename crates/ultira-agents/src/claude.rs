@@ -139,10 +139,10 @@ impl Source for ClaudeCode {
     }
 
     fn end(&self, agent: &Agent) -> Result<(), NotEnded> {
-        let pid = agent.pid.filter(|p| alive(*p)).ok_or_else(|| NotEnded::over("it has ended already"))?;
+        let pid = agent.pid.filter(|p| alive(*p)).ok_or_else(|| NotEnded::over("its process exited"))?;
         // The number must still be this session's: an ended process's pid can be reused.
         let path = self.home.join("sessions").join(format!("{pid}.json"));
-        let file = std::fs::read(&path).map_err(|_| NotEnded::over("it has ended already"))?;
+        let file = std::fs::read(&path).map_err(|_| NotEnded::over("Claude Code closed it"))?;
         let v: Value = serde_json::from_slice(&file).map_err(|e| NotEnded::refused(e.to_string()))?;
         let same = v["sessionId"].as_str() == Some(agent.session_id.as_str()) || v["cwd"].as_str().is_some_and(|cwd| Path::new(cwd) == agent.cwd);
         if !same {
