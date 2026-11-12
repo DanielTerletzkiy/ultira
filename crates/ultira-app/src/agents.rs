@@ -190,7 +190,9 @@ impl Hub {
         cx.spawn(async move |this, cx| {
             let mut last = Instant::now();
             loop {
-                if changed.swap(false, Ordering::Relaxed) || last.elapsed() >= REFRESH_EVERY {
+                // A long transcript is counted a piece per refresh: on to the next piece right away.
+                let Ok(counting) = this.read_with(cx, |this, _| this.agents.iter().any(|a| a.counting)) else { break };
+                if changed.swap(false, Ordering::Relaxed) || counting || last.elapsed() >= REFRESH_EVERY {
                     last = Instant::now();
                     if this.update(cx, |this, cx| this.refresh_agents(cx)).is_err() {
                         break;
@@ -1108,6 +1110,7 @@ pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
         last_message: Some("Found where the log lines get dropped. Checking how it is tested.".into()),
         steps: Vec::new(),
         usage: Some(ultira_agents::Usage { input: 1_200, cache_write: 48_000, cache_read: 1_400_000 + mins * 9_000, output: 21_000, context: 64_000 }),
+        counting: false,
     };
     vec![
         agent("Fix HAProxy log shipping", project(0).join(".claude/worktrees/haproxy-logs"), "FFMTF-1531-haproxy-logs", State::NeedsInput, "requires_action", 2),

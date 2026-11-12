@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_agents::{Agent, State, StepKind, Usage};
+use ultira_agents::{Agent, State, StepKind};
 
 use crate::hub::Hub;
 use crate::theme::{self, TEXT, TEXT_FAINT, TEXT_MUTED, c};
@@ -26,7 +26,7 @@ impl Hub {
             .text_size(px(13.))
             .tooltip_text(stats_said(agent))
             .when_some(run_time(agent), |el, run| el.child(line(IconName::Clock, duration(run), TEXT_MUTED)))
-            .child(line(IconName::Coins, agent.usage.map_or("tokens unknown".to_string(), |u| format!("{} tokens", tokens(u.total()))), TEXT_FAINT))
+            .child(line(IconName::Coins, tokens_short(agent), TEXT_FAINT))
     }
 
     /// The button that unfolds (or folds) a peek at the agent's last steps under its row.
@@ -89,7 +89,7 @@ impl Hub {
                         el.children(agent.steps.iter().map(|s| step(s.at, &s.kind, &s.text)))
                     }
                 })
-                .child(div().pt_1().child(ui::faint([started(agent), Some(tokens_said(agent.usage.as_ref()))].into_iter().flatten().collect::<Vec<_>>().join(" · "))))
+                .child(div().pt_1().child(ui::faint([started(agent), Some(tokens_said(agent))].into_iter().flatten().collect::<Vec<_>>().join(" · "))))
                 .into_any_element(),
         )
     }
@@ -136,16 +136,27 @@ fn started(agent: &Agent) -> Option<String> {
 /// The stats in full: when it started, what its replies used, and where that comes from.
 fn stats_said(agent: &Agent) -> String {
     let mut lines: Vec<String> = started(agent).into_iter().collect();
-    lines.push(tokens_said(agent.usage.as_ref()));
+    lines.push(tokens_said(agent));
     if agent.usage.is_some() {
         lines.push("Counted from its transcript: the main conversation, not its subagents".into());
     }
     lines.join("\n")
 }
 
-/// What its replies used: the total and its parts, or that the transcript doesn't say.
-fn tokens_said(usage: Option<&Usage>) -> String {
-    match usage {
+/// "1.2M tokens", "counting tokens…" while a long transcript is still being read, or "tokens
+/// unknown".
+pub(crate) fn tokens_short(agent: &Agent) -> String {
+    match (agent.usage, agent.counting) {
+        (Some(u), _) => format!("{} tokens", tokens(u.total())),
+        (None, true) => "counting tokens…".to_string(),
+        (None, false) => "tokens unknown".to_string(),
+    }
+}
+
+/// What its replies used: the total and its parts, or that the transcript doesn't say (yet).
+fn tokens_said(agent: &Agent) -> String {
+    match agent.usage.as_ref() {
+        _ if agent.counting => "Counting tokens: its transcript is long, so it's read a piece at a time".to_string(),
         Some(u) => format!(
             "{} tokens: {} cache reads, {} cache writes, {} input, {} output · context now {}",
             tokens(u.total()),

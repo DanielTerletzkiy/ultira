@@ -100,8 +100,11 @@ pub struct Agent {
     pub last_message: Option<String>,
     /// The last few things it did, oldest first (from the transcript).
     pub steps: Vec<Step>,
-    /// Tokens its replies used; `None` when the transcript records none.
+    /// Tokens its replies used; `None` when the transcript records none, or while `counting`.
     pub usage: Option<Usage>,
+    /// A long transcript is still being read from its start (over a few refreshes): its tokens
+    /// aren't known yet.
+    pub counting: bool,
 }
 
 impl Agent {
@@ -448,6 +451,7 @@ mod tests {
             last_message: None,
             steps: Vec::new(),
             usage: None,
+            counting: false,
         }
     }
 

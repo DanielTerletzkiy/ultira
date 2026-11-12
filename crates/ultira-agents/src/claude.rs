@@ -69,7 +69,7 @@ impl ClaudeCode {
             .chain(transcript.as_deref().and_then(modified))
             .max();
         let tail = transcript.as_deref().map(read_tail).unwrap_or_default();
-        let (steps, usage) = transcript.map(|path| self.read_transcript(path, &cwd)).unwrap_or_default();
+        let (steps, usage, counting) = transcript.map(|path| self.read_transcript(path, &cwd)).unwrap_or_default();
         Some(Agent {
             tool: Tool::Claude,
             pid: Some(pid),
@@ -86,19 +86,21 @@ impl ClaudeCode {
             last_message: tail.said,
             steps,
             usage,
+            counting,
             session_id,
             cwd,
         })
     }
 
-    /// What the transcript at `path` says so far: its last steps and the tokens used.
-    fn read_transcript(&self, path: PathBuf, cwd: &Path) -> (Vec<Step>, Option<Usage>) {
+    /// What the transcript at `path` says so far: its last steps, the tokens used, and whether
+    /// they're still being counted.
+    fn read_transcript(&self, path: PathBuf, cwd: &Path) -> (Vec<Step>, Option<Usage>, bool) {
         let mut transcripts = self.transcripts.lock().unwrap_or_else(|e| e.into_inner());
         let listing = transcripts.listing;
         let (seen, transcript) = transcripts.read.entry(path.clone()).or_default();
         *seen = listing;
         transcript.update(&path, cwd);
-        (transcript.steps(), transcript.usage())
+        (transcript.steps(&path, cwd), transcript.usage(), transcript.counting())
     }
 }
 

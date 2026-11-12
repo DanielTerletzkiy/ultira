@@ -1,9 +1,10 @@
 //! What a session did, from its transcript: the last few steps (your messages, what it said, its
 //! tool calls) and the tokens its replies used. Transcripts only grow, so each read picks up
-//! where the last one stopped instead of reading megabytes again.
+//! where the last one stopped instead of reading megabytes again; a long one's first reading is
+//! spread over several, so the list of sessions never waits for it.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -13,6 +14,11 @@ use serde_json::Value;
 const STEPS: usize = 8;
 /// Replies remembered by id, so one written as several lines is counted once.
 const REPLIES: usize = 32;
+/// Bytes read per update at most. A long session's transcript (hundreds of megabytes) is counted
+/// over several updates, its tokens unknown meanwhile.
+const READ_CAP: u64 = 8 << 20;
+/// Bytes at the end read for the last steps while the counting hasn't got there yet.
+const TAIL: u64 = 64 << 10;
 
 /// One thing a session did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,13 +76,17 @@ pub(crate) struct Transcript {
     usage: Option<Usage>,
     /// What was counted for the latest replies, by message id.
     replies: VecDeque<(String, Usage)>,
+    /// The last update stopped at [`READ_CAP`] short of the end: there's more to count.
+    counting: bool,
 }
 
 impl Transcript {
-    /// Reads what was appended since the last call; `cwd` shortens the file paths in steps.
+    /// Reads what was appended since the last call, [`READ_CAP`] at most; `cwd` shortens the
+    /// file paths in steps.
     pub(crate) fn update(&mut self, path: &Path, cwd: &Path) {
         let Ok(file) = std::fs::File::open(path) else { return };
-        if file.metadata().is_ok_and(|m| m.len() < self.offset) {
+        let len = file.metadata().map_or(0, |m| m.len());
+        if len < self.offset {
             // Rewritten, not appended to: start over.
             *self = Transcript::default();
         }
@@ -84,24 +94,36 @@ impl Transcript {
         if reader.seek(SeekFrom::Start(self.offset)).is_err() {
             return;
         }
+        let stop = self.offset + READ_CAP;
         let mut line = Vec::new();
-        while let Ok(n) = reader.read_until(b'\n', &mut line) {
+        while self.offset < stop {
             // A line still being written has no newline yet: it's read next time.
-            if n == 0 || line.last() != Some(&b'\n') {
-                break;
+            match reader.read_until(b'\n', &mut line) {
+                Ok(n) if n > 0 && line.last() == Some(&b'\n') => self.offset += n as u64,
+                _ => break,
             }
-            self.offset += n as u64;
             self.line(&line, cwd);
             line.clear();
         }
+        self.counting = self.offset >= stop && self.offset < len;
     }
 
-    pub(crate) fn steps(&self) -> Vec<Step> {
+    /// The last steps: once the reading caught up, those it found; until then, those at the end.
+    pub(crate) fn steps(&self, path: &Path, cwd: &Path) -> Vec<Step> {
+        if self.counting {
+            return tail_steps(path, cwd);
+        }
         self.steps.iter().cloned().collect()
     }
 
+    /// Every reply's tokens, once the whole transcript was read.
     pub(crate) fn usage(&self) -> Option<Usage> {
-        self.usage
+        self.usage.filter(|_| !self.counting)
+    }
+
+    /// Still reading its way to the end: the tokens aren't known yet.
+    pub(crate) fn counting(&self) -> bool {
+        self.counting
     }
 
     fn line(&mut self, bytes: &[u8], cwd: &Path) {
@@ -192,6 +214,25 @@ impl Transcript {
         total.output += after.output - before.output;
         total.context = after.input + after.cache_write + after.cache_read;
     }
+}
+
+/// The last steps in the [`TAIL`] of the transcript at `path`.
+fn tail_steps(path: &Path, cwd: &Path) -> Vec<Step> {
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|mut file| {
+        let len = file.metadata()?.len();
+        file.seek(SeekFrom::Start(len.saturating_sub(TAIL)))?;
+        file.read_to_end(&mut bytes)
+    });
+    if read.is_err() {
+        return Vec::new();
+    }
+    let mut tail = Transcript::default();
+    // The first line is usually cut in half: it fails to parse and is skipped.
+    for line in bytes.split_inclusive(|b| *b == b'\n').filter(|l| l.ends_with(b"\n")) {
+        tail.line(line, cwd);
+    }
+    tail.steps.into_iter().collect()
 }
 
 /// A tool call as (tool, what it works on): `("Bash", "go test ./...")`, `("Edit", "src/x.rs")`.
@@ -299,6 +340,25 @@ mod tests {
         std::fs::write(&path, format!("{prompt}\n")).unwrap();
         t.update(&path, &cwd);
         assert_eq!((t.steps.len(), t.usage()), (1, None));
+    }
+
+    #[test]
+    fn a_long_transcript_is_counted_a_piece_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s.jsonl");
+        let result = serde_json::json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "tool_result", "content": "x".repeat(64 << 10) }] } });
+        let mut lines = reply("m1", serde_json::json!({ "type": "text", "text": "First" }), usage(1, 0, 0, 1));
+        lines.extend(std::iter::repeat_n(format!("{result}\n"), (READ_CAP / (64 << 10)) as usize + 8));
+        lines.push_str(&reply("m2", serde_json::json!({ "type": "text", "text": "Last" }), usage(1, 0, 0, 1)));
+        std::fs::write(&path, lines).unwrap();
+        let mut t = Transcript::default();
+        t.update(&path, tmp.path());
+        assert!(t.counting() && t.usage().is_none(), "not all read yet");
+        assert_eq!(t.steps(&path, tmp.path()).last().map(|s| s.text.as_str()), Some("Last"), "the last steps come from its end meanwhile");
+        t.update(&path, tmp.path());
+        assert!(!t.counting());
+        assert_eq!(t.usage().map(|u| u.total()), Some(4));
+        assert_eq!(t.steps(&path, tmp.path()).iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["First", "Last"]);
     }
 
     #[test]

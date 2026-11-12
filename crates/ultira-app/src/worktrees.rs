@@ -419,7 +419,8 @@ impl Hub {
         let id = agent.session_id.clone();
         let spared = self.cleanup.spared.contains(&id);
         let target = agent.clone();
-        let about = [Some(agent.tool.name().to_string()), crate::insight::run_time(agent).map(|d| format!("open {}", crate::insight::duration(d))), agent.usage.map(|u| format!("{} tokens", crate::insight::tokens(u.total())))];
+        let tokens = (agent.usage.is_some() || agent.counting).then(|| crate::insight::tokens_short(agent));
+        let about = [Some(agent.tool.name().to_string()), crate::insight::run_time(agent).map(|d| format!("open {}", crate::insight::duration(d))), tokens];
         ui::table_row(SharedString::from(format!("wtv-orphan-{id}")), false)
             .min_h(px(64.))
             .py_2()
