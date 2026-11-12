@@ -185,6 +185,11 @@ impl Hub {
         status.merged_branches().into_iter().filter(|(b, kept)| kept.is_none() && !pinned(b)).map(|(b, _)| b).collect()
     }
 
+    /// Fetch all, Pull all or a cleanup is going: another waits until it's over.
+    pub(crate) fn bulk_running(&self) -> bool {
+        self.bulk.job.as_ref().is_some_and(|j| !j.finished)
+    }
+
     /// Merged branches to delete or finished worktrees to remove.
     pub(crate) fn needs_cleanup(&self, index: usize) -> bool {
         !self.cleanup_branches(index).is_empty() || !self.finished_worktrees(index).is_empty()
@@ -219,16 +224,16 @@ impl Hub {
         Repo { path: p.path.clone(), name: p.name.clone(), origin, busy: self.main_checkout_busy(index), branches }
     }
 
-    /// Fetches origin in every listed project; nothing in a checkout changes.
-    fn fetch_all(&mut self, cx: &mut Context<Self>) {
-        let repos = self.visible.iter().map(|&i| self.job_repo(i, Vec::new())).collect();
+    /// Fetches origin in `projects`; nothing in a checkout changes.
+    pub(crate) fn fetch_all(&mut self, projects: &[usize], cx: &mut Context<Self>) {
+        let repos = projects.iter().map(|&i| self.job_repo(i, Vec::new())).collect();
         self.run_job(Kind::Fetch, repos, cx);
     }
 
-    /// Fetches every listed project, then fast-forwards its checked-out branch wherever nothing
-    /// is in the way ([`ultira_git::pull_plan`]); the others stay as they are, with why.
-    fn pull_all(&mut self, cx: &mut Context<Self>) {
-        let repos = self.visible.iter().map(|&i| self.job_repo(i, Vec::new())).collect();
+    /// Fetches `projects`, then fast-forwards each checked-out branch wherever nothing is in the
+    /// way ([`ultira_git::pull_plan`]); the others stay as they are, with why.
+    pub(crate) fn pull_all(&mut self, projects: &[usize], cx: &mut Context<Self>) {
+        let repos = projects.iter().map(|&i| self.job_repo(i, Vec::new())).collect();
         self.run_job(Kind::Pull, repos, cx);
     }
 
@@ -397,10 +402,9 @@ impl Hub {
         );
     }
 
-    /// Opens the confirm for deleting the merged branches of the listed projects.
-    fn ask_branch_cleanup(&mut self, cx: &mut Context<Self>) {
-        let repos: Vec<AskRepo> = self
-            .visible
+    /// Opens the confirm for deleting the merged branches of `projects`.
+    pub(crate) fn ask_branch_cleanup(&mut self, projects: &[usize], cx: &mut Context<Self>) {
+        let repos: Vec<AskRepo> = projects
             .iter()
             .filter_map(|&i| {
                 let p = &self.projects[i];
@@ -488,7 +492,7 @@ impl Hub {
             .gap_2()
             .child(
                 action("fetch-all", IconName::CloudDownload, label("Fetch"), busy_tip(format!("Fetches origin in {scope}, so behind counts and deleted remote branches are current. Changes no checkout.")), can)
-                    .when(can, |el| el.on_click(cx.listener(|this, _, _, cx| this.fetch_all(cx)))),
+                    .when(can, |el| el.on_click(cx.listener(|this, _, _, cx| this.fetch_all(&this.visible.clone(), cx)))),
             )
             .child(
                 action(
@@ -498,11 +502,11 @@ impl Hub {
                     busy_tip(format!("Fetches {scope}, then fast-forwards each checked-out branch. Uncommitted files, local commits, no upstream or an agent at work: left as it is, and it says why.")),
                     can,
                 )
-                .when(can, |el| el.on_click(cx.listener(|this, _, _, cx| this.pull_all(cx)))),
+                .when(can, |el| el.on_click(cx.listener(|this, _, _, cx| this.pull_all(&this.visible.clone(), cx)))),
             )
             .child(
                 action("clean-up", IconName::BrushCleaning, if to_clean > 0 { format!("Clean up {}", branches(to_clean)) } else { "Clean up".into() }, busy_tip(clean_tip), can_clean)
-                    .when(can_clean, |el| el.on_click(cx.listener(|this, _, _, cx| this.ask_branch_cleanup(cx)))),
+                    .when(can_clean, |el| el.on_click(cx.listener(|this, _, _, cx| this.ask_branch_cleanup(&this.visible.clone(), cx)))),
             )
     }
 

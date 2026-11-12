@@ -1,6 +1,7 @@
 //! Cmd-K: one launcher over everything Ultira knows (tickets, pull requests, projects, branches,
-//! agents and the shortcut table's actions), the same on every page. It never filters a list
-//! behind it: picking a result goes there, Esc leaves the page as it was.
+//! agents) and what can be done with it: first the commands for the page's subject (see
+//! `commands`), then those that work anywhere; `>` lists only commands. It never filters a list
+//! behind it: picking a result goes there or runs it, Esc leaves the page as it was.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -12,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::{IssueSummary, JiraError};
 
+use crate::commands::{Command, Run};
 use crate::hub::{Hub, View};
 use crate::jira_status::Trouble;
 use crate::matcher::{Score, score};
@@ -23,6 +25,10 @@ use crate::ui;
 pub(crate) const CONTEXT: &str = "Palette";
 /// Results shown per group; the header says how many more match.
 const GROUP_ROWS: usize = 5;
+/// Commands shown for the page's subject: more of them are the point of opening the palette there.
+const SUBJECT_ROWS: usize = 10;
+/// Typed first, lists only commands.
+const COMMANDS_ONLY: char = '>';
 /// Typing pauses this long before an unknown ticket key is asked of Jira.
 const LOOKUP_DELAY: Duration = Duration::from_millis(300);
 
@@ -62,6 +68,8 @@ impl Lookup {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
+    /// The page subject's commands, headed by its name.
+    Subject,
     Tickets,
     PullRequests,
     Projects,
@@ -73,13 +81,18 @@ enum Group {
 impl Group {
     fn label(self) -> &'static str {
         match self {
+            Group::Subject => "",
             Group::Tickets => "Tickets",
             Group::PullRequests => "Pull requests",
             Group::Projects => "Projects",
             Group::Branches => "Branches",
             Group::Agents => "Agents",
-            Group::Actions => "Actions",
+            Group::Actions => "Commands",
         }
+    }
+
+    fn rows(self) -> usize {
+        if self == Group::Subject { SUBJECT_ROWS } else { GROUP_ROWS }
     }
 }
 
@@ -91,7 +104,7 @@ enum Target {
     Branch(usize, String),
     /// An agent's session id.
     Agent(String),
-    Action(Box<dyn Action>),
+    Command(Run),
 }
 
 struct Hit {
@@ -100,13 +113,14 @@ struct Hit {
     hex: u32,
     title: String,
     detail: String,
-    /// Shortcut keys, for actions.
+    /// Shortcut keys, for commands.
     keys: Option<String>,
     target: Target,
 }
 
 struct Section {
     group: Group,
+    label: String,
     /// How many match in all (only the first [`GROUP_ROWS`] are shown).
     total: usize,
     hits: Vec<Hit>,
@@ -131,6 +145,15 @@ fn exact_key(query: &str) -> Option<String> {
     ultira_git::issue_key(&upper).filter(|k| *k == upper)
 }
 
+/// The query without a leading `>`, and whether it had one.
+fn commands_only(query: &str) -> (&str, bool) {
+    let query = query.trim_start();
+    match query.strip_prefix(COMMANDS_ONLY) {
+        Some(rest) => (rest, true),
+        None => (query, false),
+    }
+}
+
 impl Palette {
     /// What is typed, trimmed and lowercase.
     pub(crate) fn query(&self, cx: &App) -> String {
@@ -145,7 +168,7 @@ impl Hub {
             crate::shortcuts::focus_all(&palette.input.clone(), window, cx);
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tickets, pull requests, projects, branches, agents, actions"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tickets, pull requests, projects, branches, agents · > for commands"));
         let events = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::Change => this.palette_typed(cx),
             InputEvent::PressEnter { secondary, .. } => this.pick(*secondary, window, cx),
@@ -173,6 +196,10 @@ impl Hub {
         palette.cursor = 0;
         palette.scroll.scroll_to_item(0);
         let query = palette.query(cx);
+        if commands_only(&query).1 {
+            cx.notify();
+            return;
+        }
         let typed_key = exact_key(&query);
         let key = typed_key.clone().filter(|k| !palette.lookups.contains_key(k));
         // A key no list has is asked by key; anything else that isn't a key, by its words.
@@ -217,7 +244,7 @@ impl Hub {
 
     fn palette_move(&mut self, by: isize, cx: &mut Context<Self>) {
         let Some(palette) = &self.palette else { return };
-        let sections = self.palette_sections(&palette.input.read(cx).value());
+        let sections = self.palette_sections(&palette.input.read(cx).value(), cx);
         let len: usize = sections.iter().map(|s| s.hits.len()).sum();
         if len == 0 {
             return;
@@ -246,14 +273,14 @@ impl Hub {
     /// The highlighted result's title, to find it again once an answer from Jira changed the list.
     pub(crate) fn palette_highlight(&self, cx: &App) -> Option<String> {
         let palette = self.palette.as_ref()?;
-        self.palette_sections(&palette.input.read(cx).value()).into_iter().flat_map(|s| s.hits).nth(palette.cursor).map(|h| h.title)
+        self.palette_sections(&palette.input.read(cx).value(), cx).into_iter().flat_map(|s| s.hits).nth(palette.cursor).map(|h| h.title)
     }
 
     /// Puts the highlight back on the result titled `title` (the first one if it's gone): results
     /// arriving while you pick must not slide another one under the highlight, and Enter.
     pub(crate) fn keep_palette_highlight(&mut self, title: Option<String>, cx: &mut Context<Self>) {
         let Some(palette) = &self.palette else { return };
-        let mut hits = self.palette_sections(&palette.input.read(cx).value()).into_iter().flat_map(|s| s.hits);
+        let mut hits = self.palette_sections(&palette.input.read(cx).value(), cx).into_iter().flat_map(|s| s.hits);
         let at = title.and_then(|title| hits.position(|h| h.title == title)).unwrap_or(0);
         if let Some(palette) = self.palette.as_mut() {
             palette.cursor = at;
@@ -261,16 +288,16 @@ impl Hub {
         self.palette_move(0, cx);
     }
 
-    /// Enter (or a click) on the highlighted result: go there. `secondary` (Cmd) opens it in the
-    /// IDE where that means something, else does the same as Enter.
+    /// Enter (or a click) on the highlighted result: go there, or run it. `secondary` (Cmd) opens
+    /// it in the IDE where that means something, else does the same as Enter.
     fn pick(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(palette) = &self.palette else { return };
         let cursor = palette.cursor;
-        let Some(hit) = self.palette_sections(&palette.input.read(cx).value()).into_iter().flat_map(|s| s.hits).nth(cursor) else { return };
+        let Some(hit) = self.palette_sections(&palette.input.read(cx).value(), cx).into_iter().flat_map(|s| s.hits).nth(cursor) else { return };
         let ide = if secondary { self.ide_open(&hit.target) } else { None };
         self.palette = None;
         self.modal_open = false;
-        // The page takes focus (an action may move it on, to a field it opens).
+        // The page takes focus (a command may move it on, to a field it opens).
         window.focus(&self.focus, cx);
         match (hit.target, ide) {
             (target, Some(_)) => self.open_target_in_ide(target, cx),
@@ -291,8 +318,7 @@ impl Hub {
                     self.open_agent(&agent, cx);
                 }
             }
-            // Dispatched once this update is over: the handlers update the hub themselves.
-            (Target::Action(action), None) => window.dispatch_action(action, cx),
+            (Target::Command(run), None) => run(self, window, cx),
         }
         cx.notify();
     }
@@ -303,7 +329,7 @@ impl Hub {
         let (project, what, branch) = match target {
             Target::Project(index) => (*index, "", None),
             Target::Agent(id) => (self.agent_project(self.agents.iter().find(|a| &a.session_id == id)?)?, "folder ", None),
-            Target::Action(_) => return None,
+            Target::Command(_) => return None,
             _ => {
                 let (index, branch) = self.target_branch(target)?;
                 (index, "branch ", Some(branch))
@@ -321,7 +347,7 @@ impl Hub {
             Target::Branch(index, branch) => Some((*index, branch.clone())),
             Target::Ticket(key) => self.ticket_branch(key),
             Target::Pr(id) => self.pr_branch(id),
-            Target::Project(_) | Target::Agent(_) | Target::Action(_) => None,
+            Target::Project(_) | Target::Agent(_) | Target::Command(_) => None,
         }
     }
 
@@ -366,26 +392,34 @@ impl Hub {
         Some((index, branch))
     }
 
-    /// The results for `query`, grouped; the group with the best match comes first.
-    fn palette_sections(&self, query: &str) -> Vec<Section> {
+    /// The results for `query`, grouped; the group with the best match comes first, the page
+    /// subject's commands when nothing matches better.
+    fn palette_sections(&self, query: &str, cx: &App) -> Vec<Section> {
+        let (query, only_commands) = commands_only(query);
         let q = query.trim().to_lowercase();
-        let mut groups: Vec<(Group, Vec<Hit>)> = vec![
-            (Group::Tickets, self.ticket_hits(&q)),
-            (Group::PullRequests, self.pr_hits(&q)),
-            (Group::Projects, self.project_hits(&q)),
-            (Group::Branches, if q.is_empty() { Vec::new() } else { self.branch_hits(&q) }),
-            (Group::Agents, self.agent_hits(&q)),
-            (Group::Actions, self.action_hits(&q)),
-        ];
+        let subject = self.subject(cx);
+        let subject_name = subject.as_ref().map(|s| s.name.clone()).unwrap_or_default();
+        let mut groups: Vec<(Group, Vec<Hit>)> = vec![(Group::Subject, command_hits(&q, subject.map(|s| s.commands).unwrap_or_default()))];
+        if !only_commands {
+            groups.extend([
+                (Group::Tickets, self.ticket_hits(&q)),
+                (Group::PullRequests, self.pr_hits(&q)),
+                (Group::Projects, self.project_hits(&q)),
+                (Group::Branches, if q.is_empty() { Vec::new() } else { self.branch_hits(&q) }),
+                (Group::Agents, self.agent_hits(&q)),
+            ]);
+        }
+        groups.push((Group::Actions, command_hits(&q, self.global_commands())));
         let mut sections: Vec<Section> = groups
             .drain(..)
             .filter(|(_, hits)| !hits.is_empty())
             .map(|(group, mut hits)| {
-                // Stable: equal scores keep each source's own order (recent, pinned first…).
+                // Stable: equal scores keep each source's own order (recent, pinned, likeliest first…).
                 hits.sort_by_key(|h| h.rank);
                 let total = hits.len();
-                hits.truncate(GROUP_ROWS);
-                Section { group, total, hits }
+                hits.truncate(group.rows());
+                let label = if group == Group::Subject { subject_name.clone() } else { group.label().to_string() };
+                Section { group, label, total, hits }
             })
             .collect();
         sections.sort_by_key(|s| (s.hits[0].rank, s.group));
@@ -530,19 +564,10 @@ impl Hub {
             .collect()
     }
 
-    fn action_hits(&self, q: &str) -> Vec<Hit> {
-        crate::shortcuts::palette_actions(self.page_id())
-            .into_iter()
-            .filter_map(|(label, keys, action)| {
-                Some(Hit { rank: own(score(q, &[label])?), icon: IconName::Zap, hex: theme::AMBER, title: label.to_string(), detail: String::new(), keys: Some(keys), target: Target::Action(action) })
-            })
-            .collect()
-    }
-
     pub(crate) fn render_palette(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let palette = self.palette.as_ref()?;
         let query = palette.input.read(cx).value().to_string();
-        let sections = self.palette_sections(&query);
+        let sections = self.palette_sections(&query, cx);
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut at = 0;
         let mut chosen = None;
@@ -556,7 +581,7 @@ impl Hub {
                     .pb_1()
                     .text_size(px(12.))
                     .text_color(c(TEXT_FAINT))
-                    .child(div().flex_1().child(section.group.label()))
+                    .child(div().flex_1().min_w_0().truncate().child(section.label))
                     .child(more)
                     .into_any_element(),
             );
@@ -581,7 +606,7 @@ impl Hub {
                 Some(agent) => self.jump(agent).map_or_else(|| "Show what it left".into(), |jump| self.jump_words(agent, &jump).2),
                 None => "Go to agent".into(),
             },
-            Target::Action(_) => "Run".into(),
+            Target::Command(_) => "Run".into(),
         });
         let in_ide = chosen.as_ref().and_then(|hit| self.ide_open(&hit.target));
         let hint = |keys: &'static str, text: String| h_flex().gap_1p5().child(ui::kbd(keys).flex_shrink_0()).child(div().min_w_0().truncate().child(text));
@@ -650,7 +675,7 @@ impl Hub {
                                             .gap_1()
                                             .py_8()
                                             .child(div().text_size(px(15.)).text_color(c(TEXT_MUTED)).child(format!("Nothing matches “{}”", query.trim())))
-                                            .child(ui::faint("Search by ticket key, title or text, PR number, project, branch, agent or action.")),
+                                            .child(ui::faint("Search by ticket key, title or text, PR number, project, branch, agent or command; > lists only commands.")),
                                     )
                                 }),
                         )
@@ -713,11 +738,19 @@ impl Hub {
     }
 }
 
+/// Commands that match `q`, by their title and what they say beside it.
+fn command_hits(q: &str, commands: Vec<Command>) -> Vec<Hit> {
+    commands
+        .into_iter()
+        .filter_map(|c| Some(Hit { rank: own(score(q, &[&c.title, &c.detail])?), icon: c.icon, hex: theme::AMBER, title: c.title, detail: c.detail, keys: c.keys, target: Target::Command(c.run) }))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use ultira_atlassian::JiraError;
 
-    use super::{Lookup, exact_key, own_or_branch};
+    use super::{Lookup, commands_only, exact_key, own_or_branch};
 
     #[test]
     fn a_ticket_that_matches_its_own_text_beats_a_branch_name() {
@@ -736,6 +769,13 @@ mod tests {
         assert!(matches!(failed(401), Lookup::Unanswered("Jira rejected the saved token")));
         assert!(matches!(failed(503), Lookup::Unanswered("Jira unavailable")));
         assert!(matches!(Lookup::of(Err(anyhow::anyhow!("connection refused"))), Lookup::Unanswered("Jira unavailable")));
+    }
+
+    #[test]
+    fn a_leading_angle_bracket_asks_for_commands() {
+        assert_eq!(commands_only(">approve"), ("approve", true));
+        assert_eq!(commands_only("  > merge"), (" merge", true));
+        assert_eq!(commands_only("approve"), ("approve", false));
     }
 
     #[test]

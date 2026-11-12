@@ -47,6 +47,11 @@ pub(crate) struct Comments {
 }
 
 impl Comments {
+    /// The comments shown, newest first (none before the first list comes in).
+    pub(crate) fn shown(&self) -> &[ultira_forge::Comment] {
+        self.list.as_deref().unwrap_or_default()
+    }
+
     /// A comment of yours just posted, listed until the next fetch has it.
     pub(crate) fn add_posted(&mut self, comment: ultira_forge::Comment) {
         if let Some(list) = self.list.as_mut() {
@@ -755,7 +760,7 @@ impl Hub {
     }
 
     /// The local clone and branch Check out uses, or why there is none.
-    fn checkout_target(&self, pr: &PullRequest) -> Result<(usize, String), String> {
+    pub(crate) fn checkout_target(&self, pr: &PullRequest) -> Result<(usize, String), String> {
         match (self.pr_project(pr), &pr.source_branch) {
             (Some(index), Some(branch)) if !pr.from_fork => Ok((index, branch.clone())),
             _ => Err(checkout_blocker(pr)),
@@ -830,7 +835,7 @@ impl Hub {
     }
 
     /// Why you can't approve `pr` from here, if you can't.
-    fn can_approve(&self, pr: &PullRequest) -> Result<(), &'static str> {
+    pub(crate) fn can_approve(&self, pr: &PullRequest) -> Result<(), &'static str> {
         let me = self.me_names();
         if !pr.state.is_open() {
             Err("it isn't open")

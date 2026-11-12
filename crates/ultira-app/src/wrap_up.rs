@@ -284,13 +284,23 @@ impl Hub {
     /// there is nothing to wrap up. The Working-on card's last step, and the palette's.
     pub(crate) fn wrap_up(&mut self, cx: &mut Context<Self>) {
         let open = self.current_issue().filter(|_| self.ticket_open).map(|i| i.summary.key.clone());
-        let Some(key) = self.context.as_ref().map(|c| c.key.clone()).or(open) else {
-            self.toast(ToastKind::Info, "Pin the ticket you're working on to wrap it up", None);
-            cx.notify();
-            return;
-        };
-        let merged = self.prs_for_ticket(&key).pull_requests.into_iter().filter(|pr| pr.state == PrState::Merged).max_by(|a, b| a.updated.cmp(&b.updated));
-        match merged {
+        match self.context.as_ref().map(|c| c.key.clone()).or(open) {
+            Some(key) => self.wrap_up_for(key, cx),
+            None => {
+                self.toast(ToastKind::Info, "Pin the ticket you're working on to wrap it up", None);
+                cx.notify();
+            }
+        }
+    }
+
+    /// The ticket's latest merged PR, the one its wrap-up is about.
+    pub(crate) fn merged_pr_of(&self, key: &str) -> Option<PullRequest> {
+        self.prs_for_ticket(key).pull_requests.into_iter().filter(|pr| pr.state == PrState::Merged).max_by(|a, b| a.updated.cmp(&b.updated))
+    }
+
+    /// The wrap-up sheet for the ticket's latest merged PR, or why there is nothing to wrap up.
+    pub(crate) fn wrap_up_for(&mut self, key: String, cx: &mut Context<Self>) {
+        match self.merged_pr_of(&key) {
             Some(pr) => self.open_wrap_up(pr, cx),
             None => {
                 let text = if self.ticket_prs_loading(&key) { format!("Still looking up the pull requests of {key}") } else { format!("Nothing to wrap up: no pull request of {key} is merged") };
@@ -380,7 +390,7 @@ impl Hub {
     }
 
     /// Opens the sheet for the merged `pr` and asks Jira and git what's left.
-    fn open_wrap_up(&mut self, pr: PullRequest, cx: &mut Context<Self>) {
+    pub(crate) fn open_wrap_up(&mut self, pr: PullRequest, cx: &mut Context<Self>) {
         if self.wrap_ups.sheet.as_ref().is_some_and(|s| s.pr.same_as(&pr) && s.ran.is_none()) {
             return;
         }

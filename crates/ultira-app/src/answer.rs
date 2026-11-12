@@ -61,9 +61,18 @@ pub(crate) struct Ask {
     reply: Reply,
 }
 
+impl Ask {
+    /// What it asks to do ("run npm test"), in plain text: toasts and notifications show `code`
+    /// marks as they are.
+    pub(crate) fn step(&self) -> String {
+        let step = ultira_agents::describe_call(&self.tool, &self.input);
+        ui::inline_code(step.strip_prefix("to ").unwrap_or(&step)).0
+    }
+}
+
 /// What the text box under a row is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Purpose {
+pub(crate) enum Purpose {
     Reply,
     Nudge,
     /// The note that goes with denying request `id`.
@@ -175,9 +184,7 @@ impl Hub {
         if self.answering.composer.as_ref().is_some_and(|c| c.purpose == Purpose::DenyNote(id)) {
             self.answering.composer = None;
         }
-        let step = ultira_agents::describe_call(&ask.tool, &ask.input);
-        // A toast shows `code` marks as they are.
-        let step = ui::inline_code(step.strip_prefix("to ").unwrap_or(&step)).0;
+        let step = ask.step();
         let text = match &verdict {
             Verdict::Allow => format!("Allowed: “{}” may {step}", agent.title()),
             Verdict::Deny(_) => format!("Denied: “{}” won't {step}", agent.title()),
@@ -259,7 +266,7 @@ impl Hub {
         self.ask(confirm.run(move |this, cx| this.answer_agent(&id, Answer::Stop, cx)), cx);
     }
 
-    fn open_answer_box(&mut self, agent: &Agent, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_answer_box(&mut self, agent: &Agent, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
         let (placeholder, text) = match purpose {
             Purpose::Reply => ("Your reply", ""),
             Purpose::Nudge if agent.status == "idle" => ("What it should do", NUDGE_IDLE),

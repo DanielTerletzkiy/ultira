@@ -32,6 +32,8 @@ enum Way {
     Plan(Switching),
     /// Stash the main checkout's changes and switch it.
     Stash,
+    /// A new worktree, asked for by name: the main checkout stays as it is.
+    Worktree,
 }
 
 impl Hub {
@@ -118,6 +120,12 @@ impl Hub {
         self.ask(ask.run(way(Way::Plan(Switching::IfClean))), cx);
     }
 
+    /// Opens `branch` in a new worktree and the project's IDE, though the main checkout could
+    /// switch to it.
+    pub(crate) fn open_in_new_worktree(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
+        self.checkout(index, branch, Way::Worktree, true, None, cx);
+    }
+
     /// How far opening a branch may change the project's main checkout.
     pub(crate) fn switching(&self, index: usize) -> Switching {
         if self.main_checkout_busy(index) { Switching::Never } else { Switching::IfClean }
@@ -143,6 +151,7 @@ impl Hub {
                 let result = match way {
                     Way::Plan(switching) => ultira_git::checkout_branch(&work_repo, &work_branch, switching, None),
                     Way::Stash => ultira_git::stash_and_switch(&work_repo, &work_branch),
+                    Way::Worktree => ultira_git::checkout_branch(&work_repo, &work_branch, Switching::Never, None),
                 };
                 // Changes stashed when you left this branch wait for you here.
                 let waiting = result.as_ref().is_ok_and(|o| matches!(o.checkout, Checkout::Switched(_))).then(|| ultira_git::left_stash(&work_repo, &work_branch)).flatten();
@@ -161,6 +170,7 @@ impl Hub {
                             format!("switched · your changes on {} are stashed until you switch back", from.as_deref().unwrap_or("the branch you left"))
                         }
                         Checkout::Switched(_) => "switched".to_string(),
+                        Checkout::NewWorktree(path, _) if matches!(way, Way::Worktree) => format!("new worktree {}", short_home(path)),
                         Checkout::NewWorktree(path, reason) => match at {
                             Some(at) => format!("new worktree {}, as {}", short_home(path), this.worktree_reason(at, *reason)),
                             None => format!("new worktree {}", short_home(path)),
@@ -313,7 +323,7 @@ impl Hub {
 
     /// Opens the project in another IDE this once: Ultira doesn't count it as the IDE used
     /// last, so the project keeps opening where it did.
-    fn open_once(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn open_once(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
         let Some(ide) = self.catalog.ide(ide_id).cloned() else { return };
         match crate::sandbox::open_in_ide(&ide, &path) {
             Ok(()) => {
@@ -345,7 +355,7 @@ impl Hub {
 
     /// Fetches origin, or pulls (fetch, then fast-forward only), then says where the checked-out
     /// branch stands.
-    fn sync_project(&mut self, path: PathBuf, pull: bool, cx: &mut Context<Self>) {
+    pub(crate) fn sync_project(&mut self, path: PathBuf, pull: bool, cx: &mut Context<Self>) {
         let Some(name) = self.projects.iter().find(|p| p.path == path).map(|p| p.name.clone()) else { return };
         let busy = format!("{} {name}…", if pull { "Pulling" } else { "Fetching" });
         self.set_message(busy.clone());

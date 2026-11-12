@@ -346,7 +346,7 @@ impl Hub {
                     .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT_MUTED)))
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))
                     .child(Icon::new(IconName::Search).small())
-                    .child(div().flex_1().text_size(px(14.)).child("Search…"))
+                    .child(div().flex_1().text_size(px(14.)).child("Search or run…"))
                     .child(ui::kbd("⌘K")),
             )
             .child(v_flex().id("view-list").flex_1().min_h_0().overflow_y_scroll().gap(px(2.)).children(list))

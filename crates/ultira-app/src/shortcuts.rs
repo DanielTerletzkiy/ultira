@@ -109,7 +109,7 @@ fn table() -> Vec<Shortcut> {
         s!("cmd-4", "⌘4", GoProjects, Scope::Always, "Go to Projects"),
         s!("cmd-5", "⌘5", GoAgents, Scope::Always, "Go to Agents"),
         s!("cmd-,", "⌘,", GoSettings, Scope::Always, "Open Settings"),
-        s!("cmd-k", "⌘K", SearchEverything, Scope::Always, "Search tickets, PRs, projects, branches, agents, actions"),
+        s!("cmd-k", "⌘K", SearchEverything, Scope::Always, "Search everything or run a command (type > for commands only)"),
         s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
         s!("escape", "Esc", Dismiss, Scope::Always, "Clear the search or filter · leave the field · close · back to the list"),
         // macOS delivers the produced character (Shift+/ on US, Shift+ß on German) as `?`.
@@ -413,7 +413,7 @@ impl Hub {
     }
 
     /// The ticket under the Tickets list's cursor, if the search leaves it in the list.
-    fn ticket_cursor(&self, cx: &App) -> Option<&IssueSummary> {
+    pub(crate) fn ticket_cursor(&self, cx: &App) -> Option<&IssueSummary> {
         let key = self.selected_issue.as_ref()?;
         self.filtered_issues(cx).into_iter().find(|i| &i.key == key)
     }
@@ -521,7 +521,7 @@ impl Hub {
     }
 
     /// The agent under the Agents page's cursor, if the filters leave it listed.
-    fn agent_cursor(&self) -> Option<&ultira_agents::Agent> {
+    pub(crate) fn agent_cursor(&self) -> Option<&ultira_agents::Agent> {
         let id = self.agents_page.cursor.as_ref()?;
         self.listed_agents().into_iter().find(|a| &a.session_id == id)
     }
@@ -594,7 +594,7 @@ impl Hub {
                                 .when(!here.is_empty(), |el| el.child(section("On this page", here)))
                                 .child(section("Everywhere", everywhere)),
                         )
-                        .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child("Single keys pause while you type in a field. In a search, Enter goes to the results."))
+                        .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child("Single keys pause while you type in a field. In a search, Enter goes to the results. ⌘K runs these and more by name: type > for commands only."))
                         .trap("shortcuts", &self.shortcuts_focus),
                 )
                 .into_any_element(),
@@ -602,14 +602,14 @@ impl Hub {
     }
 }
 
-/// The shortcut table as palette actions (label, keys, action): what works on `page` and
-/// everywhere, minus the keys that only move around a list or open the palette itself.
+/// The shortcut table as palette commands (label, keys, action): what works on `page` and
+/// everywhere, minus the keys that only move around a list or open the palette itself, and those
+/// that act on the page's subject: the palette names it in its own commands for them.
 pub(crate) fn palette_actions(page: &str) -> Vec<(&'static str, String, Box<dyn Action>)> {
     let mut out: Vec<(&'static str, String, Box<dyn Action>)> = Vec::new();
     for s in table() {
         let action = s.binding.action();
-        let kind = action.as_any();
-        if kind.is::<SearchEverything>() || kind.is::<Dismiss>() || kind.is::<Next>() || kind.is::<Prev>() || kind.is::<OpenSelected>() || kind.is::<SwitchBranch>() {
+        if !in_palette(action) {
             continue;
         }
         if let Scope::Pages(pages) = s.scope
@@ -625,6 +625,25 @@ pub(crate) fn palette_actions(page: &str) -> Vec<(&'static str, String, Box<dyn 
     out
 }
 
+fn in_palette(action: &dyn Action) -> bool {
+    let kind = action.as_any();
+    let moves = kind.is::<SearchEverything>() || kind.is::<Dismiss>() || kind.is::<Next>() || kind.is::<Prev>() || kind.is::<OpenSelected>() || kind.is::<SwitchBranch>();
+    let ticket = kind.is::<PinTicket>() || kind.is::<StartAgent>() || kind.is::<FocusComment>() || kind.is::<ChangeStatus>() || kind.is::<OpenInBrowser>();
+    let pr = kind.is::<CheckOutPr>() || kind.is::<CopyBranch>() || kind.is::<ApprovePr>() || kind.is::<UnapprovePr>() || kind.is::<RequestChanges>() || kind.is::<CommentOnPr>();
+    let pr = pr || kind.is::<DeclinePr>() || kind.is::<ReadyForReview>() || kind.is::<OpenBuild>() || kind.is::<MergePr>();
+    !(moves || ticket || pr || kind.is::<OpenInIde>())
+}
+
+/// The keys that run `action` on `page` ("A"), shown beside the palette's command that does the same.
+pub(crate) fn keys_for(action: &dyn Action, page: &str) -> Option<String> {
+    let keys: Vec<&str> = table()
+        .into_iter()
+        .filter(|s| s.binding.action().partial_eq(action) && !matches!(s.scope, Scope::Pages(pages) if !pages.contains(&page)))
+        .map(|s| s.keys)
+        .collect();
+    (!keys.is_empty()).then(|| keys.join(" "))
+}
+
 /// Focuses a search with its text selected, so typing replaces it.
 pub(crate) fn focus_all(input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Hub>) {
     input.update(cx, |s, cx| {
@@ -635,7 +654,7 @@ pub(crate) fn focus_all(input: &Entity<InputState>, window: &mut Window, cx: &mu
 
 #[cfg(test)]
 mod tests {
-    use super::{Scope, table};
+    use super::{ApprovePr, GoHome, OpenInBrowser, Scope, keys_for, palette_actions, table};
 
     #[test]
     fn no_key_is_bound_twice_on_the_same_page() {
@@ -652,5 +671,16 @@ mod tests {
                 assert!(!clash, "{} is bound to both '{}' and '{}'", a.keys, a.label, b.label);
             }
         }
+    }
+
+    #[test]
+    fn a_command_shows_the_keys_that_do_the_same_on_its_page() {
+        assert_eq!(keys_for(&ApprovePr, "pulls").as_deref(), Some("A"));
+        assert_eq!(keys_for(&ApprovePr, "home"), None);
+        assert_eq!(keys_for(&OpenInBrowser, "ticket").as_deref(), Some("O"));
+        assert_eq!(keys_for(&GoHome, "settings").as_deref(), Some("⌘1"));
+        // The subject's own commands name it: the table's unnamed "Approve it" stays out.
+        assert!(!palette_actions("pulls").iter().any(|(label, ..)| *label == "Approve it"));
+        assert!(palette_actions("pulls").iter().any(|(label, ..)| *label == "Next quick filter"));
     }
 }

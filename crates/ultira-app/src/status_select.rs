@@ -109,6 +109,11 @@ impl Hub {
         options
     }
 
+    /// Where the open ticket can be moved, in the menu's order.
+    pub(crate) fn status_moves(&self) -> Vec<Transition> {
+        self.status_options().into_iter().map(|o| o.transition).collect()
+    }
+
     /// The `S` shortcut on a ticket page.
     pub(crate) fn open_status_menu(&mut self, cx: &mut Context<Self>) {
         if !self.status_options().is_empty() {

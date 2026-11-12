@@ -8,6 +8,7 @@ mod branch_dialog;
 mod brief;
 mod bulk;
 mod cleanup;
+mod commands;
 mod closed;
 mod confirm;
 mod details;
