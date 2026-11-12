@@ -11,7 +11,7 @@ socket. See README.md next to this script.
                    | key COMBO | type TEXT | wait MS | size | quit         (click: --mods cmd-shift)
   sbx shot <name> [path]                 (same as: sbx drive <name> shot [path])
   sbx log <name> [-n N] [-f] [--mock|--app]
-  sbx ctl <name> state | events | event NAME | ratelimit on|off|auto | log
+  sbx ctl <name> state | events | event NAME | ratelimit on|off|auto | jira 401|403|429|503|off | log
   sbx env <name> | sbx path <name>
 """
 
@@ -612,8 +612,10 @@ def cmd_ctl(args):
         url = "/__control/event?name=" + urllib.parse.quote(args.arg, safe="")
     elif what == "ratelimit" and args.arg in ("on", "off", "auto"):
         url = "/__control/ratelimit?on=" + {"on": "1", "off": "0", "auto": "auto"}[args.arg]
+    elif what == "jira" and args.arg in ("401", "403", "429", "503", "off"):
+        url = "/__control/jira?fail=" + args.arg
     else:
-        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto")
+        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto | jira 401|403|429|503|off")
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{url}", timeout=10) as resp:
             body = json.loads(resp.read().decode())
@@ -685,7 +687,7 @@ def main():
     p.add_argument("--app", action="store_true", help="the app's stdout/stderr instead")
     p.set_defaults(func=cmd_log)
 
-    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, log")
+    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, jira 401|403|429|503|off, log")
     p.add_argument("name")
     p.add_argument("what")
     p.add_argument("arg", nargs="?")

@@ -22,7 +22,11 @@ impl Hub {
     /// neutral (red would read as an alert) and the tooltip says what they count.
     fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let doing = self.assigned.iter().filter(|i| i.status.category == StatusCategory::InProgress).count();
-        let tickets = (doing > 0).then(|| (doing.to_string(), format!("Tickets · {doing} in progress")));
+        let tickets = match (self.jira_note(), self.tickets_known()) {
+            (Some(note), false) => Some(("—".to_string(), format!("Tickets · {note}"))),
+            (note, _) if doing > 0 => Some((doing.to_string(), format!("Tickets · {doing} in progress{}", note.map(|n| format!(" · {n}")).unwrap_or_default()))),
+            _ => None,
+        };
         let prs = match (self.review_count(), crate::pulls::unavailable(&self.reviewing)) {
             (None, Some(note)) => Some(("—".to_string(), format!("Pull requests · {note}"))),
             (Some(n), note) if n > 0 => Some((n.to_string(), format!("Pull requests · {n} need{} your review{}", if n == 1 { "s" } else { "" }, note.map(|n| format!(" · {n}")).unwrap_or_default()))),
@@ -111,8 +115,10 @@ impl Hub {
                 out.push(ui::section_label("Views").into_any_element());
                 for q in IssueQuery::ALL {
                     let active = self.query == q;
+                    // No count while it means nothing: still loading, or Jira didn't answer.
+                    let known = !self.issues.is_empty() || (!self.issues_loading && self.jira_trouble.is_none());
                     out.push(
-                        ui::nav_item(SharedString::from(format!("view-{}", q.label())), crate::tickets::query_icon(q), q.label(), active.then_some(self.issues.len()), active)
+                        ui::nav_item(SharedString::from(format!("view-{}", q.label())), crate::tickets::query_icon(q), q.label(), (active && known).then_some(self.issues.len()), active)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.ticket_open = false;
                                 this.set_query(q, cx);
@@ -187,7 +193,8 @@ impl Hub {
             .cloned()
             .collect();
         let reviews_trouble = crate::pulls::unavailable(&self.reviewing);
-        if agents.is_empty() && reviews.is_empty() && blocked.is_empty() && mentions.is_empty() && fresh.is_empty() && reviews_trouble.is_none() {
+        let jira_trouble = self.jira_note();
+        if agents.is_empty() && reviews.is_empty() && blocked.is_empty() && mentions.is_empty() && fresh.is_empty() && reviews_trouble.is_none() && jira_trouble.is_none() {
             return out;
         }
         out.push(ui::section_label("Needs you").into_any_element());
@@ -234,6 +241,20 @@ impl Hub {
                 _ => format!("{} asks for your review · {} #{}", pr.author, pr.repo, pr.number),
             };
             out.push(pr_needs_row("needs-review", IconName::Eye, theme::AMBER, &pr, why, cx));
+        }
+
+        // New assignments and mentions can't show up while Jira doesn't answer: say so.
+        if let Some(note) = jira_trouble {
+            let fix = self.jira_trouble.as_ref().is_some_and(|t| t.trouble.needs_you());
+            out.push(
+                needs_header("needs-jira-header", "Tickets", String::new())
+                    .cursor_pointer()
+                    .hover(|el| el.text_color(c(TEXT)))
+                    .tooltip_text(if fix { "Fix the Jira login in Settings" } else { "Your tickets" })
+                    .on_click(cx.listener(move |this, _, _, cx| if fix { this.fix_jira_in_settings(cx) } else { this.go_to(View::Tickets, cx) }))
+                    .into_any_element(),
+            );
+            out.push(div().flex_shrink_0().px_3().pb_1().child(ui::faint(note)).into_any_element());
         }
 
         if !blocked.is_empty() {
@@ -362,7 +383,8 @@ impl Hub {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(ui::dot(GREEN, 7.))
+                        // Amber: its status is from before Jira stopped answering.
+                        .child(ui::dot(if self.jira_trouble.is_some() { theme::AMBER } else { GREEN }, 7.))
                         .child(div().flex_1().text_size(px(14.)).font_medium().child("Working on"))
                         .child(
                             div()
@@ -390,9 +412,9 @@ impl Hub {
     /// The footer: who you are and the sync state (what runs now, else how the connection is).
     /// What an action did is a toast, so nothing here goes stale.
     fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (name, role) = match (&self.jira, &self.me, &self.jira_error) {
-            (Some(_), Some(me), _) => (me.name.clone(), "Jira connected".to_string()),
-            (Some(_), None, Some(err)) => ("Ultira".to_string(), format!("Jira: {err}")),
+        let (name, role) = match (&self.jira, &self.me, self.jira_note()) {
+            (Some(_), Some(me), note) => (me.name.clone(), note.unwrap_or_else(|| "Jira connected".to_string())),
+            (Some(_), None, Some(note)) => ("Ultira".to_string(), note),
             (Some(_), None, None) => ("Connecting…".to_string(), "Jira".to_string()),
             (None, ..) => ("Ultira".to_string(), "Jira not connected".to_string()),
         };

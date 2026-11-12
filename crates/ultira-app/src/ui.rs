@@ -354,6 +354,14 @@ pub fn since(elapsed: std::time::Duration) -> String {
     }
 }
 
+/// "retrying at 14:32" for a background check at `at` ("retrying now" once that time came).
+pub fn retry_note(at: std::time::Instant) -> String {
+    match at.checked_duration_since(std::time::Instant::now()) {
+        Some(wait) if wait.as_secs() > 0 => format!("retrying at {}", (chrono::Local::now() + wait).format("%H:%M")),
+        _ => "retrying now".into(),
+    }
+}
+
 pub fn label(text: impl Into<SharedString>) -> Div {
     div().text_size(px(14.)).font_medium().text_color(c(TEXT_MUTED)).child(text.into())
 }

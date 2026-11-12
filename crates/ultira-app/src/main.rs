@@ -12,6 +12,7 @@ mod gitwatch;
 mod mcp;
 mod home;
 mod hub;
+mod jira_status;
 mod nav;
 mod notify;
 mod palette;

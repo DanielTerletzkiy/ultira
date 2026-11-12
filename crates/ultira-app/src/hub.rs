@@ -110,7 +110,10 @@ pub struct Hub {
     /// Needs you count these, so picking another view there changes nothing else.
     pub(crate) assigned: Vec<IssueSummary>,
     pub(crate) issues_loading: bool,
-    pub(crate) jira_error: Option<SharedString>,
+    /// Why Jira didn't answer last time; `None` while it does (see `jira_status`).
+    pub(crate) jira_trouble: Option<crate::jira_status::JiraTrouble>,
+    /// When Jira last answered with your tickets; until then an empty list means nothing.
+    pub(crate) tickets_synced: Option<std::time::Instant>,
     /// Jira spaces whose tickets are left out (archived or quiet), as of the last ticket load.
     pub(crate) hidden_spaces: Vec<ultira_atlassian::HiddenSpace>,
     pub(crate) selected_issue: Option<String>,
@@ -210,6 +213,8 @@ pub struct Hub {
     pub(crate) dirty_repos: crate::gitwatch::DirtyRepos,
     /// When the last full (expensive) background check ran.
     pub(crate) last_full: Option<std::time::Instant>,
+    /// When the next background check runs: what failed is asked again then.
+    pub(crate) next_check: Option<std::time::Instant>,
 
     pub(crate) settings: SettingsForm,
     pub(crate) settings_section: SettingsSection,
@@ -288,7 +293,8 @@ impl Hub {
             issues: Vec::new(),
             assigned: Vec::new(),
             issues_loading: false,
-            jira_error: None,
+            jira_trouble: None,
+            tickets_synced: None,
             hidden_spaces: Vec::new(),
             selected_issue: None,
             issue: None,
@@ -332,6 +338,7 @@ impl Hub {
             branch_dialog: None,
             watch: None,
             last_full: None,
+            next_check: None,
             git_watch: None,
             history: Default::default(),
             notified: crate::watch::Ledger::load(),

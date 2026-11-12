@@ -10,6 +10,7 @@ use ultira_atlassian::{IssueSummary, StatusCategory};
 use ultira_forge::{Found, PullRequest};
 
 use crate::hub::{Hub, View};
+use crate::jira_status::Trouble;
 use crate::progress::Next;
 use crate::pulls::{PrTab, pr_row, standing_summary, unavailable};
 use crate::settings::SettingsSection;
@@ -61,6 +62,12 @@ impl Hub {
         }
         if blocked > 0 {
             parts.push(format!("{blocked} of yours blocked"));
+        }
+        match self.jira_trouble.as_ref().map(|t| t.trouble) {
+            Some(Trouble::Rejected) => parts.push("Jira needs a new token".to_string()),
+            Some(Trouble::Forbidden) => parts.push("Jira refused access".to_string()),
+            Some(_) => parts.push("can't see your tickets right now".to_string()),
+            None => {}
         }
         if let Some(ctx) = &self.context {
             parts.push(format!("working on {}", ctx.key));
@@ -129,9 +136,15 @@ impl Hub {
                 "Show your open pull requests",
                 PrTab::Mine,
             ))
-            .child(match self.jira {
-                Some(_) => ui::stat_card(IconName::CircleDot, "Tickets in progress", doing.to_string(), caption(format!("of {} assigned to you", self.assigned.len()))),
-                None => ui::stat_card(IconName::CircleDot, "Tickets in progress", "—", caption("Jira not connected".into())),
+            .child({
+                let doing = if self.tickets_known() { doing.to_string() } else { "—".into() };
+                let note = match (&self.jira, self.jira_note()) {
+                    (None, _) => caption("Jira not connected".into()),
+                    (Some(_), Some(note)) => caption(note).text_color(c(theme::AMBER)),
+                    (Some(_), None) if !self.tickets_known() => caption("loading…".into()),
+                    (Some(_), None) => caption(format!("of {} assigned to you", self.assigned.len())),
+                };
+                ui::stat_card(IconName::CircleDot, "Tickets in progress", doing, note)
             })
             .child(self.render_working_tile(cx));
 
@@ -229,7 +242,11 @@ impl Hub {
             return ui::stat_card(IconName::Crosshair, "Working on", ctx.key.clone(), caption(ctx.status.name.clone())).into_any_element();
         }
         let picks: Vec<IssueSummary> = self.assigned_by_status().into_iter().filter(|i| i.status.category != StatusCategory::Done).take(6).cloned().collect();
-        let none = if self.jira.is_some() { "No open tickets are assigned to you." } else { "Connect Jira to pick one." };
+        let none = match (&self.jira, self.jira_note()) {
+            (None, _) => "Connect Jira to pick one.".to_string(),
+            (Some(_), Some(note)) => format!("{note}: your tickets show up once it answers."),
+            (Some(_), None) => "No open tickets are assigned to you.".to_string(),
+        };
         let hub = cx.entity().downgrade();
         Popover::new("pick-working-on")
             .anchor(Anchor::TopRight)
@@ -242,7 +259,7 @@ impl Hub {
                     .gap_1()
                     .child(div().text_size(px(14.)).font_semibold().child("Which ticket are you on?"))
                     .child(div().pb_2().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(PIN_HINT))
-                    .when(picks.is_empty(), |el| el.child(ui::faint(none)))
+                    .when(picks.is_empty(), |el| el.child(ui::faint(none.clone())))
                     .children(picks.iter().enumerate().map(|(i, issue)| {
                         let (hub, popover, pick) = (hub.clone(), popover.clone(), issue.clone());
                         h_flex()
@@ -267,7 +284,11 @@ impl Hub {
 
     fn render_home_tickets(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let issues = self.assigned_by_status();
-        let subtitle = if self.jira.is_some() { "In progress first, by priority" } else { "" };
+        let subtitle = match self.tickets_age() {
+            Some(age) => format!("As of {age}"),
+            None if self.jira.is_some() => "In progress first, by priority".to_string(),
+            None => String::new(),
+        };
         let card = ui::card().child(
             ui::card_header("My tickets", subtitle).child(
                 ui::outline_button("all-tickets", None, "View all").h(px(28.)).text_size(px(13.)).on_click(cx.listener(|this, _, window, cx| {
@@ -343,7 +364,13 @@ impl Hub {
                     .into_any_element()
             })
             .collect();
-        card.when(rows.is_empty(), |el| el.child(ui::empty(IconName::Ticket, "No tickets", "Nothing open is assigned to you."))).children(rows)
+        // Never "nothing is assigned to you" before Jira said so.
+        let empty = match (&self.jira_trouble, self.tickets_known()) {
+            (Some(_), _) => ui::empty(IconName::Ticket, "No answer from Jira", "Your tickets show up once Jira answers."),
+            (None, false) => ui::empty(IconName::Ticket, "Looking…", "Asking Jira for your tickets."),
+            (None, true) => ui::empty(IconName::Ticket, "No tickets", "Nothing open is assigned to you."),
+        };
+        card.children(self.render_jira_trouble("home-fix-jira", !rows.is_empty(), cx)).when(rows.is_empty(), |el| el.child(empty)).children(rows)
     }
 
     fn render_home_prs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -482,7 +509,11 @@ impl Hub {
         Some(
             ui::card()
                 .border_color(theme::tint(theme::accent(), 0.35))
-                .child(ui::card_header("Working on", "").child(ui::dot_pill("Live", GREEN)))
+                .child(ui::card_header("Working on", "").child(match self.tickets_age() {
+                    Some(age) => ui::dot_pill(format!("As of {age}"), theme::AMBER),
+                    None if self.jira_trouble.is_some() => ui::dot_pill("Not updating", theme::AMBER),
+                    None => ui::dot_pill("Live", GREEN),
+                }))
                 .child(
                     v_flex()
                         .px_5()
