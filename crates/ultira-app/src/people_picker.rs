@@ -272,6 +272,8 @@ impl Hub {
             .border_1()
             .border_color(c(BORDER))
             .shadow_lg()
+            // What's under the list gets no hover or tooltips.
+            .occlude()
             // Clicks here keep the caret in the comment.
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();

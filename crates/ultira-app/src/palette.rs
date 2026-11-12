@@ -15,6 +15,7 @@ use ultira_atlassian::{IssueSummary, JiraError};
 use crate::hub::{Hub, View};
 use crate::jira_status::Trouble;
 use crate::matcher::{Score, score};
+use crate::modal::{ModalElement, ModalFocus};
 use crate::theme::{self, BLUE, BORDER, CARD, SELECTED, SIDEBAR, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::ui;
 
@@ -35,6 +36,7 @@ pub struct Palette {
     pub(crate) text: crate::ticket_search::TextSearch,
     /// Where focus was before the palette opened; Esc gives it back.
     pub(crate) return_focus: Option<FocusHandle>,
+    pub(crate) modal: ModalFocus,
     scroll: ScrollHandle,
     _input_events: Subscription,
 }
@@ -151,7 +153,8 @@ impl Hub {
         });
         let return_focus = window.focused(cx);
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.palette = Some(Palette { input, cursor: 0, lookups: HashMap::new(), text: Default::default(), return_focus, scroll: ScrollHandle::new(), _input_events: events });
+        let modal = ModalFocus::new(cx).first(input.read(cx).focus_handle(cx));
+        self.palette = Some(Palette { input, cursor: 0, lookups: HashMap::new(), text: Default::default(), return_focus, modal, scroll: ScrollHandle::new(), _input_events: events });
         self.modal_open = true;
         cx.notify();
     }
@@ -664,7 +667,8 @@ impl Hub {
                                 .when_some(in_ide, |el, text| el.child(hint("⌘⏎", text).min_w_0()))
                                 .child(div().flex_1())
                                 .child(hint("Esc", "Close".into())),
-                        ),
+                        )
+                        .trap("palette", &palette.modal.panel),
                 )
                 .into_any_element(),
         )

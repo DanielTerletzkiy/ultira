@@ -13,6 +13,7 @@ use ultira_atlassian::IssueSummary;
 use ultira_forge::{Forges, NewPullRequest, Provider, PullRequest, RepoRef};
 
 use crate::hub::Hub;
+use crate::modal::{ModalElement, ModalFocus};
 use crate::theme::{self, AMBER, BORDER, CARD, RED, SIDEBAR, TEXT, TEXT_MUTED, c};
 use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
@@ -32,6 +33,16 @@ pub struct PrDialog {
     ahead: Option<(String, u32)>,
     pub(crate) busy: bool,
     error: Option<SharedString>,
+    pub(crate) modal: ModalFocus,
+}
+
+impl PrDialog {
+    /// Commits the target lacks, when it's the one the dialog opened with (another one is
+    /// checked on Create).
+    fn ahead(&self, cx: &App) -> Option<u32> {
+        let target = self.target.read(cx).value();
+        self.ahead.as_ref().filter(|(t, _)| t == target.trim()).map(|(_, n)| *n)
+    }
 }
 
 impl Hub {
@@ -59,10 +70,12 @@ impl Hub {
         };
         let unpushed = ultira_git::unpushed(&p.path, &branch);
         let ahead = ultira_git::ahead_of(&p.path, &branch, &default_target).ok().map(|n| (default_target.clone(), n));
+        let title = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let modal = ModalFocus::new(cx).first(title.read(cx).focus_handle(cx));
         self.pr_dialog = Some(PrDialog {
             path: p.path.clone(),
             repo,
-            title: cx.new(|cx| InputState::new(window, cx).default_value(title)),
+            title,
             target: cx.new(|cx| InputState::new(window, cx).default_value(default_target)),
             description: cx.new(|cx| TextareaState::new(window, cx).rows(5).default_value(description)),
             source: branch,
@@ -71,6 +84,7 @@ impl Hub {
             ahead,
             busy: false,
             error: None,
+            modal,
         });
         cx.notify();
     }
@@ -90,6 +104,10 @@ impl Hub {
 
     fn submit_pr(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.pr_dialog.as_mut() else { return };
+        // Enter gets here too: only when the button can be pressed.
+        if dialog.busy || !self.forges.supports(dialog.repo.provider) || dialog.ahead(cx) == Some(0) {
+            return;
+        }
         let pr = NewPullRequest {
             title: dialog.title.read(cx).value().trim().to_string(),
             description: dialog.description.read(cx).value().to_string(),
@@ -139,8 +157,7 @@ impl Hub {
         let supported = self.forges.supports(dialog.repo.provider);
         let compare = dialog.repo.compare_url(&dialog.source, dialog.target.read(cx).value().trim());
         let target = dialog.target.read(cx).value().trim().to_string();
-        // Known for the target the dialog opened with; another one is checked on Create.
-        let ahead = dialog.ahead.as_ref().filter(|(t, _)| *t == target).map(|(_, n)| *n);
+        let ahead = dialog.ahead(cx);
         let push_note = match dialog.unpushed {
             None => "The branch will be pushed to origin first.".to_string(),
             Some(0) => "Branch is up to date with origin.".to_string(),
@@ -213,8 +230,13 @@ impl Hub {
                                     h_flex()
                                         .id("toggle-draft")
                                         .gap_2()
+                                        // Room for the focus ring, without moving the row.
+                                        .p(px(4.))
+                                        .m(px(-4.))
+                                        .rounded(px(6.))
                                         .cursor_pointer()
                                         .text_size(px(14.))
+                                        .control()
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(d) = this.pr_dialog.as_mut() {
                                                 d.draft = !d.draft;
@@ -249,11 +271,12 @@ impl Hub {
                                         .cursor_pointer()
                                         .hover(|d| d.underline().text_color(c(TEXT)))
                                         .tooltip_text("Open the provider's form instead")
+                                        .control()
                                         .on_click(move |_, _, cx| crate::sandbox::open_url(cx, &compare))
                                         .child("Open in browser"),
                                 )
                                 .child(div().flex_1())
-                                .child(ui::outline_button("cancel-pr", None, "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                .child(ui::outline_button("cancel-pr", None, "Cancel").control().on_click(cx.listener(|this, _, _, cx| {
                                     this.pr_dialog = None;
                                     cx.notify();
                                 })))
@@ -265,7 +288,8 @@ impl Hub {
                                         .disabled(!supported || dialog.busy || ahead == Some(0))
                                         .on_click(cx.listener(|this, _, _, cx| this.submit_pr(cx))),
                                 ),
-                        ),
+                        )
+                        .dialog("pr-dialog", &dialog.modal.panel, |this, _, cx| this.submit_pr(cx), cx),
                 )
                 .into_any_element(),
         )

@@ -2,7 +2,8 @@
 //! request per connection, answered with one JSON line.
 //!
 //! `{"cmd":"click","x":..,"y":..,"button":"left|right","count":1|2,"mods":"cmd-shift"}`,
-//! `move`, `scroll` (`dy` > 0 scrolls the content down), `key` (`"combo":"cmd-k"`),
+//! `move`, `scroll` (`dy` > 0 scrolls the content down), `key` (`"combo":"cmd-k"`; punctuation
+//! as is or by name, `cmd-,` = `cmd-comma`),
 //! `type` (`"text"`), `wait` (`"ms"`), `shot` (`"path"`), `size`, `quit`.
 //! Coordinates are window points; shots are saved at one pixel per point. Every frame is drawn on
 //! demand, so it works while the window is covered or the display sleeps.
@@ -117,6 +118,43 @@ fn input(cx: &mut AsyncWindowContext, events: Vec<PlatformInput>) -> Result<(), 
     .map_err(|e| e.to_string())
 }
 
+/// Presses and releases `stroke`, as a keyboard does: a focused button clicks on the release.
+/// Whether something handled the press.
+fn press(stroke: Keystroke, window: &mut Window, cx: &mut App) -> bool {
+    redraw(window, cx);
+    let handled = window.dispatch_keystroke(stroke.clone(), cx);
+    redraw(window, cx);
+    window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: stroke }), cx);
+    handled
+}
+
+/// `cmd-comma` → `cmd-,`: punctuation keys by the names people (and other tools) give them.
+fn key_names(combo: &str) -> String {
+    let (mods, key) = match combo.rsplit_once('-') {
+        Some((mods, key)) if !key.is_empty() => (Some(mods), key),
+        _ => (None, combo),
+    };
+    let key = match key.to_ascii_lowercase().as_str() {
+        "comma" => ",",
+        "period" | "dot" => ".",
+        "slash" => "/",
+        "backslash" => "\\",
+        "semicolon" => ";",
+        "quote" | "apostrophe" => "'",
+        "backtick" | "grave" => "`",
+        "minus" => "-",
+        "equal" | "equals" => "=",
+        "bracketleft" | "leftbracket" => "[",
+        "bracketright" | "rightbracket" => "]",
+        "question" => "?",
+        _ => key,
+    };
+    match mods {
+        Some(mods) => format!("{mods}-{key}"),
+        None => key.to_string(),
+    }
+}
+
 /// One keystroke for a typed character.
 fn char_stroke(c: char) -> Keystroke {
     match c {
@@ -199,9 +237,8 @@ async fn run(request: &Value, cx: &mut AsyncWindowContext) -> Result<Value, Stri
             let handled = cx
                 .update(|window, cx| -> Result<bool, String> {
                     let os = cx.platform_info().os;
-                    let stroke = Keystroke::parse_with_os(&combo, os).map_err(|e| format!("{e}"))?;
-                    redraw(window, cx);
-                    Ok(window.dispatch_keystroke(stroke, cx))
+                    let stroke = Keystroke::parse_with_os(&key_names(&combo), os).map_err(|e| format!("{e}"))?;
+                    Ok(press(stroke, window, cx))
                 })
                 .map_err(|e| e.to_string())??;
             settle(cx).await?;
@@ -211,8 +248,7 @@ async fn run(request: &Value, cx: &mut AsyncWindowContext) -> Result<Value, Stri
             let text = request["text"].as_str().ok_or("missing \"text\"")?.to_string();
             cx.update(|window, cx| {
                 for c in text.chars() {
-                    redraw(window, cx);
-                    window.dispatch_keystroke(char_stroke(c), cx);
+                    press(char_stroke(c), window, cx);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -223,5 +259,22 @@ async fn run(request: &Value, cx: &mut AsyncWindowContext) -> Result<Value, Stri
             Ok(ok())
         }
         other => Err(format!("unknown command {other:?} (click, move, scroll, key, type, wait, shot, size, quit)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_names;
+
+    #[test]
+    fn punctuation_by_name_or_as_is() {
+        assert_eq!(key_names("cmd-comma"), "cmd-,");
+        assert_eq!(key_names("cmd-,"), "cmd-,");
+        assert_eq!(key_names("cmd-shift-BracketLeft"), "cmd-shift-[");
+        assert_eq!(key_names("cmd-minus"), "cmd--");
+        assert_eq!(key_names("cmd--"), "cmd--");
+        assert_eq!(key_names("question"), "?");
+        assert_eq!(key_names("shift-tab"), "shift-tab");
+        assert_eq!(key_names("enter"), "enter");
     }
 }

@@ -17,23 +17,16 @@ use ultira_git::{DeletedBranch, Kept, PullBlocker, PullPlan};
 use ultira_ide::Catalog;
 
 use crate::hub::Hub;
+use crate::modal::ModalElement;
 use crate::scan;
 use crate::theme::{self, AMBER, BORDER, CARD, GREEN, RED, SIDEBAR, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
 
-actions!(ultira, [ConfirmCleanup]);
-
-/// Key context of the open cleanup confirm: Enter deletes there.
-const CONTEXT: &str = "Cleanup";
 /// Repositories worked on at once: a fetch mostly waits on the network.
 const PARALLEL: usize = 4;
 /// How often a running job's progress is taken in.
 const TICK: Duration = Duration::from_millis(150);
-
-pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("enter", ConfirmCleanup, Some(CONTEXT))]);
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -153,7 +146,7 @@ pub(crate) struct Ask {
     repos: Vec<AskRepo>,
     /// Finished worktrees, all projects': the Worktrees view cleans them up.
     worktrees: usize,
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
 }
 
 struct AskRepo {
@@ -405,7 +398,7 @@ impl Hub {
     }
 
     /// Opens the confirm for deleting the merged branches of the listed projects.
-    fn ask_branch_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_branch_cleanup(&mut self, cx: &mut Context<Self>) {
         let repos: Vec<AskRepo> = self
             .visible
             .iter()
@@ -428,16 +421,13 @@ impl Hub {
             .collect();
         // What the Worktrees view, which "Review worktrees" opens, will offer: every project's.
         let worktrees = self.cleanup_plan().0.len();
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
-        self.bulk.ask = Some(Ask { repos, worktrees, focus });
+        self.bulk.ask = Some(Ask { repos, worktrees, focus: cx.focus_handle() });
         cx.notify();
     }
 
-    /// Esc, Cancel or a click beside it: the page gets focus back.
-    pub(crate) fn close_cleanup_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Esc, Cancel or a click beside it.
+    pub(crate) fn close_cleanup_ask(&mut self, cx: &mut Context<Self>) {
         self.bulk.ask = None;
-        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -449,7 +439,7 @@ impl Hub {
     }
 
     /// Enter or Delete in the confirm: deletes the ticked branches.
-    fn confirm_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_cleanup(&mut self, cx: &mut Context<Self>) {
         let Some(ask) = self.bulk.ask.as_ref().filter(|a| a.ticked() > 0) else { return };
         let repos: Vec<Repo> = ask
             .repos
@@ -461,13 +451,13 @@ impl Hub {
                 (!branches.is_empty()).then(|| self.job_repo(index, branches))
             })
             .collect();
-        self.close_cleanup_ask(window, cx);
+        self.close_cleanup_ask(cx);
         self.run_job(Kind::Cleanup, repos, cx);
     }
 
     /// Opens Agents › Worktrees in place of the confirm, where the finished ones go together.
-    fn review_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_cleanup_ask(window, cx);
+    fn review_worktrees(&mut self, cx: &mut Context<Self>) {
+        self.close_cleanup_ask(cx);
         self.show_worktrees(cx);
     }
 
@@ -512,7 +502,7 @@ impl Hub {
             )
             .child(
                 action("clean-up", IconName::BrushCleaning, if to_clean > 0 { format!("Clean up {}", branches(to_clean)) } else { "Clean up".into() }, busy_tip(clean_tip), can_clean)
-                    .when(can_clean, |el| el.on_click(cx.listener(|this, _, window, cx| this.ask_branch_cleanup(window, cx)))),
+                    .when(can_clean, |el| el.on_click(cx.listener(|this, _, _, cx| this.ask_branch_cleanup(cx)))),
             )
     }
 
@@ -710,6 +700,7 @@ impl Hub {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .hover(|el| el.bg(c(theme::HOVER)))
+                        .control()
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_cleanup_branch(n, b, cx)))
                         .child(ui::checkbox(*on))
                         .child(ui::truncated(branch.clone()).flex_1().text_size(px(14.)).when(!on, |el| el.text_color(c(TEXT_FAINT))))
@@ -723,7 +714,8 @@ impl Hub {
         let delete = ui::accent_button("cleanup-delete", Some(IconName::GitBranchMinus), if ticked > 0 { format!("Delete {}", branches(ticked)) } else { "Delete".into() })
             .child(ui::kbd("⏎").text_color(c(on_accent)).border_color(theme::tint(on_accent, 0.4)))
             .when(ticked == 0, |el| el.opacity(0.5).cursor_default())
-            .on_click(cx.listener(|this, _, window, cx| this.confirm_cleanup(window, cx)));
+            .control()
+            .on_click(cx.listener(|this, _, _, cx| this.confirm_cleanup(cx)));
         Some(
             div()
                 .id("bulk-cleanup-backdrop")
@@ -735,13 +727,10 @@ impl Hub {
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click(cx.listener(|this, _, window, cx| this.close_cleanup_ask(window, cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.close_cleanup_ask(cx)))
                 .child(
                     v_flex()
                         .id("bulk-cleanup")
-                        .key_context(CONTEXT)
-                        .track_focus(&ask.focus)
-                        .on_action(cx.listener(|this, _: &ConfirmCleanup, window, cx| this.confirm_cleanup(window, cx)))
                         .w(px(620.))
                         .max_h(relative(0.9))
                         .rounded(px(14.))
@@ -796,7 +785,8 @@ impl Hub {
                                                 ui::outline_button("cleanup-worktrees", None, "Review worktrees")
                                                     .h(px(26.))
                                                     .text_size(px(13.))
-                                                    .on_click(cx.listener(|this, _, window, cx| this.review_worktrees(window, cx))),
+                                                    .control()
+                                                    .on_click(cx.listener(|this, _, _, cx| this.review_worktrees(cx))),
                                             ),
                                     )
                                 }),
@@ -812,11 +802,13 @@ impl Hub {
                                 .child(
                                     ui::outline_button("cleanup-cancel", None, "Cancel")
                                         .child(ui::kbd("Esc"))
-                                        .on_click(cx.listener(|this, _, window, cx| this.close_cleanup_ask(window, cx))),
+                                        .control()
+                                        .on_click(cx.listener(|this, _, _, cx| this.close_cleanup_ask(cx))),
                                 )
                                 .child(div().flex_1())
                                 .child(delete),
-                        ),
+                        )
+                        .dialog("bulk-cleanup", &ask.focus, |this, _, cx| this.confirm_cleanup(cx), cx),
                 )
                 .into_any_element(),
         )

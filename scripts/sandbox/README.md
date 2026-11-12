@@ -53,7 +53,7 @@ worktree; `SBX_ROOT` overrides). Names: `a-z0-9_-`, up to 32 characters, not `bi
 | `sbx drive NAME shot [PATH]` | Screenshot (PNG, 1 px = 1 point). Default `SBX/shots/NNNN.png`; prints the path. `sbx shot NAME [PATH]` is the same. |
 | `sbx drive NAME click X Y [--mods cmd-shift]`, `dblclick X Y`, `rclick X Y`, `move X Y` | Mouse, in window points (the window is 1280×820). |
 | `sbx drive NAME scroll X Y DY [DX]` | `DY > 0` scrolls the content down. |
-| `sbx drive NAME key COMBO` | One keystroke: `cmd-k`, `enter`, `escape`, `shift-tab`, `down`, … The reply says whether something handled it. |
+| `sbx drive NAME key COMBO` | One keystroke: `cmd-k`, `enter`, `escape`, `shift-tab`, `down`, … Punctuation as is or by name (`cmd-,` or `cmd-comma`). The reply says whether something handled it. |
 | `sbx drive NAME type TEXT…` | Types text (the words are joined with spaces). |
 | `sbx drive NAME wait MS` / `size` / `quit` | |
 | `sbx log NAME [-n N] [-f] [--mock\|--app]` | `actions.log` (default), the mock's request log, or the app's stdout/stderr. |

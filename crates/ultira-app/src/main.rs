@@ -14,6 +14,7 @@ mod dialog;
 mod doc_links;
 mod gitwatch;
 mod mcp;
+mod modal;
 mod home;
 mod hub;
 mod insight;
@@ -37,6 +38,7 @@ mod theme;
 mod ticket_search;
 mod tickets;
 mod toast;
+mod tooltip;
 mod ui;
 mod watch;
 mod worktrees;
@@ -77,7 +79,6 @@ fn main() {
         theme::init(cx, accent);
         nav::bind_keys(cx);
         shortcuts::bind_keys(cx);
-        bulk::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

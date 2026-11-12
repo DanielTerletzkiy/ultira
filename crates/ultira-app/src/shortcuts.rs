@@ -13,6 +13,7 @@ use ultira_atlassian::IssueSummary;
 
 use crate::hub::{Hub, ProjectFilter, View};
 use crate::agents::AgentFilter;
+use crate::modal::ModalElement;
 use crate::pulls::{PrFilter, PrTab};
 use crate::theme::{BORDER, CARD, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui;
@@ -139,7 +140,10 @@ pub fn bind_keys(cx: &mut App) {
     // In the open palette, Cmd-K again selects the query, so typing replaces it.
     cx.bind_keys([KeyBinding::new("cmd-k", SearchEverything, Some(crate::palette::CONTEXT))]);
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-    cx.bind_keys(["enter", "cmd-enter"].map(|keys| KeyBinding::new(keys, ConfirmDialog, Some(crate::confirm::CONTEXT))));
+    // In a dialog, Enter runs the primary button unless another button has focus (Enter clicks
+    // that one); Cmd-Enter runs it whatever has focus.
+    let enter = format!("{} && !{}", crate::modal::DIALOG, crate::modal::CONTROL);
+    cx.bind_keys([KeyBinding::new("enter", ConfirmDialog, Some(&enter)), KeyBinding::new("cmd-enter", ConfirmDialog, Some(crate::modal::DIALOG))]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     // macOS people look for Settings… (⌘,) and Quit in the app menu.
     cx.set_menus([Menu::new("Ultira").items([MenuItem::action("Settings…", GoSettings), MenuItem::separator(), MenuItem::action("Quit Ultira", Quit)])]);
@@ -176,23 +180,11 @@ impl Hub {
     /// After moving to another page (a click on a row, the rail, a section key), the page takes
     /// focus so its shortcuts work right away.
     pub(crate) fn refocus_on_page_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Overlays: note whether one is open (for the `Modal` context), and when the last one
-        // closes, give focus back to the page — its fields are gone with it.
-        // The status menu restores focus itself when it closes, so it only counts for `Modal`.
+        // An open overlay holds focus (see `modal`) and adds `Modal` to the key context. The status
+        // menu restores focus itself when it closes, so it only counts for `Modal`.
         self.settle_status_menu(window, cx);
-        let dialog_open = self.shortcuts_open
-            || self.agent_dialog.is_some()
-            || self.branch_dialog.is_some()
-            || self.pr_dialog.is_some()
-            || self.confirm.is_some();
-        self.focus_confirm(window, cx);
-        if self.dialog_was_open && !dialog_open {
-            window.focus(&self.focus, cx);
-        }
-        self.dialog_was_open = dialog_open;
-        // The palette gives focus back itself: to the field you came from, or to the page it opened.
-        // So does the cleanup confirm, to the page.
-        self.modal_open = dialog_open || self.status_menu.is_open() || self.palette.is_some() || self.bulk.ask.is_some();
+        let overlay = self.hold_focus(window, cx);
+        self.modal_open = overlay || self.status_menu.is_open();
 
         let page = self.page_id();
         if self.focused_page == page {
@@ -200,10 +192,12 @@ impl Hub {
         }
         self.focused_page = page;
         // A page that changes under the palette (a ticket finished loading) leaves you typing
-        // there; Esc then gives focus to the page, the field you came from may be gone.
+        // there; Esc then gives focus to the page, the field you came from may be gone. Under a
+        // dialog, the page gets focus when the dialog closes.
         match self.palette.as_mut() {
             Some(palette) => palette.return_focus = None,
-            None => window.focus(&self.focus, cx),
+            None if !overlay => window.focus(&self.focus, cx),
+            None => {}
         }
     }
 
@@ -357,7 +351,7 @@ impl Hub {
         } else if self.branch_dialog.is_some() {
             self.branch_dialog = None;
         } else if self.bulk.ask.is_some() {
-            self.close_cleanup_ask(window, cx);
+            self.close_cleanup_ask(cx);
         } else if self.pr_dialog.is_some() {
             if !self.pr_dialog.as_ref().is_some_and(|d| d.busy) {
                 self.pr_dialog = None;
@@ -529,7 +523,7 @@ impl Hub {
                 h_flex()
                     .gap_3()
                     .child(h_flex().w(px(110.)).flex_shrink_0().gap_1().children(keys.split(' ').map(ui::kbd)))
-                    .child(div().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(label.to_string()))
+                    .child(div().flex_1().min_w_0().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(label.to_string()))
             }))
         };
         Some(
@@ -537,6 +531,8 @@ impl Hub {
                 .id("shortcuts-backdrop")
                 .absolute()
                 .inset_0()
+                // The page underneath gets no hover, tooltips or clicks.
+                .occlude()
                 .bg(gpui_kit::black().opacity(0.6))
                 .flex()
                 .items_center()
@@ -570,7 +566,8 @@ impl Hub {
                                 .when(!here.is_empty(), |el| el.child(section("On this page", here)))
                                 .child(section("Everywhere", everywhere)),
                         )
-                        .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child("Single keys pause while you type in a field. In a search, Enter goes to the results.")),
+                        .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child("Single keys pause while you type in a field. In a search, Enter goes to the results."))
+                        .trap("shortcuts", &self.shortcuts_focus),
                 )
                 .into_any_element(),
         )

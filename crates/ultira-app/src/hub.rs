@@ -141,6 +141,7 @@ pub struct Hub {
     /// Page the focus was last placed for (see `refocus_on_page_change`).
     pub(crate) focused_page: &'static str,
     pub(crate) shortcuts_open: bool,
+    pub(crate) shortcuts_focus: FocusHandle,
     /// Keyboard cursor in the PR list (the PR's identity).
     pub(crate) pr_cursor: Option<String>,
     /// The PR shown in the PR page's preview pane (its identity).
@@ -150,7 +151,8 @@ pub struct Hub {
     pub(crate) pr_sort: crate::pulls::PrSort,
     /// A dialog, the cheat sheet or a dropdown is open (adds `Modal` to the key context).
     pub(crate) modal_open: bool,
-    pub(crate) dialog_was_open: bool,
+    /// The panel of the overlay that holds focus (see `modal`).
+    pub(crate) held: Option<FocusHandle>,
     pub(crate) comment: Entity<InputState>,
     /// @mention suggestions while typing a comment.
     pub(crate) people_picker: crate::people_picker::PeoplePicker,
@@ -335,12 +337,13 @@ impl Hub {
             focus: cx.focus_handle(),
             focused_page: "",
             shortcuts_open: false,
+            shortcuts_focus: cx.focus_handle(),
             pr_cursor: None,
             pr_preview: None,
             pr_comments: HashMap::new(),
             pr_sort: crate::pulls::PrSort::Updated,
             modal_open: false,
-            dialog_was_open: false,
+            held: None,
             comment,
             people_picker: Default::default(),
             context: None,

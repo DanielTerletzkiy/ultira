@@ -1,6 +1,7 @@
 //! The question before something that can't be taken back (a merge, deleting branches): a
 //! modal that keeps the page under it out of reach, says exactly what will happen, confirms
-//! with Enter and cancels with Esc. Asking about the same thing again keeps the one question.
+//! with Enter and cancels with Esc (see `modal`). Asking about the same thing again keeps the
+//! one question.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
@@ -8,12 +9,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::hub::Hub;
-use crate::shortcuts::ConfirmDialog;
+use crate::modal::ModalElement;
 use crate::theme::{self, AMBER, BORDER, CARD, SIDEBAR, TEXT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
-
-/// Key context of an open question: Enter confirms there.
-pub(crate) const CONTEXT: &str = "Confirm";
 
 pub(crate) type Run = Box<dyn FnOnce(&mut Hub, &mut Context<Hub>)>;
 
@@ -38,8 +36,6 @@ pub(crate) struct Confirm {
     blocked: Option<SharedString>,
     /// The other way to go ("Merge without them"), next to Cancel.
     alternative: Option<(SharedString, Run)>,
-    /// It took focus, so Enter reaches it.
-    focused: bool,
 }
 
 impl Confirm {
@@ -58,7 +54,6 @@ impl Confirm {
             run: None,
             blocked: None,
             alternative: None,
-            focused: false,
         }
     }
 
@@ -148,14 +143,6 @@ impl Hub {
         cx.notify();
     }
 
-    /// A question that just opened takes focus, so Enter and Esc reach it whatever had focus.
-    pub(crate) fn focus_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(open) = self.confirm.as_mut().filter(|open| !open.focused) {
-            open.focused = true;
-            window.focus(&self.confirm_focus, cx);
-        }
-    }
-
     pub(crate) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.confirm.as_ref()?;
         let ready = open.run.is_some();
@@ -163,6 +150,7 @@ impl Hub {
         let confirm = ui::accent_button("confirm-yes", None, open.button.clone())
             .child(ui::kbd("⏎").text_color(c(on_accent)).border_color(theme::tint(on_accent, 0.4)))
             .when(!ready, |el| el.opacity(0.5).cursor_default())
+            .control()
             .tooltip_key(if ready { "Confirm".into() } else { open.blocked.clone().unwrap_or_else(|| "Still looking it up".into()) }, "⏎")
             .on_click(cx.listener(|this, _, _, cx| this.confirm_now(cx)));
         Some(
@@ -180,9 +168,6 @@ impl Hub {
                 .child(
                     v_flex()
                         .id("confirm")
-                        .key_context(CONTEXT)
-                        .track_focus(&self.confirm_focus)
-                        .on_action(cx.listener(|this, _: &ConfirmDialog, _, cx| this.confirm_now(cx)))
                         .w(px(520.))
                         .rounded(px(14.))
                         .overflow_hidden()
@@ -251,14 +236,16 @@ impl Hub {
                                 .child(
                                     ui::outline_button("confirm-cancel", None, "Cancel")
                                         .child(ui::kbd("Esc"))
+                                        .control()
                                         .on_click(cx.listener(|this, _, _, cx| this.cancel_confirm(cx))),
                                 )
                                 .child(div().flex_1())
                                 .when_some(open.alternative.as_ref(), |el, (label, _)| {
-                                    el.child(ui::outline_button("confirm-alternative", None, label.clone()).on_click(cx.listener(|this, _, _, cx| this.confirm_alternative(cx))))
+                                    el.child(ui::outline_button("confirm-alternative", None, label.clone()).control().on_click(cx.listener(|this, _, _, cx| this.confirm_alternative(cx))))
                                 })
                                 .child(confirm),
-                        ),
+                        )
+                        .dialog("confirm", &self.confirm_focus, |this, _, cx| this.confirm_now(cx), cx),
                 )
                 .into_any_element(),
         )
