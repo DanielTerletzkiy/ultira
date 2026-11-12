@@ -323,6 +323,8 @@ impl Hub {
                 tracking.terminals.extend(terminals);
                 tracking.terminals.retain(|pid, _| agents.iter().any(|a| a.pid == Some(*pid)));
                 this.notify_agent_changes(&agents, cx);
+                // The palette's commands for an agent change with it: the highlight stays on its own.
+                let highlighted = this.palette_highlight(cx);
                 if this.agents != agents {
                     this.agents = agents;
                     // Whether a worktree is finished depends on who works in it.
@@ -332,6 +334,7 @@ impl Hub {
                     cx.notify();
                 }
                 this.release_answered_asks(cx);
+                this.keep_palette_highlight(highlighted, cx);
                 if std::mem::take(&mut this.agent_tracking.again) {
                     this.refresh_agents(cx);
                 }
@@ -432,7 +435,7 @@ impl Hub {
             }
         }
         for note in notes {
-            crate::sandbox::notify(cx, note);
+            crate::answer::notify_agent(cx, note);
         }
     }
 

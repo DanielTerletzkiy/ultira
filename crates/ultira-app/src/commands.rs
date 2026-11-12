@@ -104,14 +104,16 @@ impl Hub {
         commands.push(Command::new(IconName::GitBranchPlus, format!("Create a branch for {key}…"), move |this, window, cx| this.open_branch_dialog(ticket.clone(), None, window, cx)));
         if open {
             commands.push(Command::new(IconName::MessageSquarePlus, format!("Comment on {key}"), |this, window, cx| this.comment.update(cx, |s, cx| s.focus(window, cx))).keys(keys(&FocusComment)));
-            for to in self.status_moves() {
-                let (k, id, name) = (key.clone(), to.id.clone(), to.to.name.clone());
-                commands.push(Command::new(IconName::CircleDot, format!("Move {key} to {}", to.to.name), move |this, _, cx| this.run_transition(k.clone(), id.clone(), name.clone(), cx)).detail(format!("now {}", issue.status.name)));
-            }
         }
         let url = self.current_issue().filter(|i| i.summary.key == key).map(|i| i.url.clone()).or_else(|| self.jira.as_ref().map(|j| j.issue_url(&key)));
         if let Some(url) = url {
             commands.push(Command::new(IconName::ExternalLink, format!("Open {key} in Jira"), move |_, _, cx| crate::sandbox::open_url(cx, &url)).keys(if open { keys(&OpenInBrowser) } else { None }));
+        }
+        // Then what a workflow may have many of: typing a status's name finds it.
+        let moves = if open { self.status_moves() } else { Vec::new() };
+        for to in moves {
+            let (k, id, name) = (key.clone(), to.id.clone(), to.to.name.clone());
+            commands.push(Command::new(IconName::CircleDot, format!("Move {key} to {}", to.to.name), move |this, _, cx| this.run_transition(k.clone(), id.clone(), name.clone(), cx)).detail(format!("now {}", issue.status.name)));
         }
         Subject { name: format!("{key} {}", issue.summary), commands }
     }
@@ -139,12 +141,6 @@ impl Hub {
             commands.push(act(IconName::MessageSquareWarning, format!("Request changes on #{n}…"), Hub::request_changes_pr, &RequestChanges));
         }
         commands.push(act(IconName::MessageSquarePlus, format!("Comment on #{n}…"), Hub::comment_pr, &CommentOnPr));
-        let me = self.me_names();
-        let comments = self.pr_comments.get(&pr.identity()).map_or(&[][..], |c| c.shown());
-        for comment in comments.iter().filter(|c| !me.iter().any(|m| m.eq_ignore_ascii_case(&c.author))).take(3) {
-            let (target, answered) = (pr.clone(), comment.clone());
-            commands.push(Command::new(IconName::Reply, format!("Reply to {} on #{n}…", comment.author), move |this, _, cx| this.reply_to(&target, answered.clone(), cx)).detail(clip(&comment.shown(), 60)));
-        }
         if pr.state == PrState::Draft && self.can_mark_ready(pr).is_ok() {
             commands.push(act(IconName::GitPullRequestArrow, format!("Mark #{n} ready for review"), Hub::ready_pr, &ReadyForReview));
         }
@@ -164,6 +160,13 @@ impl Hub {
         }
         if pr.source_branch.is_some() {
             commands.push(act(IconName::Copy, format!("Copy the branch name of #{n}"), Hub::copy_branch, &CopyBranch));
+        }
+        // Then the latest comments to reply to: typing a name finds them.
+        let me = self.me_names();
+        let comments = self.pr_comments.get(&pr.identity()).map_or(&[][..], |c| c.shown());
+        for comment in comments.iter().filter(|c| !me.iter().any(|m| m.eq_ignore_ascii_case(&c.author))).take(3) {
+            let (target, answered) = (pr.clone(), comment.clone());
+            commands.push(Command::new(IconName::Reply, format!("Reply to {} on #{n}…", comment.author), move |this, _, cx| this.reply_to(&target, answered.clone(), cx)).detail(clip(&comment.shown(), 60)));
         }
         Subject { name: format!("#{n} {}", pr.title), commands }
     }

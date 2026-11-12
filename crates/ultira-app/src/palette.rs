@@ -270,18 +270,25 @@ impl Hub {
         cx.notify();
     }
 
-    /// The highlighted result's title, to find it again once an answer from Jira changed the list.
+    /// The highlighted result's title, to find it again once the list changed (an answer from
+    /// Jira, an agent's new state or request).
     pub(crate) fn palette_highlight(&self, cx: &App) -> Option<String> {
         let palette = self.palette.as_ref()?;
         self.palette_sections(&palette.input.read(cx).value(), cx).into_iter().flat_map(|s| s.hits).nth(palette.cursor).map(|h| h.title)
     }
 
-    /// Puts the highlight back on the result titled `title` (the first one if it's gone): results
-    /// arriving while you pick must not slide another one under the highlight, and Enter.
+    /// Puts the highlight back on the result titled `title`: results arriving while you pick must
+    /// not slide another one under the highlight, and Enter. One that's gone leaves it in its
+    /// place, not on the first row, where the page subject's first command is (Allow once).
     pub(crate) fn keep_palette_highlight(&mut self, title: Option<String>, cx: &mut Context<Self>) {
         let Some(palette) = &self.palette else { return };
-        let mut hits = self.palette_sections(&palette.input.read(cx).value(), cx).into_iter().flat_map(|s| s.hits);
-        let at = title.and_then(|title| hits.position(|h| h.title == title)).unwrap_or(0);
+        let titles: Vec<String> = self.palette_sections(&palette.input.read(cx).value(), cx).into_iter().flat_map(|s| s.hits).map(|h| h.title).collect();
+        let at = title.and_then(|title| titles.iter().position(|t| *t == title)).unwrap_or_else(|| palette.cursor.min(titles.len().saturating_sub(1)));
+        // Where it was: the list keeps where you scrolled it.
+        if palette.cursor == at {
+            cx.notify();
+            return;
+        }
         if let Some(palette) = self.palette.as_mut() {
             palette.cursor = at;
         }

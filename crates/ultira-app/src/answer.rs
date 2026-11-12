@@ -6,7 +6,7 @@
 //! Claude app, a terminal that takes no typing, a prompt that never reached it) the row says so
 //! and offers the way there instead, and so does its notification.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -103,6 +103,8 @@ struct Composer {
 #[derive(Default)]
 pub(crate) struct Answering {
     asks: Vec<Ask>,
+    /// Counts up from the clock (ms): a notification an earlier run left in Notification Center
+    /// names its own request, never one of this run's.
     last_id: u64,
     composer: Option<Composer>,
     /// Whether Claude Code's settings have Ultira's hook; `None` until read.
@@ -154,16 +156,18 @@ impl Hub {
             return;
         };
         let input = args["tool_input"].clone();
-        self.answering.last_id += 1;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        self.answering.last_id = (self.answering.last_id + 1).max(now);
         let key = ultira_agents::call_key(tool, &input);
+        // Allow once and Deny come up in the palette above what the highlight is on.
+        let highlighted = self.palette_highlight(cx);
         self.answering.asks.push(Ask { id: self.answering.last_id, session_id: session_id.into(), tool: tool.into(), input, key, at: Instant::now(), reply });
+        self.keep_palette_highlight(highlighted, cx);
         // Its session shows the prompt already and notified without it: now it can be answered
         // from the notification.
         let shown = self.agents.iter().find(|a| a.session_id == session_id && a.state == State::NeedsInput).filter(|a| self.notifies_about(a));
         if let (Some(agent), Some(ask)) = (shown, self.answering.asks.last()) {
-            let note = ask_note(agent, ask, self.agent_place(agent));
-            crate::sandbox::dismiss_notification(cx, &Link::Agent(session_id.into()).tag());
-            crate::sandbox::notify(cx, note);
+            notify_agent(cx, ask_note(agent, ask, self.agent_place(agent)));
         }
         // A session Ultira doesn't list may be new, or no interactive one at all (`claude -p`
         // waits for its hooks): that one gets its answer, none, right away.
@@ -316,7 +320,10 @@ impl Hub {
                 match self.agents.iter().find(|a| a.session_id == id && a.state != State::Done).cloned() {
                     Some(agent) => {
                         self.show_agent(&agent, cx);
-                        self.answering.reply_asked = Some(id);
+                        // A prompt came up since: its row shows it, a reply box would hide it.
+                        if agent.state != State::NeedsInput {
+                            self.answering.reply_asked = Some(id);
+                        }
                     }
                     None => self.toast(ToastKind::Failed, "That session has ended", None),
                 }
@@ -624,6 +631,15 @@ impl Hub {
 /// A notification's title for a permission request.
 pub(crate) fn permission_title(agent: &Agent) -> String {
     format!("{} asks for your permission", agent.tool.name())
+}
+
+/// Shows an agent's notification. A permission request's takes back what its session showed
+/// before ("waiting for your reply" with Reply…): the session waits on the request now.
+pub(crate) fn notify_agent(cx: &mut App, note: SystemNotification) {
+    if let Some(Link::Ask { session, .. }) = Link::parse(&note.tag) {
+        crate::sandbox::dismiss_notification(cx, &Link::Agent(session).tag());
+    }
+    crate::sandbox::notify(cx, note);
 }
 
 /// A permission request's notification: exactly what it would run, change or open, as its row

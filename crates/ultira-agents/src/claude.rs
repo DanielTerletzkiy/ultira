@@ -333,10 +333,18 @@ fn canonical(v: &Value) -> String {
 pub fn describe_call(name: &str, input: &Value) -> String {
     let file = || input["file_path"].as_str().or(input["notebook_path"].as_str()).map(|p| Path::new(p).file_name().map_or(p.to_string(), |n| n.to_string_lossy().into_owned()));
     match name {
-        "Bash" => match input["command"].as_str().and_then(|c| c.lines().next()) {
-            Some(command) => format!("to run `{}`", clip(command, 80)),
-            None => "to run a command".into(),
-        },
+        "Bash" => {
+            let mut lines = input["command"].as_str().unwrap_or_default().lines().filter(|l| !l.trim().is_empty());
+            match lines.next() {
+                // Marked when it goes on: allowing it runs every line.
+                Some(first) => {
+                    let shown = clip(first, 80);
+                    let more = if lines.next().is_some() && !shown.ends_with('…') { "…" } else { "" };
+                    format!("to run `{shown}{more}`")
+                }
+                None => "to run a command".into(),
+            }
+        }
         "Edit" | "MultiEdit" | "NotebookEdit" => format!("to edit {}", file().unwrap_or_else(|| "a file".into())),
         "Write" => format!("to write {}", file().unwrap_or_else(|| "a file".into())),
         "Read" => format!("to read {}", file().unwrap_or_else(|| "a file".into())),
@@ -434,7 +442,8 @@ mod tests {
             tail(&waiting),
             Tail {
                 said: Some("Shall I run the tests?".into()),
-                pending: Some("to run `go test -race ./...`".into()),
+                // Its second line is marked, not dropped: allowing it runs that too.
+                pending: Some("to run `go test -race ./...…`".into()),
                 tool: Some("Bash".into()),
                 asked: false,
                 open: vec![call_key("Bash", &race)],
@@ -563,6 +572,16 @@ mod tests {
         assert_eq!(tail(&same).open.len(), 2);
         let next = tail(&(same + &part("m2", "c", "ssh db-1")));
         assert_eq!((next.open.len(), next.pending.as_deref()), (1, Some("to run `ssh db-1`")));
+    }
+
+    #[test]
+    fn a_command_that_goes_on_says_so() {
+        let bash = |command: &str| describe_call("Bash", &serde_json::json!({ "command": command }));
+        assert_eq!(bash("npm test"), "to run `npm test`");
+        // Allowing it runs the lines not shown too.
+        assert_eq!(bash("cd build\nrm -rf ~/important"), "to run `cd build…`");
+        assert_eq!(bash("\ncd build\n\n"), "to run `cd build`");
+        assert_eq!(bash(""), "to run a command");
     }
 
     #[test]
