@@ -19,7 +19,7 @@ pub const FOLDER_GONE: &str = "worktree removed";
 
 /// Idle with uncommitted changes for this long counts as stalled.
 pub const FORGOTTEN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
-pub use focus::{Focused, focus};
+pub use focus::{Focused, focus, terminal_apps};
 pub use launch::{Start, Started, Target, Terminal, open_terminal, resume, start};
 pub use transcript::{Step, StepKind, Usage};
 

@@ -154,7 +154,7 @@ impl Hub {
         self.removals.insert(path.clone(), Removal::Running);
         cx.notify();
         let key = path.clone();
-        let repo = self.projects[project].path.clone();
+        let (repo, name) = (self.projects[project].path.clone(), self.projects[project].name.clone());
         let shown = crate::projects::short_home(&path);
         let sessions: Vec<Agent> = self.sessions_inside(&path).into_iter().cloned().collect();
         let sources = self.agent_sources.clone();
@@ -190,7 +190,7 @@ impl Hub {
                     None if ended.iter().any(|(_, r)| r.is_ok()) => (kind, format!("{text}; ended the Claude session in it")),
                     None => (kind, text),
                 };
-                this.toast(kind, text, None);
+                this.toast_about(name, kind, text, None);
                 this.refresh_projects(vec![repo.clone()], cx);
                 // An agent still in there has nothing left to work in.
                 this.refresh_agents(cx);

@@ -32,7 +32,7 @@ impl Hub {
             (Some(n), note) if n > 0 => Some((n.to_string(), format!("Pull requests · {n} need{} your review{}", if n == 1 { "s" } else { "" }, note.map(|n| format!(" · {n}")).unwrap_or_default()))),
             _ => None,
         };
-        let waiting = self.agents_needing_you().len();
+        let waiting = self.agent_counts().get(crate::agents::AgentFilter::NeedsYou);
         let agents = (waiting > 0).then(|| (waiting.to_string(), format!("Agents · {waiting} need{} you", if waiting == 1 { "s" } else { "" })));
         let item = |id: &'static str, icon: IconName, tip: &'static str, keys: &'static str, view: View, badge: Option<(String, String)>| {
             let active = self.view == view;
@@ -201,18 +201,23 @@ impl Hub {
 
         if !agents.is_empty() {
             out.push(
-                needs_header("needs-agents-header", "Agents waiting", agents.len().to_string())
+                needs_header("needs-agents-header", "Agents", self.agent_counts().get(crate::agents::AgentFilter::NeedsYou).to_string())
                     .cursor_pointer()
                     .hover(|el| el.text_color(c(TEXT)))
-                    .tooltip_text("All agents that need you")
+                    .tooltip_text("All agents that need you: waiting for an answer, or stalled")
                     .on_click(cx.listener(|this, _, _, cx| this.show_agents(crate::agents::AgentFilter::NeedsYou, cx)))
                     .into_any_element(),
             );
         }
         for (i, agent) in agents.into_iter().take(3).enumerate() {
-            let why = format!("{} · {}", agent.tool.name(), agent.ask().unwrap_or_else(|| agent.doing()));
+            // The icon says where a click goes: the agent's app or terminal.
+            let (icon, go) = match self.jump(&agent).map(|jump| self.jump_words(&agent, &jump)) {
+                Some((icon, _, what)) => (icon, format!("\nClick to {}{}", what[..1].to_lowercase(), &what[1..])),
+                None => (IconName::Bot, String::new()),
+            };
+            let why = format!("{} · {}{go}", agent.tool.name(), agent.ask().unwrap_or_else(|| agent.doing()));
             out.push(
-                needs_row(("needs-agent", i), IconName::Bot, crate::agents::state_hex(agent.state), with_key(agent.issue_key(), agent.title()), why)
+                needs_row(("needs-agent", i), icon, crate::agents::state_hex(agent.state), with_key(agent.issue_key(), agent.title()), why)
                     .on_click(cx.listener(move |this, _, _, cx| this.open_agent(&agent, cx)))
                     .into_any_element(),
             );

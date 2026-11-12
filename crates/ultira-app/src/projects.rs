@@ -132,7 +132,7 @@ impl Hub {
             return;
         }
         let from = project.branch().map(str::to_string);
-        let repo = project.path.clone();
+        let (repo, name) = (project.path.clone(), project.name.clone());
         let catalog = self.catalog.clone();
         let busy = format!("Preparing {branch}…");
         self.set_message(busy.clone());
@@ -175,22 +175,22 @@ impl Hub {
                         let created = opened.created.map(|base| format!(" · new branch {}", base_note(&base))).unwrap_or_default();
                         let launch = open || matches!(opened.checkout, Checkout::NewWorktree(..));
                         match ide_id.filter(|_| launch).and_then(|ide| this.launch_ide(&ide, opened.checkout.path())) {
-                            Some(Err(err)) => this.toast(ToastKind::Failed, format!("{branch}: {how}{created}. {err}"), None),
+                            Some(Err(err)) => this.toast_about(&name, ToastKind::Failed, format!("{branch}: {how}{created}. {err}"), None),
                             ide => {
                                 let opening = ide.and_then(Result::ok).map(|ide| format!(" · opening in {ide}")).unwrap_or_default();
-                                this.toast(ToastKind::Done, format!("{branch}: {how}{created}{opening}"), None);
+                                this.toast_about(&name, ToastKind::Done, format!("{branch}: {how}{created}{opening}"), None);
                             }
                         }
                         if let Some(stash) = waiting {
                             let (to, on) = (repo.clone(), branch.clone());
                             let restore = ToastAction::new("Restore", move |this, cx| this.restore_stash(to.clone(), on.clone(), stash.clone(), cx));
-                            this.toast(ToastKind::Info, format!("The changes you stashed when you left {branch} are waiting"), Some(restore));
+                            this.toast_about(&name, ToastKind::Info, format!("The changes you stashed when you left {branch} are waiting"), Some(restore));
                         }
                         if let Some(then) = then {
                             then(this, cx);
                         }
                     }
-                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't {} {branch}: {err:#}", if open { "open" } else { "check out" }), None),
+                    Err(err) => this.toast_about(&name, ToastKind::Failed, format!("Couldn't {} {branch}: {err:#}", if open { "open" } else { "check out" }), None),
                 }
             },
         );
@@ -199,7 +199,7 @@ impl Hub {
     /// Puts changes [`ultira_git::stash_and_switch`] stashed on `branch` back into the main
     /// checkout, if it's still on `branch` (the toast may be clicked after another switch).
     fn restore_stash(&mut self, repo: PathBuf, branch: String, stash: String, cx: &mut Context<Self>) {
-        let (catalog, on) = (self.catalog.clone(), branch.clone());
+        let (catalog, on, name) = (self.catalog.clone(), branch.clone(), self.project_name(&repo));
         self.background(
             cx,
             move || (ultira_git::restore_stash(&repo, &stash, &on), scan::project(&catalog, &repo)),
@@ -207,8 +207,8 @@ impl Hub {
                 this.put_project(refreshed);
                 this.apply_filter(cx);
                 match result {
-                    Ok(()) => this.toast(ToastKind::Done, format!("Your changes on {branch} are back"), None),
-                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't bring back your changes on {branch}, they stay stashed: {err:#}"), None),
+                    Ok(()) => this.toast_about(&name, ToastKind::Done, format!("Your changes on {branch} are back"), None),
+                    Err(err) => this.toast_about(&name, ToastKind::Failed, format!("Couldn't bring back your changes on {branch}, they stay stashed: {err:#}"), None),
                 }
             },
         );
@@ -217,7 +217,7 @@ impl Hub {
     /// Pushes `branch` to origin, then re-reads the project and its PRs.
     pub(crate) fn push_branch(&mut self, index: usize, branch: String, cx: &mut Context<Self>) {
         let Some(project) = self.projects.get(index) else { return };
-        let repo = project.path.clone();
+        let (repo, name) = (project.path.clone(), project.name.clone());
         let catalog = self.catalog.clone();
         let busy = format!("Pushing {branch}…");
         self.set_message(busy.clone());
@@ -230,8 +230,8 @@ impl Hub {
                 this.put_project(refreshed);
                 this.apply_filter(cx);
                 match result {
-                    Ok(()) => this.toast(ToastKind::Done, format!("Pushed {branch}"), None),
-                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't push {branch}: {err:#}"), None),
+                    Ok(()) => this.toast_about(&name, ToastKind::Done, format!("Pushed {branch}"), None),
+                    Err(err) => this.toast_about(&name, ToastKind::Failed, format!("Couldn't push {branch}: {err:#}"), None),
                 }
                 this.load_pr_overview(cx);
                 this.load_prs(cx);
@@ -290,7 +290,11 @@ impl Hub {
                 })
             };
             menu.separator()
-                .item(item("Reveal in Finder".into(), IconName::FolderSearch, |_, path, cx| crate::sandbox::reveal(cx, &path)))
+                .item(item("Reveal in Finder".into(), IconName::FolderSearch, |this, path, cx| {
+                    crate::sandbox::reveal(cx, &path);
+                    this.count_visit(&path);
+                    this.apply_filter(cx);
+                }))
                 .item(item("Open in Terminal".into(), IconName::SquareTerminal, Hub::terminal_in))
                 .item(item("Copy path".into(), IconName::Copy, |this, path, cx| {
                     crate::sandbox::copy(cx, path.display().to_string());
@@ -312,10 +316,14 @@ impl Hub {
     fn open_once(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
         let Some(ide) = self.catalog.ide(ide_id).cloned() else { return };
         match crate::sandbox::open_in_ide(&ide, &path) {
-            Ok(()) => self.toast(ToastKind::Info, format!("Opening {} in {} this once", short_home(&path), ide.name), None),
+            Ok(()) => {
+                self.toast(ToastKind::Info, format!("Opening {} in {} this once", short_home(&path), ide.name), None);
+                // Used all the same, though its IDE stays the one it keeps opening in.
+                self.count_visit(&path);
+            }
             Err(err) => self.toast(ToastKind::Failed, format!("Couldn't open {} in {}: {err:#}", short_home(&path), ide.name), None),
         }
-        cx.notify();
+        self.apply_filter(cx);
     }
 
     /// Opens a window of the terminal from Settings › Agents in the project's folder.
@@ -324,8 +332,13 @@ impl Hub {
         let terminal = ultira_agents::Terminal::from_id(&id);
         let app = crate::agents::TERMINALS.iter().find(|(t, _)| *t == id).map_or("iTerm2", |(_, label)| label);
         let shown = short_home(&path);
-        self.background(cx, move || crate::sandbox::open_terminal(terminal, &path), move |this, result, _| match result {
-            Ok(()) => this.toast(ToastKind::Info, format!("Opening {shown} in {app}"), None),
+        let opened = path.clone();
+        self.background(cx, move || crate::sandbox::open_terminal(terminal, &path), move |this, result, cx| match result {
+            Ok(()) => {
+                this.toast(ToastKind::Info, format!("Opening {shown} in {app}"), None);
+                this.count_visit(&opened);
+                this.apply_filter(cx);
+            }
             Err(err) => this.toast(ToastKind::Failed, format!("Couldn't open {app}: {err}"), None),
         });
     }
@@ -348,10 +361,10 @@ impl Hub {
                 let status = fresh.status.clone().unwrap_or_default();
                 let branch = status.branch.as_deref().unwrap_or("HEAD");
                 match result {
-                    Ok(Some(0)) => this.toast(ToastKind::Done, format!("{name}: {branch} was up to date"), None),
-                    Ok(Some(n)) => this.toast(ToastKind::Done, format!("{name}: pulled {} into {branch}", ui::count(n as usize, "commit")), None),
-                    Ok(None) => this.toast(ToastKind::Done, format!("Fetched {name} · {}", standing(&status)), None),
-                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't {} {name}: {err}", if pull { "pull" } else { "fetch" }), None),
+                    Ok(Some(0)) => this.toast_about(&name, ToastKind::Done, format!("{branch} was up to date"), None),
+                    Ok(Some(n)) => this.toast_about(&name, ToastKind::Done, format!("Pulled {} into {branch}", ui::count(n as usize, "commit")), None),
+                    Ok(None) => this.toast_about(&name, ToastKind::Done, format!("Fetched origin · {}", standing(&status)), None),
+                    Err(err) => this.toast_about(&name, ToastKind::Failed, format!("Couldn't {}: {err}", if pull { "pull" } else { "fetch" }), None),
                 }
                 this.put_project(fresh);
                 this.apply_filter(cx);
@@ -359,10 +372,16 @@ impl Hub {
         );
     }
 
+    /// The name of the project at `repo`, for saying which one a result is about.
+    pub(crate) fn project_name(&self, repo: &Path) -> String {
+        self.projects.iter().find(|p| p.path == repo).map_or_else(|| short_home(repo), |p| p.name.clone())
+    }
+
     pub(crate) fn open_project(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = Some(index);
         self.project_open = true;
         self.branch_cursor = None;
+        self.deleted_branches.clear();
         cx.notify();
     }
 
@@ -700,29 +719,32 @@ impl Hub {
                         )
                         .map(|el| match self.removal_controls("wt", i, index, wt, cx) {
                             Some(controls) => el.child(controls),
-                            None => el
-                                .when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
-                                .child(if wt.missing {
-                                    ui::ghost_icon(("open-wt", i), IconName::FolderOpen).opacity(0.35).cursor_default().tooltip_text("Its folder was deleted; nothing to open")
-                                } else {
-                                    let tip = if ide.is_empty() { "Open worktree".to_string() } else { format!("Open this worktree in {}", product_name(&ide)) };
-                                    ui::ghost_icon(("open-wt", i), IconName::FolderOpen)
-                                        .tooltip_text(tip)
-                                        .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx)))
-                                })
-                                .when(!wt.is_main, |el| {
+                            None => {
+                                // The IDE's own icon, which can't pass for Finder; without an IDE there is nothing to open in.
+                                let open = (!ide.is_empty()).then(|| {
+                                    let button = ide_button(("open-wt", i), &ide);
+                                    if wt.missing {
+                                        button.opacity(0.35).cursor_default().tooltip_text("Its folder was deleted; nothing to open")
+                                    } else {
+                                        let tip = format!("Open this worktree in {}", product_name(&ide));
+                                        button.tooltip_text(tip).on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide, path.clone(), cx)))
+                                    }
+                                });
+                                let remove = (!wt.is_main).then(|| {
                                     let tip = match agent {
                                         Some(a) => format!("{} {} in this worktree", a.tool.name(), crate::cleanup::agent_doing(a)),
                                         None if suggest => "Done here — remove this worktree".into(),
                                         None => "Remove this worktree (git refuses if it has changes)".into(),
                                     };
-                                    el.child(
-                                        ui::ghost_icon(("remove-wt", i), IconName::Trash)
-                                            .when(suggest, |el| el.text_color(c(GREEN)))
-                                            .tooltip_text(tip)
-                                            .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), cx))),
-                                    )
-                                }),
+                                    ui::danger_icon(("remove-wt", i), IconName::Trash)
+                                        .when(suggest, |el| el.text_color(c(GREEN)))
+                                        .tooltip_text(tip)
+                                        .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), cx)))
+                                });
+                                // Fixed places: the main checkout's row lines up with the others.
+                                el.when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
+                                    .child(h_flex().flex_shrink_0().gap(px(2.)).child(ui::action_slot(open)).child(ui::action_slot(remove)))
+                            }
                         })
                 }))
         });
@@ -735,7 +757,7 @@ impl Hub {
                     .when_some(self.render_context_embed(index, cx), |el, embed| el.child(embed))
                     .child(ides)
                     .when(!self.agents_for_project(index).is_empty(), |el| {
-                        el.child(self.render_agents_panel("project-agent", self.agents_for_project(index), false, cx))
+                        el.child(self.render_agents_panel(crate::agents::PROJECT_PLACE, self.agents_for_project(index), false, cx))
                     })
                     .when_some(self.render_left_behind(index, cx), |el, left| el.child(left))
                     .child(branches)

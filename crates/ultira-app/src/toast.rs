@@ -1,6 +1,6 @@
 //! Toasts: what an action did (PR opened, worktree removed, comment added), in full text at the
-//! bottom right, with a link to the result. They fade after a few seconds; the footer only says
-//! what is running.
+//! bottom left, with a link to the result. They fade after a few seconds; the footer under them
+//! only says what is running.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -17,8 +17,14 @@ use crate::theme::{self, BORDER, CARD, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED,
 /// something to do. Pointing at a toast keeps it.
 const SHOWN: Duration = Duration::from_secs(5);
 const SHOWN_LONGER: Duration = Duration::from_secs(9);
-/// More would cover the page; the oldest make way.
+/// More would cover the sidebar; the oldest make way.
 const MAX: usize = 4;
+/// Over the rail and sidebar (72 + 256 px) with a margin, never reaching the page: a toast can't
+/// cover a row's buttons there. Above the sidebar's footer (65 px high): what still runs, Refresh
+/// and the rail's Settings stay in sight.
+const MARGIN: f32 = 12.;
+const FOOTER: f32 = 65.;
+const WIDTH: f32 = 72. + 256. - 2. * MARGIN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToastKind {
@@ -49,6 +55,8 @@ impl ToastAction {
 pub(crate) struct Toast {
     id: u64,
     kind: ToastKind,
+    /// The project or repository it is about, above the text.
+    about: Option<SharedString>,
     text: SharedString,
     action: Option<ToastAction>,
     /// Dismisses the toast when its time is up; set on the first render after it was added.
@@ -66,9 +74,19 @@ impl Hub {
     /// Tells the user what an action did. Needs no `cx`, so any result handler can call it; the
     /// next render starts its timer.
     pub(crate) fn toast(&mut self, kind: ToastKind, text: impl Into<SharedString>, action: Option<ToastAction>) {
+        self.push_toast(None, kind, text.into(), action);
+    }
+
+    /// A toast about one project or repository, named above the text: which one isn't clear from
+    /// the page, which may show another (or none).
+    pub(crate) fn toast_about(&mut self, about: impl Into<SharedString>, kind: ToastKind, text: impl Into<SharedString>, action: Option<ToastAction>) {
+        self.push_toast(Some(about.into()), kind, text.into(), action);
+    }
+
+    fn push_toast(&mut self, about: Option<SharedString>, kind: ToastKind, text: SharedString, action: Option<ToastAction>) {
         let toasts = &mut self.toasts;
         toasts.next += 1;
-        toasts.shown.push(Toast { id: toasts.next, kind, text: text.into(), action, timer: None, hovered: false });
+        toasts.shown.push(Toast { id: toasts.next, kind, about, text, action, timer: None, hovered: false });
         if toasts.shown.len() > MAX {
             toasts.shown.remove(0);
         }
@@ -107,10 +125,9 @@ impl Hub {
         Some(
             v_flex()
                 .absolute()
-                .right(px(20.))
-                .bottom(px(20.))
+                .left(px(MARGIN))
+                .bottom(px(FOOTER + MARGIN))
                 .gap_2()
-                .items_end()
                 .children(self.toasts.shown.iter().map(|toast| {
                     let id = toast.id;
                     let (icon, hex) = match toast.kind {
@@ -120,7 +137,7 @@ impl Hub {
                     };
                     h_flex()
                         .id(("toast", id))
-                        .w(px(380.))
+                        .w(px(WIDTH))
                         .px_3()
                         .py_2p5()
                         .gap_3()
@@ -140,23 +157,31 @@ impl Hub {
                             }
                         }))
                         .child(Icon::new(icon).small().mt(px(2.)).text_color(c(hex)))
-                        .child(div().flex_1().min_w_0().text_color(c(TEXT)).child(toast.text.clone()))
-                        .when_some(toast.action.clone(), |el, action| {
-                            el.child(
-                                div()
-                                    .id(("toast-action", id))
-                                    .flex_shrink_0()
-                                    .font_semibold()
-                                    .text_color(c(theme::accent()))
-                                    .cursor_pointer()
-                                    .hover(|el| el.underline())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        (action.run)(this, cx);
-                                        this.dismiss_toast(id, cx);
-                                    }))
-                                    .child(action.label.clone()),
-                            )
-                        })
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .when_some(toast.about.clone(), |el, about| el.child(div().text_size(px(13.)).font_semibold().text_color(c(TEXT)).truncate().child(about)))
+                                .child(div().text_color(c(TEXT)).child(toast.text.clone()))
+                                // Under the text: the toast is narrow, the text gets the width.
+                                .when_some(toast.action.clone(), |el, action| {
+                                    el.child(
+                                        div()
+                                            .id(("toast-action", id))
+                                            .pt_0p5()
+                                            .font_semibold()
+                                            .text_color(c(theme::accent()))
+                                            .cursor_pointer()
+                                            .hover(|el| el.underline())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                (action.run)(this, cx);
+                                                this.dismiss_toast(id, cx);
+                                            }))
+                                            .child(action.label.clone()),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .id(("toast-close", id))

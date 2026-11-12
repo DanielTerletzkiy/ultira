@@ -107,6 +107,8 @@ pub struct Hub {
     pub(crate) branch_cursor: Option<String>,
     /// Fetch all, Pull all and the branch cleanup across the listed projects.
     pub(crate) bulk: crate::bulk::Bulk,
+    /// Branches deleted from the open project's page, still shown in their rows.
+    pub(crate) deleted_branches: Vec<crate::branches::Deleted>,
 
     // Jira
     pub(crate) jira: Option<Arc<Jira>>,
@@ -317,6 +319,7 @@ impl Hub {
             project_filter: ProjectFilter::All,
             branch_cursor: None,
             bulk: Default::default(),
+            deleted_branches: Vec::new(),
             jira: None,
             me: None,
             query: IssueQuery::Assigned,
@@ -574,9 +577,8 @@ impl Hub {
     /// "last used" and the IDE it opens in next time. IDEs write their own history late or not
     /// at all, so Ultira doesn't wait for it.
     pub(crate) fn count_open(&mut self, path: &std::path::Path, ide_id: &str) {
-        // Worktrees sit next to the repo (`<repo>.worktrees/…`), not inside it.
-        let within = |p: &Project| path.starts_with(&p.path) || p.status.as_ref().is_some_and(|s| s.worktrees.iter().any(|w| path.starts_with(&w.path)));
-        let Some(project) = self.projects.iter_mut().find(|p| within(p)) else { return };
+        let Some(index) = self.project_around(path) else { return };
+        let project = &mut self.projects[index];
         let key = project.path.to_string_lossy().to_string();
         *self.config.open_counts.entry(key.clone()).or_default() += 1;
         let now = std::time::SystemTime::now();
@@ -586,6 +588,27 @@ impl Hub {
         catalog.add_usage(ultira_ide::Usage { project: project.path.clone(), ide_id: ide_id.to_string(), last_opened: Some(now) });
         project.rank_ides(catalog);
         self.config.save().ok();
+    }
+
+    /// Remembers that Ultira opened a project's folder in a terminal or Finder: using it as much
+    /// as an IDE opening, for "most used" and "last used", but no IDE to open it in next time.
+    pub(crate) fn count_visit(&mut self, path: &std::path::Path) {
+        let Some(index) = self.project_around(path) else { return };
+        let project = &mut self.projects[index];
+        let key = project.path.to_string_lossy().to_string();
+        *self.config.open_counts.entry(key.clone()).or_default() += 1;
+        let now = std::time::SystemTime::now();
+        self.config.projects.visited.insert(key, now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+        let catalog = Arc::make_mut(&mut self.catalog);
+        catalog.add_visit(project.path.clone(), now);
+        project.rank_ides(catalog);
+        self.config.save().ok();
+    }
+
+    /// The project `path` is in: its folder, or one of its worktrees, which sit next to the repo
+    /// (`<repo>.worktrees/…`), not inside it.
+    fn project_around(&self, path: &std::path::Path) -> Option<usize> {
+        self.projects.iter().position(|p| path.starts_with(&p.path) || p.status.as_ref().is_some_and(|s| s.worktrees.iter().any(|w| path.starts_with(&w.path))))
     }
 
     pub(crate) fn selected_project(&self) -> Option<&Project> {

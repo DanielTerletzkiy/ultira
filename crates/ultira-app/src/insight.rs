@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_agents::{Agent, State, StepKind};
 
+use crate::agents::{HOME_PLACE, PAGE_PLACE, TICKET_PLACE};
 use crate::hub::Hub;
 use crate::theme::{self, TEXT, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui::{self, TooltipText};
@@ -36,7 +37,7 @@ impl Hub {
         let tip = if open { "Hide recent activity" } else { "Recent activity: its last tool calls and messages" };
         let button = ui::ghost_icon(SharedString::from(format!("{place}-peek-{}", agent.session_id)), IconName::ListClock).when(open, |el| el.bg(c(theme::HOVER)).text_color(c(TEXT)));
         // Space peeks at the row under the Agents page's cursor; other lists have none.
-        let button = if place == "agents-page" { button.tooltip_key(tip, "Space") } else { button.tooltip_text(tip) };
+        let button = if place == PAGE_PLACE { button.tooltip_key(tip, "Space") } else { button.tooltip_text(tip) };
         button.on_click(cx.listener(move |this, _, _, cx| {
             // The row's own click must not fire under the button.
             cx.stop_propagation();
@@ -77,7 +78,8 @@ impl Hub {
         Some(
             v_flex()
                 .flex_shrink_0()
-                .pl(px(72.))
+                // Under the text, like the unfolded changes.
+                .pl(px(88.))
                 .pr_5()
                 .pb_3()
                 .gap_1()
@@ -97,14 +99,14 @@ impl Hub {
     /// Whether the Agents page shows a peek, for Esc to fold: one unfolded on another page, or
     /// under a row the filters hide, isn't there to see.
     pub(crate) fn agents_page_peek(&self) -> bool {
-        self.agents_page.peek.as_ref().is_some_and(|(place, id)| *place == "agents-page" && self.listed_agents().iter().any(|a| a.session_id == *id))
+        self.agents_page.peek.as_ref().is_some_and(|(place, id)| *place == PAGE_PLACE && self.listed_agents().iter().any(|a| a.session_id == *id))
     }
 
     /// Space on the Agents page: the peek of the row under the cursor.
     pub(crate) fn peek_at_cursor(&mut self, cx: &mut Context<Self>) {
         let id = self.agents_page.cursor.clone();
         if let Some(agent) = self.listed_agents().into_iter().find(|a| Some(&a.session_id) == id.as_ref()).cloned() {
-            self.toggle_agent_peek("agents-page", &agent, cx);
+            self.toggle_agent_peek(PAGE_PLACE, &agent, cx);
         }
     }
 }
@@ -112,7 +114,7 @@ impl Hub {
 /// Whether an agent list has room for the stats and the peek button next to the state: Home's
 /// card and a ticket's side column don't, the agent's own title and place would be cut away.
 pub(crate) fn roomy(place: &str) -> bool {
-    !matches!(place, "home-agent" | "ticket-agent")
+    !matches!(place, HOME_PLACE | TICKET_PLACE)
 }
 
 /// How long the session has run: since it started, until now or, once it ended, its last sign

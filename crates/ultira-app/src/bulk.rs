@@ -381,7 +381,7 @@ impl Hub {
                     for (branch, result) in results {
                         match result {
                             Ok(()) => count += 1,
-                            Err(err) => this.toast(ToastKind::Failed, format!("Couldn't restore {branch}: {err}"), None),
+                            Err(err) => this.toast_about(&project.name, ToastKind::Failed, format!("Couldn't restore {branch}: {err}"), None),
                         }
                     }
                     this.put_project(project);

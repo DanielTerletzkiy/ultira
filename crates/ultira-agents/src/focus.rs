@@ -23,8 +23,7 @@ pub fn focus(agent: &Agent) -> Result<Focused, String> {
         return Err("Not a terminal session".into());
     }
     let pid = agent.pid.ok_or("The session has ended")?;
-    let out = Command::new("ps").args(["-A", "-o", "pid=,ppid=,tty=,comm="]).output().map_err(|e| e.to_string())?;
-    let procs = parse_ps(&String::from_utf8_lossy(&out.stdout));
+    let procs = processes().ok_or("Couldn't read the process table")?;
     let (terminal, tty) = hosting(&procs, pid).ok_or("Couldn't tell which terminal it runs in")?;
     let found = match (terminal, &tty) {
         (Terminal::ITerm2, Some(tty)) => osascript(&iterm_select(tty))?,
@@ -39,6 +38,19 @@ pub fn focus(agent: &Agent) -> Result<Focused, String> {
     let app = app_name(terminal);
     let _ = Command::new("open").args(["-a", app]).output();
     Ok(Focused::App(app))
+}
+
+/// The terminal app each of these terminal sessions runs in, from one read of the process table,
+/// so it can be named before anyone clicks: `None` where [`focus`] would find none. Empty when
+/// the table can't be read.
+pub fn terminal_apps(pids: &[u32]) -> Vec<(u32, Option<&'static str>)> {
+    let Some(procs) = processes() else { return Vec::new() };
+    pids.iter().map(|&pid| (pid, hosting(&procs, pid).map(|(terminal, _)| app_name(terminal)))).collect()
+}
+
+fn processes() -> Option<Vec<Proc>> {
+    let out = Command::new("ps").args(["-A", "-o", "pid=,ppid=,tty=,comm="]).output().ok().filter(|o| o.status.success())?;
+    Some(parse_ps(&String::from_utf8_lossy(&out.stdout)))
 }
 
 pub(crate) fn app_name(terminal: Terminal) -> &'static str {
