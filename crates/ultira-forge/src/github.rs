@@ -9,6 +9,8 @@ use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, Pr
 const API: &str = "https://api.github.com";
 /// The most a list request may ask GitHub for.
 const PAGE: u64 = 100;
+/// Pages of a PR's reviews the preview reads at most.
+const REVIEW_PAGES: u64 = 10;
 
 pub struct GitHub {
     auth: String,
@@ -84,11 +86,13 @@ impl GitHub {
         pr.target_branch = v["base"]["ref"].as_str().map(str::to_string);
         // A deleted fork leaves `head.repo` null: still not origin's branch.
         pr.from_fork = v["head"]["repo"]["full_name"].as_str() != v["base"]["repo"]["full_name"].as_str();
-        let comments = v["comments"].as_u64().unwrap_or(0) + v["review_comments"].as_u64().unwrap_or(0);
+        let reviews = http::get(&self.agent, &format!("{base}/reviews?per_page=100"), &self.auth)?;
+        // What reviews said is in the conversation the preview lists, so it counts as comments.
+        let said = conversation(&[], std::slice::from_ref(&reviews)).len() as u64;
+        let comments = v["comments"].as_u64().unwrap_or(0) + v["review_comments"].as_u64().unwrap_or(0) + said;
         pr.comments = Some(comments as u32);
 
         // Latest verdict per reviewer, plus requested reviewers who haven't answered yet.
-        let reviews = http::get(&self.agent, &format!("{base}/reviews?per_page=100"), &self.auth)?;
         let mut verdicts: Vec<Reviewer> = Vec::new();
         for r in reviews.as_array().into_iter().flatten() {
             let (Some(name), Some(state)) = (r["user"]["login"].as_str(), r["state"].as_str()) else { continue };
@@ -142,7 +146,7 @@ impl GitHub {
         let issue = format!("{API}/repos/{}/issues/{}", pr.repo, pr.number);
         let page = |n: u64| http::get(&self.agent, &format!("{issue}/comments?per_page={PAGE}&page={n}"), &self.auth);
         let mut pages = vec![page(1)?];
-        if pages[0].as_array().is_some_and(|p| p.len() as u64 == PAGE) {
+        if full(&pages[0]) {
             let last = http::get(&self.agent, &issue, &self.auth)?["comments"].as_u64().unwrap_or(PAGE).div_ceil(PAGE);
             if last > 2 {
                 pages = vec![page(last - 1)?];
@@ -151,7 +155,16 @@ impl GitHub {
                 pages.push(page(last)?);
             }
         }
-        let reviews = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/reviews?per_page={PAGE}", pr.repo, pr.number), &self.auth)?;
+        // Nothing counts the reviews to jump to their last page by: read on while pages come full.
+        let mut reviews = Vec::new();
+        for n in 1..=REVIEW_PAGES {
+            let page = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/reviews?per_page={PAGE}&page={n}", pr.repo, pr.number), &self.auth)?;
+            let more = full(&page);
+            reviews.push(page);
+            if !more {
+                break;
+            }
+        }
         Ok(conversation(&pages, &reviews))
     }
 
@@ -212,16 +225,21 @@ fn github_strategy(repo: &Value) -> MergeStrategy {
         .map_or_else(|| MergeStrategy::new("merge", "Merge commit"), |(_, id, label)| MergeStrategy::new(id, label))
 }
 
-/// Pages of issue comments plus the reviews that said something, newest first. A review's text
-/// leads with its verdict: requesting changes usually comes with the reason.
-fn conversation(pages: &[Value], reviews: &Value) -> Vec<Comment> {
+/// A list page as long as a page may be: there may be more after it.
+fn full(page: &Value) -> bool {
+    page.as_array().is_some_and(|p| p.len() as u64 == PAGE)
+}
+
+/// Pages of issue comments plus the pages of reviews that said something, newest first. A
+/// review's text leads with its verdict: requesting changes usually comes with the reason.
+fn conversation(pages: &[Value], reviews: &[Value]) -> Vec<Comment> {
     let comments = pages.iter().flat_map(|page| page.as_array().into_iter().flatten()).map(|c| Comment {
         author: c["user"]["login"].as_str().unwrap_or_default().into(),
         text: c["body"].as_str().unwrap_or_default().into(),
         created: c["created_at"].as_str().unwrap_or_default().into(),
     });
     // A pending review is a draft only its author sees: it has no submission time.
-    let said = reviews.as_array().into_iter().flatten().filter_map(|r| {
+    let said = reviews.iter().flat_map(|page| page.as_array().into_iter().flatten()).filter_map(|r| {
         let body = r["body"].as_str().map(str::trim).filter(|b| !b.is_empty())?;
         let verdict = match r["state"].as_str() {
             Some("APPROVED") => "Approved: ",
@@ -292,11 +310,13 @@ mod tests {
     fn the_conversation_includes_what_reviews_said() {
         let comment = |who: &str, at: &str| serde_json::json!({ "user": { "login": who }, "body": format!("{who} here"), "created_at": at });
         let pages = [serde_json::json!([comment("kim", "2026-11-09T10:00:00Z")]), serde_json::json!([comment("lea", "2026-11-10T09:00:00Z")])];
-        let reviews = serde_json::json!([
-            { "user": { "login": "kim" }, "state": "CHANGES_REQUESTED", "body": "Needs a test for DST.", "submitted_at": "2026-11-10T12:00:00Z" },
-            { "user": { "login": "lea" }, "state": "APPROVED", "body": "", "submitted_at": "2026-11-10T13:00:00Z" },
-            { "user": { "login": "me" }, "state": "PENDING", "body": "half a thought" }
-        ]);
+        let reviews = [
+            serde_json::json!([{ "user": { "login": "lea" }, "state": "APPROVED", "body": "", "submitted_at": "2026-11-10T11:00:00Z" }]),
+            serde_json::json!([
+                { "user": { "login": "kim" }, "state": "CHANGES_REQUESTED", "body": "Needs a test for DST.", "submitted_at": "2026-11-10T12:00:00Z" },
+                { "user": { "login": "me" }, "state": "PENDING", "body": "half a thought" }
+            ]),
+        ];
         let said: Vec<(String, String)> = conversation(&pages, &reviews).into_iter().map(|c| (c.author, c.text)).collect();
         assert_eq!(said, [("kim".into(), "Requested changes: Needs a test for DST.".into()), ("lea".into(), "lea here".into()), ("kim".into(), "kim here".into())]);
     }

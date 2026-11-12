@@ -1560,7 +1560,8 @@ class Mock:
                             return 204, None, {}
                         raise gh_error(404, "Not Found")
                     if m2.group(2):
-                        return 200, [self.gh_review_json(pr, r, n) for n, r in enumerate(pr.get("reviews") or [], 1)], {}
+                        reviews = [self.gh_review_json(pr, r, n) for n, r in enumerate(pr.get("reviews") or [], 1)]
+                        return self.gh_page(reviews, query, f"{GH_API}/repos/{full}/pulls/{pr['number']}/reviews")
                     return 200, self.gh_pr_json(pr), {}
                 m2 = re.fullmatch(r"/issues/(\d+)(/comments)?", rest)
                 if m2:
