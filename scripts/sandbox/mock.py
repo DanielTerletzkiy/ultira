@@ -8,7 +8,7 @@ Serves on 127.0.0.1 only:
   /bitbucket/2.0/...     Bitbucket Cloud REST 2.0
   /github/...            GitHub REST
   /bitbucket-server/...  404 (Acme has no Bitbucket Data Center)
-  /__control/...         state, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|off, event?name=…,
+  /__control/...         state, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|slow|off, event?name=…,
                          events, log?n=…  (no auth)
 
 Starts from SBX/world.json (or SBX/state.json from an earlier run of the same world) and keeps all
@@ -654,6 +654,8 @@ class Mock:
             return ApiError(429, {"errorMessages": ["Rate limit exceeded."], "errors": {}}, {"Retry-After": "120", "X-RateLimit-NearLimit": "true"})
         if fail == 503:
             return ApiError(503, {"errorMessages": ["Service Unavailable"], "errors": {}})
+        if fail == "slow":  # a slow VPN: everything answers, two seconds late
+            time.sleep(2)
         return None
 
     def jira(self, method, path, query, body, headers):
@@ -2124,10 +2126,10 @@ class Mock:
                 return 200, {"ok": True, "ratelimited": self.rate_limited(), "ratelimit": self.state["ratelimit"]}, {}
         if path == "/jira":
             fail = (q("fail", "") or "").lower()
-            if fail not in ("401", "403", "429", "503", "off"):
-                raise ApiError(400, {"ok": False, "error": "jira?fail=401|403|429|503|off"})
+            if fail not in ("401", "403", "429", "503", "slow", "off"):
+                raise ApiError(400, {"ok": False, "error": "jira?fail=401|403|429|503|slow|off"})
             with self.lock:
-                self.state["jira_fail"] = None if fail == "off" else int(fail)
+                self.state["jira_fail"] = None if fail == "off" else fail if fail == "slow" else int(fail)
                 self.touch()
                 self.log_line("CONTROL", f"jira fail={self.state['jira_fail']}")
                 return 200, {"ok": True, "jira_fail": self.state["jira_fail"]}, {}
@@ -2145,7 +2147,7 @@ class Mock:
             except OSError:
                 lines = []
             return 200, {"lines": lines}, {}
-        raise ApiError(404, {"ok": False, "error": "control endpoints: state, events, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|off, event?name=…, log?n=…"})
+        raise ApiError(404, {"ok": False, "error": "control endpoints: state, events, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|slow|off, event?name=…, log?n=…"})
 
     def timeline_view(self):
         elapsed = time.time() - self.state["origin"]
