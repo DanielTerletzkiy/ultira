@@ -46,15 +46,22 @@ pub enum ProjectFilter {
     Worktrees,
     /// Those with commits no remote has.
     Unpushed,
+    /// Those whose checked-out branch lacks commits its upstream has, as of the last fetch.
+    Behind,
+    /// Those with merged branches to delete or finished worktrees to remove.
+    Cleanup,
 }
 
 impl ProjectFilter {
-    pub(crate) fn keeps(self, project: &Project) -> bool {
+    pub(crate) fn keeps(self, hub: &Hub, index: usize) -> bool {
+        let project = &hub.projects[index];
         match self {
             ProjectFilter::All => true,
             ProjectFilter::Changed => project.dirty_files() > 0,
             ProjectFilter::Worktrees => project.status.as_ref().is_some_and(|s| s.worktrees.len() > 1),
             ProjectFilter::Unpushed => !project.unpushed_branches().is_empty(),
+            ProjectFilter::Behind => project.status.as_ref().is_some_and(|s| s.behind > 0),
+            ProjectFilter::Cleanup => hub.needs_cleanup(index),
         }
     }
 }
@@ -98,6 +105,8 @@ pub struct Hub {
     pub(crate) project_filter: ProjectFilter,
     /// Keyboard cursor in the open project's branch list (the branch's name).
     pub(crate) branch_cursor: Option<String>,
+    /// Fetch all, Pull all and the branch cleanup across the listed projects.
+    pub(crate) bulk: crate::bulk::Bulk,
 
     // Jira
     pub(crate) jira: Option<Arc<Jira>>,
@@ -281,6 +290,7 @@ impl Hub {
             project_sort: ProjectSort::LastUsed,
             project_filter: ProjectFilter::All,
             branch_cursor: None,
+            bulk: Default::default(),
             jira: None,
             me: None,
             query: IssueQuery::Assigned,
@@ -498,7 +508,7 @@ impl Hub {
             .projects
             .iter()
             .enumerate()
-            .filter(|(_, p)| self.project_filter.keeps(p))
+            .filter(|(i, _)| self.project_filter.keeps(self, *i))
             .filter(|(_, p)| {
                 q.is_empty()
                     || p.name.to_lowercase().contains(&q)

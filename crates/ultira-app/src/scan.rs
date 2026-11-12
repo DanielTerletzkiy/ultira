@@ -13,6 +13,9 @@ pub struct Project {
     pub name: String,
     pub path: PathBuf,
     pub status: Option<RepoStatus>,
+    /// Branches a cleanup may delete: merged with commits of their own, checked out nowhere
+    /// (`ultira_git::merged_branches`).
+    pub merged: Vec<String>,
     pub languages: Vec<Language>,
     /// IDE ids that opened this project (in Ultira or on their own), most recent first.
     pub used_by: Vec<String>,
@@ -142,13 +145,15 @@ fn display_name(path: &Path) -> String {
 
 pub fn project(catalog: &Catalog, path: &Path) -> Project {
     let icon = ["icon_dark.svg", "icon.svg", "icon_dark.png", "icon.png"].iter().map(|f| path.join(".idea").join(f)).find(|p| p.is_file());
+    let status = ultira_git::status(path).ok();
     let mut project = Project {
         icon,
         last_used: None,
         ide_uses: 0,
         name: display_name(path),
         path: path.to_path_buf(),
-        status: ultira_git::status(path).ok(),
+        merged: status.as_ref().map(|s| ultira_git::merged_branches(path, s)).unwrap_or_default(),
+        status,
         languages: ultira_ide::detect_languages(path),
         used_by: Vec::new(),
         preferred: None,

@@ -5,6 +5,7 @@ mod avatars;
 mod branches;
 mod branch_dialog;
 mod brief;
+mod bulk;
 mod cleanup;
 mod details;
 mod dialog;
@@ -67,6 +68,7 @@ fn main() {
         theme::init(cx, accent);
         nav::bind_keys(cx);
         shortcuts::bind_keys(cx);
+        bulk::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

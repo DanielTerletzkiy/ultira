@@ -4,7 +4,8 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -252,16 +253,17 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
 /// Like [`git`] for commands that go over the network: gives up after `limit`, since a fetch
 /// over a dead VPN or an SSH key waiting for its passphrase can hang for minutes.
 fn git_within(repo: &Path, args: &[&str], limit: Duration) -> Result<()> {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running git {}", args.join(" ")))?;
+    git_until(repo, args, limit, &AtomicBool::new(false))
+}
+
+/// [`git_within`] that also gives up as soon as `stop` is set: the user cancelled.
+fn git_until(repo: &Path, args: &[&str], limit: Duration, stop: &AtomicBool) -> Result<()> {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(repo).args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // A group of its own, so stopping it reaches the ssh or remote helper it started too.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().with_context(|| format!("running git {}", args.join(" ")))?;
     let deadline = Instant::now() + limit;
     loop {
         if let Some(exit) = child.try_wait()? {
@@ -274,13 +276,43 @@ fn git_within(repo: &Path, args: &[&str], limit: Duration) -> Result<()> {
             }
             bail!("git {} failed: {}", args.join(" "), err.trim());
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+        let cancelled = stop.load(Ordering::Relaxed);
+        if cancelled || Instant::now() >= deadline {
+            interrupt(&mut child);
+            if cancelled {
+                bail!("cancelled");
+            }
             bail!("git {} took longer than {} s", args.join(" "), limit.as_secs());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Stops git and the helpers it started the way Ctrl-C would, so git removes its lock files (a
+/// fetch killed outright can leave `refs/…/main.lock` behind, and the next one fails on it), then
+/// kills them if they linger.
+fn interrupt(child: &mut Child) {
+    // The group git leads (see `git_until`).
+    #[cfg(unix)]
+    let group = {
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: a plain syscall; git isn't reaped before the last signal, so its pid, the
+        // group's id, is still ours.
+        move |signal| unsafe { libc::kill(-pid, signal) }
+    };
+    #[cfg(unix)]
+    group(libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    #[cfg(unix)]
+    group(libc::SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn git_env(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
@@ -365,6 +397,38 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         }
     }
     Ok(status)
+}
+
+/// Local branches whose commits are all in the default branch, with the ref that has them:
+/// `origin`'s first, as a new branch starts there while the local default may be behind.
+fn in_default_branch(repo: &Path, default: Option<&str>) -> std::collections::HashMap<String, String> {
+    let mut found = std::collections::HashMap::new();
+    for base in default.iter().flat_map(|d| [format!("refs/remotes/origin/{d}"), format!("refs/heads/{d}")]) {
+        let Ok(names) = git(repo, &["for-each-ref", "--merged", &base, "--format=%(refname:short)", "refs/heads"]) else { continue };
+        for name in names.lines() {
+            found.entry(name.to_string()).or_insert_with(|| base.clone());
+        }
+    }
+    found
+}
+
+/// Whether anything was ever committed on `branch` in the repository with this common git dir,
+/// from its reflog: work that may since have been fast-forwarded into the default branch.
+fn committed_on(common: Option<&Path>, branch: &str) -> bool {
+    let Some(common) = common else { return false };
+    let log = std::fs::read_to_string(common.join("logs/refs/heads").join(branch)).unwrap_or_default();
+    log.lines().filter_map(|l| l.split_once('\t')).any(|(_, what)| ["commit", "cherry-pick", "revert"].iter().any(|w| what.starts_with(w)))
+}
+
+/// Whether `branch` points at a commit `base` made on its own line (its first parents), rather
+/// than one it took in with a merge: then the branch never had commits of its own.
+fn on_first_parent_line(repo: &Path, base: &str, branch: &str) -> bool {
+    let Ok(tip) = git(repo, &["rev-parse", &format!("refs/heads/{branch}")]) else { return false };
+    let tip = tip.trim();
+    // Walking `base`'s first parents down to the first commit the branch has: on its line, that
+    // is the branch's tip itself.
+    let Ok(walk) = git(repo, &["rev-list", "--first-parent", "--parents", base, &format!("^{tip}")]) else { return false };
+    walk.lines().last().is_none_or(|last| last.split_whitespace().nth(1) == Some(tip))
 }
 
 /// What git is in the middle of in the checkout with this git dir, from the files it keeps
@@ -725,17 +789,113 @@ pub fn restore_branch(repo: &Path, deleted: &DeletedBranch) -> Result<()> {
     Ok(())
 }
 
+/// The local branches a cleanup may delete, most recently committed first: their own commits are
+/// all in the default branch (`origin`'s or the local one), and nothing has them checked out —
+/// not the main checkout, not a worktree, not even one whose folder was deleted (git still counts
+/// it). `git branch --merged` also lists a branch without commits of its own (one just created
+/// for a ticket or an agent, at a commit of the default branch's own line): that isn't merged,
+/// there was no work to land. Neither is one whose upstream has commits it lacks.
+pub fn merged_branches(repo: &Path, status: &RepoStatus) -> Vec<String> {
+    let default = status.default_branch.as_deref();
+    let in_base = in_default_branch(repo, default);
+    let common = if in_base.is_empty() { None } else { git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok().map(|c| PathBuf::from(c.trim())) };
+    let held = |b: &str| {
+        status.branch.as_deref() == Some(b)
+            || status.worktrees.iter().any(|w| w.branch.as_deref() == Some(b))
+            || status.operation.as_ref().is_some_and(|op| op.branch.as_deref() == Some(b))
+    };
+    let behind = |b: &str| status.branch_info.get(b).is_some_and(|i| i.behind > 0);
+    status
+        .branches
+        .iter()
+        .filter(|b| {
+            let Some(base) = in_base.get(b.as_str()) else { return false };
+            default != Some(b.as_str()) && !held(b) && !behind(b) && (committed_on(common.as_deref(), b) || !on_first_parent_line(repo, base, b))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Fetches `origin` and forgets its deleted branches, so behind counts and "gone" branches are
 /// current.
 pub fn fetch(repo: &Path) -> Result<()> {
-    git_within(repo, &["fetch", "--quiet", "--prune", "origin"], Duration::from_secs(30))
+    fetch_until(repo, &AtomicBool::new(false))
 }
 
-/// Fetches, then fast-forwards the main checkout's branch to its upstream: never a merge commit
-/// or a rebase, and git refuses rather than touch local changes or overwrite ignored files the
-/// upstream now tracks (`.env`, local config). Returns how many commits came in.
+/// [`fetch`] that stops as soon as `stop` is set: one of many fetches the user cancelled.
+pub fn fetch_until(repo: &Path, stop: &AtomicBool) -> Result<()> {
+    git_until(repo, &["fetch", "--quiet", "--prune", "origin"], Duration::from_secs(30), stop)
+}
+
+/// What a pull would do to the main checkout's branch, as of the last fetch ([`pull_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullPlan {
+    /// Nothing new upstream; `ahead`: commits of its own waiting to be pushed.
+    UpToDate { ahead: u32 },
+    /// [`fast_forward`] brings in this many commits.
+    FastForward(u32),
+    /// It stays as it is, and why.
+    Blocked(PullBlocker),
+}
+
+/// Why [`pull_plan`] leaves the main checkout alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullBlocker {
+    /// A rebase, merge, … is under way ([`Operation::what`]).
+    Operation(&'static str),
+    Detached,
+    /// The branch tracks no remote branch.
+    NoUpstream,
+    /// Its remote branch was deleted.
+    UpstreamGone,
+    /// This many changed or untracked files: the new commits would land among them.
+    Changes(usize),
+    /// Commits of its own and new ones upstream: only a merge or a rebase joins them.
+    Diverged { ahead: u32, behind: u32 },
+}
+
+/// Whether the main checkout's branch can take its upstream's new commits (as last fetched) by
+/// a fast-forward that disturbs nothing: not while git is in the middle of something, with
+/// changes or untracked files around, or with commits of its own. Never touches the network.
+pub fn pull_plan(repo: &Path) -> Result<PullPlan> {
+    let (mut detached, mut upstream, mut counts, mut changes) = (false, false, None, 0);
+    for line in git(repo, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"])?.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            detached = head == "(detached)";
+        } else if line.starts_with("# branch.upstream ") {
+            upstream = true;
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut n = ab.split_whitespace().map(|n| n.trim_start_matches(['+', '-']).parse::<u32>().unwrap_or(0));
+            counts = Some((n.next().unwrap_or(0), n.next().unwrap_or(0)));
+        } else if !line.starts_with('#') && !line.is_empty() {
+            changes += 1;
+        }
+    }
+    let blocker = match (git_dir(repo).and_then(|dir| operation(&dir)), counts) {
+        (Some(op), _) => PullBlocker::Operation(op.what),
+        _ if detached => PullBlocker::Detached,
+        _ if !upstream => PullBlocker::NoUpstream,
+        // Git leaves the counts out when the upstream is gone.
+        (None, None) => PullBlocker::UpstreamGone,
+        (None, Some((ahead, 0))) => return Ok(PullPlan::UpToDate { ahead }),
+        _ if changes > 0 => PullBlocker::Changes(changes),
+        (None, Some((ahead, behind))) if ahead > 0 => PullBlocker::Diverged { ahead, behind },
+        (None, Some((_, behind))) => return Ok(PullPlan::FastForward(behind)),
+    };
+    Ok(PullPlan::Blocked(blocker))
+}
+
+/// Fetches, then fast-forwards the main checkout's branch to its upstream ([`fast_forward`]).
+/// Returns how many commits came in.
 pub fn pull(repo: &Path) -> Result<u32> {
     fetch(repo)?;
+    fast_forward(repo)
+}
+
+/// Fast-forwards the main checkout's branch to its upstream as last fetched: never a merge
+/// commit or a rebase, and git refuses rather than touch local changes or overwrite ignored files
+/// the upstream now tracks (`.env`, local config). Returns how many commits came in.
+pub fn fast_forward(repo: &Path) -> Result<u32> {
     let before = git(repo, &["rev-parse", "HEAD"])?;
     // English messages, to tell that refusal apart.
     if let Err(err) = git_env(repo, &["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", "@{upstream}"], &[("LC_ALL", "C")]) {
@@ -1310,6 +1470,124 @@ mod tests {
         commit(&other, "theirs 3");
         sh(&other, &["push", "-q", "origin", "main"]);
         assert!(pull(&repo).is_err(), "diverged: no merge commit");
+    }
+
+    #[test]
+    fn only_branches_whose_own_work_landed_are_cleaned_up() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "-u", "origin", "main"]);
+        let merge = |branch: &str, how: &str| {
+            sh(&repo, &["switch", "-q", "-c", branch, "main"]);
+            commit(&repo, &format!("{branch} work"));
+            sh(&repo, &["switch", "-q", "main"]);
+            sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", how, "-m", "merge", branch]);
+        };
+        // Just created and pushed for a ticket: nothing of its own.
+        sh(&repo, &["branch", "PAY-1-new"]);
+        push(&repo, "PAY-1-new").unwrap();
+        merge("PAY-2-merged", "--no-ff");
+        merge("PAY-3-fast-forwarded", "--ff-only");
+        sh(&repo, &["switch", "-q", "-c", "PAY-4-open"]);
+        commit(&repo, "PAY-4 work");
+        sh(&repo, &["switch", "-q", "main"]);
+        // Merged, but checked out: here, in a worktree, in a worktree whose folder was deleted.
+        for branch in ["PAY-5-here", "PAY-6-worktree", "PAY-7-folder-gone"] {
+            merge(branch, "--no-ff");
+        }
+        sh(&repo, &["worktree", "add", "-q", repo.with_file_name("wt6").to_str().unwrap(), "PAY-6-worktree"]);
+        sh(&repo, &["worktree", "add", "-q", repo.with_file_name("wt7").to_str().unwrap(), "PAY-7-folder-gone"]);
+        std::fs::remove_dir_all(repo.with_file_name("wt7")).unwrap();
+        sh(&repo, &["push", "-q", "origin", "main"]);
+        // Merged on the server while the local main is behind.
+        let other = tmp.path().join("other");
+        sh(tmp.path(), &["clone", "-q", "-b", "main", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        sh(&repo, &["switch", "-q", "-c", "PAY-8-landed-on-origin"]);
+        commit(&repo, "PAY-8 work");
+        push(&repo, "PAY-8-landed-on-origin").unwrap();
+        sh(&other, &["fetch", "-q", "origin"]);
+        sh(&other, &["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "merge", "origin/PAY-8-landed-on-origin"]);
+        // Pushed empty, then committed on elsewhere: this copy lacks that work.
+        sh(&other, &["switch", "-q", "-c", "PAY-9-elsewhere", "origin/main"]);
+        commit(&other, "PAY-9 work");
+        sh(&repo, &["branch", "--no-track", "PAY-9-elsewhere", "main"]);
+        push(&repo, "PAY-9-elsewhere").unwrap();
+        sh(&other, &["push", "-q", "-f", "origin", "PAY-9-elsewhere", "main"]);
+        sh(&repo, &["switch", "-q", "PAY-5-here"]);
+        fetch(&repo).unwrap();
+
+        let st = status(&repo).unwrap();
+        let mut merged = merged_branches(&repo, &st);
+        merged.sort();
+        assert_eq!(merged, ["PAY-2-merged", "PAY-3-fast-forwarded", "PAY-8-landed-on-origin"]);
+        for branch in &merged {
+            delete_branch(&repo, branch).unwrap();
+        }
+        assert!(status(&repo).unwrap().branches.contains(&"PAY-1-new".to_string()), "the fresh branch stays");
+    }
+
+    #[test]
+    fn a_pull_plan_fast_forwards_only_where_nothing_is_in_the_way() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["clone", "-q", "--bare", repo.to_str().unwrap(), origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["fetch", "-q", "origin"]);
+        sh(&repo, &["branch", "-q", "--set-upstream-to", "origin/main"]);
+        let other = tmp.path().join("other");
+        sh(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        let theirs = |message: &str| {
+            commit(&other, message);
+            sh(&other, &["push", "-q", "origin", "main"]);
+            fetch(&repo).unwrap();
+        };
+        assert_eq!(pull_plan(&repo).unwrap(), PullPlan::UpToDate { ahead: 0 });
+        theirs("theirs 1");
+        theirs("theirs 2");
+        std::fs::write(repo.join("notes.md"), "x").unwrap();
+        assert_eq!(pull_plan(&repo).unwrap(), PullPlan::Blocked(PullBlocker::Changes(1)), "untracked files count too");
+        std::fs::remove_file(repo.join("notes.md")).unwrap();
+        assert_eq!(pull_plan(&repo).unwrap(), PullPlan::FastForward(2));
+        assert_eq!(fast_forward(&repo).unwrap(), 2);
+        commit(&repo, "ours");
+        assert_eq!(pull_plan(&repo).unwrap(), PullPlan::UpToDate { ahead: 1 });
+        theirs("theirs 3");
+        assert_eq!(pull_plan(&repo).unwrap(), PullPlan::Blocked(PullBlocker::Diverged { ahead: 1, behind: 1 }));
+
+        sh(&repo, &["switch", "-q", "-c", "ABC-1"]);
+        assert_eq!(pull_plan(&repo).unwrap(), PullPlan::Blocked(PullBlocker::NoUpstream));
+        push(&repo, "ABC-1").unwrap();
+        sh(&other, &["push", "-q", "origin", "--delete", "ABC-1"]);
+        fetch(&repo).unwrap();
+        assert_eq!(pull_plan(&repo).unwrap(), PullPlan::Blocked(PullBlocker::UpstreamGone));
+        sh(&repo, &["switch", "-q", "--detach"]);
+        assert_eq!(pull_plan(&repo).unwrap(), PullPlan::Blocked(PullBlocker::Detached));
+    }
+
+    #[test]
+    fn a_cancelled_fetch_stops_at_once() {
+        let (_tmp, repo) = fixture();
+        // A remote that never answers, through a helper git starts.
+        sh(&repo, &["config", "protocol.ext.allow", "always"]);
+        sh(&repo, &["remote", "add", "origin", "ext::sleep 37"]);
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(fetch_until(&repo, &stop).unwrap_err().to_string(), "cancelled");
+        });
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        let helper_left = || Command::new("pgrep").args(["-f", "sleep 37$"]).output().is_ok_and(|out| out.status.success());
+        let gone = Instant::now() + Duration::from_secs(2);
+        while helper_left() && Instant::now() < gone {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!helper_left(), "the remote's helper went with git");
     }
 
     #[test]

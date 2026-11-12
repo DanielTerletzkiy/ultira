@@ -259,14 +259,45 @@ impl Hub {
             Some(branch) => Ok(format!("Pull {branch} (fast-forward only)")),
             None => Err("Pull (the branch tracks nothing on origin)"),
         };
-        move |menu, _, _| {
+        let project = &self.projects[index];
+        let preferred = project.preferred.as_ref().map(|(id, _)| id.clone());
+        // Suited ones first, then every other installed IDE.
+        let others: Vec<String> = project.ides.iter().map(|s| s.ide_id.clone()).chain(project.other_ides.iter().cloned()).filter(|id| Some(id) != preferred.as_ref()).collect();
+        move |menu, window, cx| {
             let item = |label: SharedString, icon: IconName, run: fn(&mut Hub, PathBuf, &mut Context<Hub>)| {
                 let (hub, path) = (hub.clone(), path.clone());
                 PopupMenuItem::new(label).icon(icon).on_click(move |_, _, cx| {
                     hub.update(cx, |this, cx| run(this, path.clone(), cx)).ok();
                 })
             };
-            menu.item(item("Reveal in Finder".into(), IconName::FolderSearch, |_, path, cx| crate::sandbox::reveal(cx, &path)))
+            let menu = match &preferred {
+                Some(id) => {
+                    let (hub, path, id) = (hub.clone(), path.clone(), id.clone());
+                    menu.item(PopupMenuItem::new(format!("Open in {}", product_name(&id))).icon(IconName::FolderOpen).on_click(move |_, _, cx| {
+                        hub.update(cx, |this, cx| this.open_in(&id, path.clone(), cx)).ok();
+                    }))
+                }
+                None => menu,
+            };
+            let menu = if others.is_empty() {
+                menu
+            } else {
+                let (hub, path, others, preferred) = (hub.clone(), path.clone(), others.clone(), preferred.clone());
+                menu.submenu_with_icon(Some(Icon::new(IconName::AppWindow)), "Open in…", window, cx, move |menu, _, _| {
+                    let menu = match &preferred {
+                        Some(id) => menu.label(format!("Just this once: it keeps opening in {}", product_name(id))).separator(),
+                        None => menu,
+                    };
+                    others.iter().fold(menu, |menu, id| {
+                        let (hub, path, id) = (hub.clone(), path.clone(), id.clone());
+                        menu.item(PopupMenuItem::new(product_name(&id).to_string()).on_click(move |_, _, cx| {
+                            hub.update(cx, |this, cx| this.open_once(&id, path.clone(), cx)).ok();
+                        }))
+                    })
+                })
+            };
+            menu.separator()
+                .item(item("Reveal in Finder".into(), IconName::FolderSearch, |_, path, cx| crate::sandbox::reveal(cx, &path)))
                 .item(item("Open in Terminal".into(), IconName::SquareTerminal, Hub::terminal_in))
                 .item(item("Copy path".into(), IconName::Copy, |this, path, cx| {
                     crate::sandbox::copy(cx, path.display().to_string());
@@ -281,6 +312,17 @@ impl Hub {
                 .separator()
                 .item(item("Hide from Ultira".into(), IconName::EyeOff, |this, path, cx| this.set_hidden(path, true, cx)))
         }
+    }
+
+    /// Opens the project in another IDE this once: Ultira doesn't count it as the IDE used
+    /// last, so the project keeps opening where it did.
+    fn open_once(&mut self, ide_id: &str, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(ide) = self.catalog.ide(ide_id).cloned() else { return };
+        match crate::sandbox::open_in_ide(&ide, &path) {
+            Ok(()) => self.toast(ToastKind::Info, format!("Opening {} in {} this once", short_home(&path), ide.name), None),
+            Err(err) => self.toast(ToastKind::Failed, format!("Couldn't open {} in {}: {err:#}", short_home(&path), ide.name), None),
+        }
+        cx.notify();
     }
 
     /// Opens a window of the terminal from Settings › Agents in the project's folder.
@@ -333,9 +375,10 @@ impl Hub {
 
     pub(crate) fn render_projects_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let changed = self.projects.iter().filter(|p| p.dirty_files() > 0).count();
-        let on_ticket = self.context.as_ref().map(|ctx| self.projects.iter().filter(|p| p.has_branch_for(&ctx.key)).count());
         let worktrees: usize = self.projects.iter().filter_map(|p| p.status.as_ref()).map(|s| s.worktrees.len().saturating_sub(1)).sum();
         let unpushed = self.projects.iter().filter(|p| !p.unpushed_branches().is_empty()).count();
+        let behind = (0..self.projects.len()).filter(|&i| ProjectFilter::Behind.keeps(self, i)).count();
+        let tidy = (0..self.projects.len()).filter(|&i| self.needs_cleanup(i)).count();
         let filter = self.project_filter;
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
         // A card that shows only its projects, and everything again on a second click (or Esc).
@@ -381,14 +424,12 @@ impl Hub {
             )
             .child(ui::refresh_button("rescan", self.scanning).tooltip_key("Rescan folders", "⌘R").on_click(cx.listener(|this, _, _, cx| this.rescan(cx))));
 
+        // Every card filters: the count of repositories is in the header already.
         let stats = h_flex()
             .flex_shrink_0()
-            // Five cards: a pinned ticket's caption may take two lines, the others stay as tall.
             .items_stretch()
             .gap_4()
-            .child(ui::stat_card(IconName::FolderGit2, "Repositories", self.projects.len().to_string(), caption(if self.scanning { "scanning…".into() } else { "found locally".into() })))
             .child(filter_card(IconName::FilePen, "With changes", changed, "uncommitted work", ProjectFilter::Changed, "Show only projects with uncommitted changes"))
-            .child(filter_card(IconName::GitFork, "Worktrees", worktrees, "extra checkouts", ProjectFilter::Worktrees, "Show only projects with worktrees besides the main checkout"))
             .child(filter_card(
                 IconName::CloudUpload,
                 "Unpushed",
@@ -397,27 +438,40 @@ impl Hub {
                 ProjectFilter::Unpushed,
                 "Show only projects with commits no remote has: ahead of their upstream, or never pushed",
             ))
-            .child(ui::stat_card(
-                IconName::Crosshair,
-                "On your ticket",
-                on_ticket.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
-                caption(self.context.as_ref().map(|c| format!("have a {} branch", c.key)).unwrap_or_else(|| "pin a ticket first".into())),
+            .child(filter_card(
+                IconName::CloudDownload,
+                "Behind",
+                behind,
+                "repos to pull",
+                ProjectFilter::Behind,
+                "Show only projects whose checked-out branch lacks commits its upstream has, as of the last fetch",
+            ))
+            .child(filter_card(IconName::GitFork, "Worktrees", worktrees, "extra checkouts", ProjectFilter::Worktrees, "Show only projects with worktrees besides the main checkout"))
+            .child(filter_card(
+                IconName::BrushCleaning,
+                "Needs cleanup",
+                tidy,
+                "repos to clean up",
+                ProjectFilter::Cleanup,
+                "Show only projects with merged branches to delete or finished worktrees to remove",
             ));
 
         let table = ui::card()
             .flex_1()
             .min_h(px(320.))
-            .child(ui::card_header(filter_title(filter), shown))
+            .child(ui::card_header(filter_title(filter), shown).child(self.render_bulk_actions(cx)))
+            .children(self.render_job(cx))
             .child(
                 h_flex()
                     .px_5()
                     .pb_2()
                     .gap_4()
                     .child(ui::th("Project").flex_1())
-                    .child(ui::th("Branch").w(px(220.)))
-                    .child(ui::th("Changes").w(px(170.)))
-                    .child(ui::th("Opens in").w(px(150.)))
-                    .child(ui::th("Last used").w(px(90.)).text_right()),
+                    .child(ui::th("Branch").w(px(200.)))
+                    .child(ui::th("Changes").w(px(130.)))
+                    .child(ui::th("Branches").w(px(180.)))
+                    .child(ui::th("IDE").w(px(28.)))
+                    .child(ui::th("Last used").w(px(76.)).text_right()),
             )
             .when(self.visible.is_empty() && !self.projects.is_empty(), |el| {
                 let query = self.project_search.read(cx).value().trim().to_string();
@@ -425,6 +479,8 @@ impl Hub {
                 match (query.is_empty(), filter) {
                     (true, ProjectFilter::Changed) => el.child(ui::no_matches("Every project is clean: nothing uncommitted.", all)),
                     (true, ProjectFilter::Worktrees) => el.child(ui::no_matches("No project has a worktree besides its main checkout.", all)),
+                    (true, ProjectFilter::Behind) => el.child(ui::no_matches("Nothing to pull: every checked-out branch has its upstream's commits, as of the last fetch.", all)),
+                    (true, ProjectFilter::Cleanup) => el.child(ui::no_matches("Nothing to clean up: no merged branches or finished worktrees.", all)),
                     (true, _) => el.child(ui::no_matches("Every commit is on origin: no project has unpushed work.", all)),
                     (false, ProjectFilter::All) => el.child(ui::no_matches(format!("No project matches “{query}” by name, path or branch."), self.clear_search_button("projects-clear-search", cx))),
                     (false, _) => {
@@ -505,7 +561,7 @@ impl Hub {
             )
             .child(
                 h_flex()
-                    .w(px(220.))
+                    .w(px(200.))
                     .gap_2()
                     .min_w_0()
                     .text_size(px(14.))
@@ -528,7 +584,7 @@ impl Hub {
             )
             .child(
                 h_flex()
-                    .w(px(170.))
+                    .w(px(130.))
                     .gap_1()
                     .child(if dirty > 0 { ui::pill(ui::count(dirty, "file"), AMBER).into_any_element() } else { ui::faint("clean").into_any_element() })
                     .when(!unpushed.is_empty(), |el| {
@@ -536,15 +592,16 @@ impl Hub {
                         el.child(div().id(("unpushed", index)).flex_shrink_0().child(ui::pill("unpushed", VIOLET)).tooltip_text(tip))
                     }),
             )
-            .child(
-                h_flex().w(px(150.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match &ide {
-                    Some(id) => el.child(ide_badge(Some(id), project.used_by.is_empty()).size(px(22.)).text_size(px(10.)).rounded(px(6.))).child(product_name(id).to_string()),
-                    None => el.child("—"),
-                }),
-            )
+            .child(self.render_tidy_cell(index))
+            .child(h_flex().id(("opens-in", index)).w(px(28.)).flex_shrink_0().text_color(c(TEXT_MUTED)).map(|el| match &ide {
+                Some(id) => el
+                    .child(ide_badge(Some(id), project.used_by.is_empty()).size(px(22.)).text_size(px(10.)).rounded(px(6.)))
+                    .tooltip_text(format!("Opens in {} · {}", product_name(id), opens_in_why(project))),
+                None => el.child("—"),
+            }))
             .child(
                 div()
-                    .w(px(90.))
+                    .w(px(76.))
                     .text_right()
                     .text_size(px(13.))
                     .text_color(c(TEXT_FAINT))
@@ -575,7 +632,7 @@ impl Hub {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_in(&ide_id, path.clone(), cx))),
             );
         }
-        let header = header.child(Button::new("project-menu").ghost().icon(IconName::Ellipsis).tooltip("Finder, Terminal, fetch, pull, hide").dropdown_menu_with_anchor(Anchor::TopRight, self.project_menu(index, cx)));
+        let header = header.child(Button::new("project-menu").ghost().icon(IconName::Ellipsis).tooltip("Open in another IDE, Finder, Terminal, fetch, pull, hide").dropdown_menu_with_anchor(Anchor::TopRight, self.project_menu(index, cx)));
         let header = h_flex()
             .flex_shrink_0()
             .pl_5()
@@ -849,6 +906,8 @@ fn filter_title(filter: ProjectFilter) -> &'static str {
         ProjectFilter::Changed => "With uncommitted changes",
         ProjectFilter::Worktrees => "With worktrees",
         ProjectFilter::Unpushed => "With unpushed commits",
+        ProjectFilter::Behind => "Behind their upstream",
+        ProjectFilter::Cleanup => "Needing cleanup",
     }
 }
 
