@@ -865,4 +865,8 @@ Probably the captured amount is `nil` when the payment was captured in several p
                  {"op": "jira_transition", "key": "SHOP-137", "to": "QA", "by": "alex"}]},
         {"name": "build-fixed", "at": 1680, "summary": "A re-run of the integration tests on Sam's payments-api#217 passes",
          "ops": [{"op": "pr_status", "repo": "payments-api", "id": 217, "key": "integration", "state": "SUCCESSFUL", "description": "214 tests passed"}]},
+        {"name": "review-removed", "at": 1800, "summary": "Jonas asks Priya instead of Sam to review infra-ansible#59: it leaves Sam's review queue",
+         "ops": [{"op": "pr_reviewers", "repo": "infra-ansible", "id": 59, "remove": ["sam"], "add": ["priya"]}]},
+        {"name": "pr-declined", "at": 1920, "summary": "Alex declines the bot's web-shop#88 before Sam reviewed it (superseded by the axios 1.8 bump)",
+         "ops": [{"op": "pr_decline", "repo": "web-shop", "id": 88, "by": "alex", "reason": "Superseded by the axios 1.8 bump."}]},
     ]

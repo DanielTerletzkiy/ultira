@@ -228,6 +228,8 @@ NAME` fires one now.
 | +20 min | `agent-ended` — the stalled OPS-91 agent exits (process gone, 2 untracked files left) | "Claude session ended · 2 uncommitted" |
 | +25 min | `pr-merged` — Alex merges #84 (real merge in the bare repo); SHOP-137 → QA | leaves the review queue |
 | +28 min | `build-fixed` — #217 integration tests pass | Build fixed (next full check) |
+| +30 min | `review-removed` — Jonas asks Priya instead of Sam to review infra-ansible#59 | "Your review is no longer requested" (next full check) |
+| +32 min | `pr-declined` — Alex declines the bot's web-shop#88 before Sam reviewed it | "Declined before your review" (next full check) |
 
 ## The fake services (`mock.py`)
 
@@ -271,9 +273,9 @@ NAME` fires one now.
 - `repos.py`: each repository's files and history, written in chronological order with a "team"
   actor (pushes to the bare remote, merges PRs like Bitbucket) and Sam's clone (local branches,
   unpushed commits, worktrees, uncommitted changes).
-- Timeline operations (`Mock.apply_op`): `pr_create`, `pr_review`, `pr_comments` (`said`: who
-  writes what, now), `pr_status`, `pr_merge`, `jira_transition`, `jira_comment`, `jira_create`,
-  `ratelimit`, `agent_status`, `agent_end`.
+- Timeline operations (`Mock.apply_op`): `pr_create`, `pr_review`, `pr_reviewers`, `pr_comments`
+  (`said`: who writes what, now), `pr_status`, `pr_merge`, `pr_decline`, `jira_transition`,
+  `jira_comment`, `jira_create`, `ratelimit`, `agent_status`, `agent_end`.
 - `sbxlib.py`: paths, time formats, Claude Code session files and transcripts.
 
 Then `sbx new NAME --force`. Times are relative to generation: create the world right before

@@ -98,10 +98,14 @@ impl BitbucketCloud {
         parse_pr(&http::post(&self.agent, &url, &self.auth, &body)?).context("unexpected response to create pull request")
     }
 
-    /// Adds reviewers' verdicts, open tasks and build status to `pr`.
+    /// Adds reviewers' verdicts, open tasks and build status to `pr`, and brings its state up to date.
     pub fn enrich(&self, pr: &mut PullRequest) -> Result<()> {
         let base = pr_api(pr);
         if let Some(full) = parse_pr(&self.get(&format!("{base}?fields={DETAIL_FIELDS}"))?) {
+            pr.state = full.state;
+            if !full.updated.is_empty() {
+                pr.updated = full.updated;
+            }
             pr.reviewers = full.reviewers;
             pr.comments = full.comments.or(pr.comments);
             pr.source_branch = full.source_branch.or(pr.source_branch.take());

@@ -6,6 +6,7 @@ mod branches;
 mod branch_dialog;
 mod brief;
 mod cleanup;
+mod closed;
 mod confirm;
 mod details;
 mod dialog;

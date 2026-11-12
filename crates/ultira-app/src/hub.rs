@@ -192,6 +192,10 @@ pub struct Hub {
     pub(crate) activity: crate::watch::Activity,
     /// The commit each of your reviews was on (persisted).
     pub(crate) reviewed: crate::watch::Reviewed,
+    /// PRs that left your lists this week (persisted), for the Pull requests page and search.
+    pub(crate) closed: crate::closed::Closed,
+    /// The Pull requests page shows its "Recently closed" group open.
+    pub(crate) closed_open: bool,
     /// Recent ticket comments that @mention you and that you haven't answered.
     pub(crate) mentions: Vec<ultira_atlassian::Mention>,
     /// Mentions were read since Jira connected. Until then a list only takes stock: the first one
@@ -356,6 +360,8 @@ impl Hub {
             notified: crate::watch::Ledger::load(),
             activity: crate::watch::Activity::load(),
             reviewed: crate::watch::Reviewed::load(),
+            closed: crate::closed::Closed::load(),
+            closed_open: false,
             mentions: Vec::new(),
             mentions_known: false,
             my_names: Vec::new(),

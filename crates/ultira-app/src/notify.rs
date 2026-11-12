@@ -1,6 +1,7 @@
 //! Native notifications for what changed since the last check: new assignments, review requests,
 //! approvals, requested changes, builds, merges and comments. Every notification deep-links:
-//! clicking a ticket opens it in Ultira, PR notifications open the PR (or its ticket).
+//! clicking a ticket opens it in Ultira, PR notifications open the PR (or its ticket). A PR leaving
+//! your review queue is only logged, unless you have to know now ([`announced`]).
 //!
 //! macOS only delivers notifications to apps launched from a bundle (`scripts/bundle-macos.sh`);
 //! under `cargo run` GPUI turns them into no-ops.
@@ -13,7 +14,7 @@ use ultira_atlassian::{IssueQuery, NotifyKinds};
 use ultira_forge::Query;
 
 use crate::hub::{Hub, View};
-use crate::watch::{self, Event, PrSnapshot, Snapshot};
+use crate::watch::{self, Event, Left, PrSnapshot, Snapshot};
 
 /// Granularity of the scheduler; the configured interval is a multiple of this.
 const TICK: Duration = Duration::from_secs(5);
@@ -31,7 +32,7 @@ pub(crate) type Switch = fn(&mut NotifyKinds) -> &mut bool;
 /// The kinds of change Settings turns on and off one by one: label, what it covers, its switch.
 pub(crate) const KINDS: &[(&str, &str, Switch)] = &[
     ("New tickets", "assigned to you", |k| &mut k.assigned),
-    ("Review requests", "someone asks for your review", |k| &mut k.review_requests),
+    ("Review requests", "someone asks for your review, or no longer does", |k| &mut k.review_requests),
     ("Reviews", "approvals and requested changes", |k| &mut k.reviews),
     ("Builds", "failing, or passing again", |k| &mut k.builds),
     ("Merges", "merged or declined", |k| &mut k.merges),
@@ -47,8 +48,23 @@ fn wanted(kinds: &NotifyKinds, event: &Event) -> bool {
         Event::Approved { .. } | Event::ChangesRequested { .. } => kinds.reviews,
         Event::BuildFailed(_) | Event::BuildFixed(_) => kinds.builds,
         Event::Merged(_) | Event::Declined(_) => kinds.merges,
+        Event::LeftQueue { why: Left::Removed, .. } => kinds.review_requests,
+        Event::LeftQueue { why: Left::Reviewed(_), .. } => kinds.reviews,
+        Event::LeftQueue { .. } => kinds.merges,
         Event::Comments { .. } => kinds.comments,
         Event::Mentioned { .. } => kinds.mentions,
+    }
+}
+
+/// Whether the event gets a notification, not only an Activity entry: of a PR leaving your
+/// review queue only a removed request and a decline before you reviewed it (a merge needs
+/// nothing from you, your own review you know about).
+fn announced(event: &Event) -> bool {
+    match event {
+        Event::LeftQueue { why: Left::Removed, .. } => true,
+        Event::LeftQueue { why: Left::Declined, pending, .. } => *pending,
+        Event::LeftQueue { .. } => false,
+        _ => true,
     }
 }
 
@@ -123,6 +139,7 @@ fn notification(event: &Event) -> SystemNotification {
         Event::BuildFixed(pr) => pr_note(pr, "Build fixed".into()),
         Event::Merged(pr) => pr_note(pr, "Pull request merged".into()),
         Event::Declined(pr) => pr_note(pr, "Pull request declined".into()),
+        Event::LeftQueue { pr, why, pending } => pr_note(pr, left_title(*why, *pending).into()),
         Event::Comments { pr, new } => pr_note(pr, format!("{new} new comment{}", if *new == 1 { "" } else { "s" })),
         Event::Mentioned { key, summary, by, .. } => SystemNotification {
             tag: Link::Ticket(key.clone()).tag().into(),
@@ -130,6 +147,19 @@ fn notification(event: &Event) -> SystemNotification {
             body: summary.clone().into(),
             actions: vec![action("open", "Open in Ultira"), action("jira", "Open in Jira")],
         },
+    }
+}
+
+/// What became of a PR that left your review queue.
+fn left_title(why: Left, pending: bool) -> &'static str {
+    match (why, pending) {
+        (Left::Merged, true) => "Merged without your review",
+        (Left::Merged, false) => "Merged, off your review queue",
+        (Left::Declined, true) => "Declined before your review",
+        (Left::Declined, false) => "Declined, off your review queue",
+        (Left::Removed, _) => "Your review is no longer requested",
+        (Left::Reviewed(ultira_forge::Review::ChangesRequested), _) => "You requested changes",
+        (Left::Reviewed(_), _) => "You approved",
     }
 }
 
@@ -150,7 +180,8 @@ fn entry(event: &Event, now: chrono::DateTime<chrono::Utc>) -> watch::Entry {
         body: note.body.to_string(),
         tag: note.tag.to_string(),
         ticket,
-        read: false,
+        // Your own review: noted, nothing to look at.
+        read: matches!(event, Event::LeftQueue { why: Left::Reviewed(_), .. }),
     }
 }
 
@@ -241,6 +272,12 @@ impl Hub {
     /// Refreshes assigned tickets and PRs, then notifies about differences to the last check.
     /// Light checks reuse PR details that can't have changed and skip the per-repo review scan.
     pub(crate) fn check_for_changes(&mut self, full: bool, cx: &mut Context<Self>) {
+        // Before the first scan finds the projects there are no Bitbucket Cloud workspaces to ask,
+        // and that empty answer would become the baseline: PRs leaving the lists meanwhile would
+        // go unnoticed.
+        if self.scanning && self.projects.is_empty() {
+            return;
+        }
         let jira = self.jira.clone().filter(|_| !self.jira_resting());
         let forges = self.forges.clone();
         let repos = self.repos(None);
@@ -249,6 +286,8 @@ impl Hub {
         let previous_reviewing: Vec<ultira_forge::PullRequest> = self.reviewing.pull_requests.clone();
         let mut me: Vec<String> = self.me.iter().map(|u| u.name.clone()).collect();
         me.extend(self.my_names.iter().cloned());
+        // What the last compared check listed: those no list has any more are looked up.
+        let listed_before = self.watch.as_ref().map(|w| w.pulls.clone()).unwrap_or_default();
         // Jira has no search for mentions: reading comments is the expensive part, so full checks only.
         let mentions_of = self.me.clone().filter(|_| full);
         if full {
@@ -283,9 +322,10 @@ impl Hub {
                 if full || me.len() <= 1 {
                     me.extend(forges.my_names());
                 }
-                (assigned, mentions, mine, reviewing, me)
+                let gone = crate::closed::look_up_gone(&forges, listed_before, &mine, &reviewing, &me);
+                (assigned, mentions, mine, reviewing, gone, me)
             },
-            move |this, (assigned, mentions, mut mine, mut reviewing, mut me), cx| {
+            move |this, (assigned, mentions, mut mine, mut reviewing, gone, mut me), cx| {
                 // Jira failed (or rests): the PR lists still update below, and only they are
                 // compared, never a ticket list that only looks empty.
                 let jira_answered = match &assigned {
@@ -325,7 +365,7 @@ impl Hub {
                     this.mentions_known = true;
                     this.mentions = mentions;
                 }
-                let snapshot = Snapshot::new(now, &assigned, &mine.pull_requests, &reviewing.pull_requests, &me);
+                let snapshot = Snapshot::new(now, &assigned, &mine.pull_requests, &reviewing.pull_requests, &gone, &me);
                 // The snapshot above is the raw answer; the screen keeps what failed providers had.
                 mine.keep_failed_from(&this.mine);
                 reviewing.keep_failed_from(&this.reviewing);
@@ -357,6 +397,12 @@ impl Hub {
                     // Record even with notifications off, so turning them on doesn't replay history.
                     let events = this.notified.take_new(watch::diff(&previous, &snapshot), now);
                     this.activity.add(events.iter().map(|e| entry(e, now)).collect());
+                    this.note_departures(&events, gone, now);
+                    // Once per PR, however many events it had.
+                    let changed: std::collections::BTreeSet<String> = events.iter().filter_map(Event::pr).map(|pr| pr.id.clone()).collect();
+                    for id in changed {
+                        this.refresh_pr(&id, cx);
+                    }
                     if this.config.notifications {
                         this.notify_events(events, cx);
                     }
@@ -365,8 +411,16 @@ impl Hub {
         );
     }
 
+    /// Keeps the PRs that left your lists for the "Recently closed" group and search.
+    fn note_departures(&mut self, events: &[Event], gone: Vec<ultira_forge::PullRequest>, now: chrono::DateTime<chrono::Utc>) {
+        let listed: Vec<&ultira_forge::PullRequest> = self.mine.pull_requests.iter().chain(&self.reviewing.pull_requests).collect();
+        let open = listed.iter().filter(|pr| pr.state.is_open()).map(|pr| pr.identity()).collect();
+        let prs: Vec<ultira_forge::PullRequest> = gone.into_iter().chain(listed.into_iter().cloned()).collect();
+        self.closed.record(events, &prs, &open, now);
+    }
+
     fn notify_events(&mut self, events: Vec<Event>, cx: &mut Context<Self>) {
-        let events: Vec<Event> = events.into_iter().filter(|e| wanted(&self.config.notify, e)).collect();
+        let events: Vec<Event> = events.into_iter().filter(|e| announced(e) && wanted(&self.config.notify, e)).collect();
         let extra = events.len().saturating_sub(MAX_PER_CHECK);
         for event in events.iter().take(MAX_PER_CHECK) {
             crate::sandbox::notify(cx, notification(event));
@@ -430,8 +484,8 @@ mod tests {
 
     use ultira_atlassian::NotifyKinds;
 
-    use super::{Link, in_bundle, wanted};
-    use crate::watch::Event;
+    use super::{Link, announced, in_bundle, wanted};
+    use crate::watch::{Event, Left, PrSnapshot};
 
     #[test]
     fn kinds_switch_off_one_by_one() {
@@ -441,6 +495,38 @@ mod tests {
         assert!(!wanted(&kinds, &assigned));
         assert!(wanted(&kinds, &mention));
         assert!(wanted(&NotifyKinds::default(), &assigned));
+    }
+
+    #[test]
+    fn a_pr_leaving_your_queue_notifies_only_when_it_concerns_you() {
+        let pr = ultira_forge::PullRequest {
+            provider: ultira_forge::Provider::BitbucketCloud,
+            repo: "acme/web-shop".into(),
+            number: 84,
+            title: "SHOP-137 Share a wishlist".into(),
+            state: ultira_forge::PrState::Merged,
+            author: "Alex Kim".into(),
+            author_avatar: None,
+            source_branch: None,
+            target_branch: None,
+            url: "https://bitbucket.org/acme/web-shop/pull-requests/84".into(),
+            updated: String::new(),
+            details: true,
+            reviewers: Vec::new(),
+            comments: None,
+            tasks: None,
+            build: None,
+            head: None,
+            checks: Vec::new(),
+            open_tasks: Vec::new(),
+            from_fork: false,
+        };
+        let left = |why: Left, pending: bool| Event::LeftQueue { pr: PrSnapshot::of(&pr, true, &[]), why, pending };
+        assert!(announced(&left(Left::Removed, false)));
+        assert!(announced(&left(Left::Declined, true)));
+        assert!(!announced(&left(Left::Declined, false)));
+        assert!(!announced(&left(Left::Merged, true)), "logged in Activity only");
+        assert!(!announced(&left(Left::Reviewed(ultira_forge::Review::Approved), false)));
     }
 
     #[test]

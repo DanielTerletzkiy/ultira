@@ -34,8 +34,8 @@ const PREVIEW_COMMENTS: usize = 5;
 #[derive(Default)]
 pub(crate) struct Comments {
     /// The PR's update time and comment count they were asked for: when either moves, they are
-    /// asked for again.
-    version: (String, Option<u32>),
+    /// asked for again. `None`: asked for again whatever the PR says (see [`Hub::refresh_pr`]).
+    version: Option<(String, Option<u32>)>,
     /// The last list that came in, newest first; it stays while a newer one loads.
     list: Option<Vec<ultira_forge::Comment>>,
     /// Why the last fetch failed; the list, if any, is from before it.
@@ -177,7 +177,7 @@ pub enum PrSort {
 }
 
 /// Free-text match on title, repository, branches, author and `#number`.
-fn pr_matches_text(pr: &PullRequest, query: &str) -> bool {
+pub(crate) fn pr_matches_text(pr: &PullRequest, query: &str) -> bool {
     query.is_empty()
         || [Some(pr.title.as_str()), Some(pr.repo.as_str()), pr.source_branch.as_deref(), pr.target_branch.as_deref(), Some(pr.author.as_str())]
             .into_iter()
@@ -352,9 +352,10 @@ impl Hub {
         self.context.as_ref().map(|c| c.key.clone()).or_else(|| self.current_issue().filter(|_| self.ticket_open).map(|i| i.summary.key.clone()))
     }
 
-    /// Every PR Ultira knows of: the tickets' lookups, yours and those waiting for your review.
+    /// Every PR Ultira knows of: the tickets' lookups, yours and those waiting for your review,
+    /// and those that left your lists this week.
     pub(crate) fn known_prs(&self) -> impl Iterator<Item = &PullRequest> {
-        self.ticket_prs.values().chain([&self.mine, &self.reviewing]).flat_map(|f| f.pull_requests.iter())
+        self.ticket_prs.values().chain([&self.mine, &self.reviewing]).flat_map(|f| f.pull_requests.iter()).chain(self.closed.prs.iter().map(|d| &d.pr))
     }
 
     /// Every known PR for a ticket: its own lookup plus your open and review-requested PRs that
@@ -420,7 +421,12 @@ impl Hub {
 
     /// A PR Ultira knows, by identity; the overview lists' copies are the freshest.
     pub(crate) fn pr_by_id(&self, id: &str) -> Option<&PullRequest> {
-        [&self.reviewing, &self.mine].into_iter().chain(self.ticket_prs.values()).flat_map(|f| f.pull_requests.iter()).find(|pr| pr.identity() == id)
+        [&self.reviewing, &self.mine]
+            .into_iter()
+            .chain(self.ticket_prs.values())
+            .flat_map(|f| f.pull_requests.iter())
+            .find(|pr| pr.identity() == id)
+            .or_else(|| self.closed.get(id).map(|d| &d.pr))
     }
 
     /// The Jira priority of the PR's ticket, when Ultira has the ticket (lower is more urgent).
@@ -615,9 +621,12 @@ impl Hub {
     }
 
     /// The tab of the Pull requests page that lists the PR (the Ticket tab: the pinned ticket's,
-    /// else the open one's).
+    /// else the open one's), or whose "Recently closed" group does.
     pub(crate) fn pr_tab_of(&self, id: &str) -> Option<PrTab> {
-        [PrTab::Reviewing, PrTab::Mine, PrTab::Ticket].into_iter().find(|&tab| self.prs_for(tab).pull_requests.iter().any(|p| p.identity() == id))
+        [PrTab::Reviewing, PrTab::Mine, PrTab::Ticket]
+            .into_iter()
+            .find(|&tab| self.prs_for(tab).pull_requests.iter().any(|p| p.identity() == id))
+            .or_else(|| self.closed.get(id).map(|d| if d.mine { PrTab::Mine } else { PrTab::Reviewing }))
     }
 
     /// The PR on its page: the tab that lists it, with the cursor on it and its preview open, and
@@ -640,6 +649,7 @@ impl Hub {
                 self.clear_search(&search, window, cx);
             }
         }
+        self.show_departed(id, cx);
         self.pr_cursor = Some(id.to_string());
         self.preview_pr(id.to_string(), cx);
     }
@@ -657,7 +667,7 @@ impl Hub {
     /// count) are there or on their way; `again` asks anyway.
     fn load_comments(&mut self, pr: PullRequest, again: bool, cx: &mut Context<Self>) {
         let id = pr.identity();
-        let version = (pr.updated.clone(), pr.comments);
+        let version = Some((pr.updated.clone(), pr.comments));
         let current = self.pr_comments.get(&id).is_some_and(|c| c.version == version && (c.loading.is_some() || (c.list.is_some() && c.error.is_none())));
         if current && !again {
             return;
@@ -676,6 +686,17 @@ impl Hub {
                 Err(err) => comments.error = Some(err),
             }
         });
+    }
+
+    /// A notification said the PR changed: its comments are fetched again whatever its update
+    /// time and comment count say, right away while it is previewed.
+    pub(crate) fn refresh_pr(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(comments) = self.pr_comments.get_mut(id) {
+            comments.version = None;
+        }
+        if self.pr_preview.as_deref() == Some(id) {
+            self.refresh_preview(cx);
+        }
     }
 
     /// After a refresh: the previewed PR may have changed, and with it its comments.
@@ -1087,7 +1108,9 @@ impl Hub {
             // Name exactly what hides the rows, and offer to undo that.
             let query = self.pr_search.read(cx).value().trim().to_string();
             if texted.is_empty() && !query.is_empty() {
-                ui::no_matches(format!("No pull request here matches “{query}”."), self.clear_search_button("prs-clear-search", cx))
+                // "Recently closed" below may have it.
+                let open = if filter == PrFilter::All && !self.departed(tab, &query.to_lowercase()).is_empty() { " open" } else { "" };
+                ui::no_matches(format!("No{open} pull request here matches “{query}”."), self.clear_search_button("prs-clear-search", cx))
             } else if texted.is_empty() {
                 ui::no_matches("Only drafts here, and drafts are hidden.", ui::outline_button("show-drafts", None, "Show drafts").on_click(cx.listener(move |this, _, _, cx| {
                     this.pr_filters.of_mut(tab).hide_drafts = false;
@@ -1157,7 +1180,8 @@ impl Hub {
             ))
             .child(chips)
             .when(!found.errors.is_empty(), |el| el.child(ui::warning_banner(&found.errors, found.carried)))
-            .child(list);
+            .child(list)
+            .when(filter == PrFilter::All, |el| el.children(self.render_closed(tab, &self.pr_search.read(cx).value().trim().to_lowercase(), cx)));
         // The list and the preview scroll apart, so the preview is in view next to any row.
         let preview = preview.map(|pr| v_flex().id("pr-preview-scroll").flex_shrink_0().overflow_y_scroll().child(self.render_pr_preview(pr, cx)));
 
