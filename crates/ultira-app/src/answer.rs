@@ -231,10 +231,13 @@ impl Hub {
     }
 
     fn stop_session(&mut self, agent: Agent, cx: &mut Context<Self>) {
-        let title = agent.title();
-        self.background(cx, move || crate::sandbox::stop_agent(&agent), move |this, result, cx| {
+        let (sources, title, id) = (self.agent_sources.clone(), agent.title(), agent.session_id.clone());
+        self.background(cx, move || crate::sandbox::stop_agent(&sources, &agent), move |this, result, cx| {
             match result {
-                Ok(()) => this.toast(ToastKind::Done, format!("Stopped “{title}”: Resume picks the conversation up again"), None),
+                Ok(()) => {
+                    this.note_ending(&id, &Ok(()));
+                    this.toast(ToastKind::Done, format!("Stopped “{title}”: Resume picks the conversation up again"), None);
+                }
                 Err(err) => this.toast(ToastKind::Failed, format!("Couldn't stop “{title}”: {err}"), None),
             }
             this.refresh_agents(cx);

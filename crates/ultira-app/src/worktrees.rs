@@ -15,7 +15,7 @@ use gpui_kit::*;
 use ultira_agents::{Agent, NotEnded, State};
 use ultira_git::Worktree;
 
-use crate::cleanup::{Removal, agent_doing, busy_refusal, worktree_name};
+use crate::cleanup::{Removal, agent_doing, busy, busy_refusal, worktree_name};
 use crate::confirm::Confirm;
 use crate::hub::{Hub, View};
 use crate::theme::{self, AMBER, GREEN, TEXT_FAINT, TEXT_MUTED, c};
@@ -88,15 +88,25 @@ impl Hub {
         }
     }
 
+    /// After Ultira ended session `id`, or tried to: one it ended doesn't announce that it
+    /// ended, as your own merge doesn't; one over already is forgotten.
+    pub(crate) fn note_ending(&mut self, id: &str, result: &Result<(), NotEnded>) {
+        match result {
+            Ok(()) => {
+                self.agent_tracking.ended_here.insert(id.to_string());
+            }
+            Err(e) if e.over => self.forget_session(id),
+            Err(_) => {}
+        }
+    }
+
     /// Notes how ending sessions went, and forgets those that were over already.
     fn take_endings(&mut self, endings: Vec<Ending>, tally: &mut Tally) {
         for (title, id, result) in endings {
+            self.note_ending(&id, &result);
             match result {
                 Ok(()) => tally.ended += 1,
-                Err(e) if e.over => {
-                    self.forget_session(&id);
-                    tally.over.push(format!("“{title}” had ended already ({})", e.why));
-                }
+                Err(e) if e.over => tally.over.push(format!("“{title}” had ended already ({})", e.why)),
                 Err(e) => tally.failed.push(format!("“{title}” not ended: {}", e.why)),
             }
         }
@@ -513,12 +523,6 @@ impl Hub {
                 .into_any_element(),
         )
     }
-}
-
-/// Working or waiting for you: the cleanup leaves such a session running, as it leaves the
-/// worktree of one.
-fn busy(agent: &Agent) -> bool {
-    matches!(agent.state, State::Working | State::NeedsInput)
 }
 
 /// "removed 3 worktrees, deleted 1 merged branch and ended 2 Claude sessions", capitalised.

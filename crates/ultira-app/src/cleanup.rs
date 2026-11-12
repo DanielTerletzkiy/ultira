@@ -103,7 +103,7 @@ impl Hub {
 
     /// An agent working or waiting for you in the worktree at `path`: removal waits for it.
     pub(crate) fn busy_agent_in(&self, path: &Path) -> Option<&Agent> {
-        self.agent_in_worktree(path).filter(|a| matches!(a.state, State::Working | State::NeedsInput | State::YourTurn))
+        self.agent_in_worktree(path).filter(|a| busy(a))
     }
 
     /// The worktree's branch is done for good (merged, or its remote branch deleted), so
@@ -182,8 +182,8 @@ impl Hub {
                     (Ok(_), None) => (ToastKind::Done, format!("Removed the worktree {shown}")),
                     (Err(err), _) => (ToastKind::Failed, format!("Couldn't remove {shown}: {err}")),
                 };
-                for (id, _) in ended.iter().filter(|(_, r)| r.as_ref().is_err_and(|e| e.over)) {
-                    this.forget_session(id);
+                for (id, result) in &ended {
+                    this.note_ending(id, result);
                 }
                 let (kind, text) = match ended.iter().find_map(|(_, r)| r.as_ref().err().filter(|e| !e.over)) {
                     Some(err) => (ToastKind::Failed, format!("{text}; its Claude session is still open ({})", err.why)),
@@ -312,4 +312,10 @@ pub(crate) fn agent_doing(agent: &Agent) -> &'static str {
         State::Idle => "is idle",
         State::Done => "has ended",
     }
+}
+
+/// Working or waiting for you (a prompt or its turn): cleanups leave such a session running,
+/// and the worktree it works in.
+pub(crate) fn busy(agent: &Agent) -> bool {
+    matches!(agent.state, State::Working | State::NeedsInput | State::YourTurn)
 }

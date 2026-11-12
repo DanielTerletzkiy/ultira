@@ -308,11 +308,12 @@ impl Agents {
 }
 
 /// Whether the session's process still runs it: alive, and not a later program that got the
-/// number of one that ended (see [`runs_session`]).
+/// number of one that ended (see [`runs_session`]). Without its start to compare, the process
+/// must at least still be Claude Code.
 pub fn runs(agent: &Agent) -> bool {
     agent.pid.is_some_and(|pid| match agent.started {
         Some(at) => runs_session(pid, at),
-        None => alive(pid),
+        None => process(pid).is_some_and(|p| sandbox_standin(pid, &p) || claude_command(&p.command)),
     })
 }
 

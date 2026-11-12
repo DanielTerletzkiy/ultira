@@ -230,6 +230,8 @@ pub(crate) struct AgentTracking {
     left_behind: Vec<Agent>,
     /// Sessions still running whose folder is gone, dismissed ones too.
     pub(crate) orphans: Vec<Agent>,
+    /// Sessions Ultira ended (Stop, End session, a cleanup): you know they ended.
+    pub(crate) ended_here: HashSet<String>,
     /// The terminal app each terminal session (by pid) runs in, looked up once per session.
     terminals: HashMap<u32, Option<&'static str>>,
 }
@@ -405,7 +407,7 @@ impl Hub {
                 self.agent_tracking.working_since.remove(id);
             }
             let Some(before) = self.agents.iter().find(|a| &a.session_id == id) else { continue };
-            if before.state == agent.state {
+            if before.state == agent.state || (agent.state == State::Done && self.agent_tracking.ended_here.remove(id)) {
                 continue;
             }
             let wanted = match mode.as_str() {

@@ -82,68 +82,215 @@ fn read_setup() -> Option<HookSetup> {
     }
 }
 
-/// `settings` without Ultira's hooks (any copy's); groups and keys that held nothing else go too.
-fn without_hook(mut settings: Value) -> Value {
-    let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else { return settings };
-    if let Some(groups) = hooks.get_mut("PermissionRequest").and_then(Value::as_array_mut) {
-        groups.retain_mut(|group| {
-            let Some(list) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
-            let before = list.len();
-            list.retain(|hook| hook["command"].as_str().and_then(ultira_program).is_none());
-            list.len() == before || !list.is_empty()
-        });
-        if groups.is_empty() {
-            hooks.shift_remove("PermissionRequest");
-        }
-    }
-    if hooks.is_empty()
-        && let Some(settings) = settings.as_object_mut()
-    {
-        settings.shift_remove("hooks");
-    }
-    settings
+/// Where each value of a JSON text is, so one can change without rewriting the rest.
+struct Span {
+    start: usize,
+    end: usize,
+    /// An object's members (with their key) or an array's items.
+    items: Vec<Item>,
 }
 
-/// `settings` with this Ultira's hook, in place of any other copy's.
-fn with_hook(settings: Value, command: &str) -> Value {
-    let mut settings = without_hook(settings);
-    if let Some(object) = settings.as_object_mut() {
-        let hooks = object.entry("hooks").or_insert_with(|| json!({}));
-        if !hooks.is_object() {
-            *hooks = json!({});
-        }
-        let groups = hooks.as_object_mut().map(|h| h.entry("PermissionRequest").or_insert_with(|| json!([])));
-        if let Some(groups) = groups {
-            if !groups.is_array() {
-                *groups = json!([]);
-            }
-            if let Some(list) = groups.as_array_mut() {
-                list.push(entry(command));
-            }
-        }
-    }
-    settings
+struct Item {
+    key: Option<String>,
+    /// Where the member's key, or the item, starts.
+    start: usize,
+    value: Span,
 }
 
-/// Adds or removes the hook, keeping the rest of the file.
+impl Span {
+    /// The spans of `text`, a JSON value serde_json reads.
+    fn of(text: &str) -> Option<Span> {
+        parse(text.as_bytes(), &mut 0)
+    }
+
+    /// The member `key` (the last one, as serde_json reads a key given twice) and its position.
+    fn member(&self, key: &str) -> Option<(usize, &Span)> {
+        self.items.iter().rposition(|item| item.key.as_deref() == Some(key)).map(|i| (i, &self.items[i].value))
+    }
+
+    fn is(&self, text: &str, open: u8) -> bool {
+        text.as_bytes()[self.start] == open
+    }
+}
+
+fn parse(b: &[u8], at: &mut usize) -> Option<Span> {
+    let skip = |at: &mut usize| *at += b[*at..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+    skip(at);
+    let start = *at;
+    let mut items = Vec::new();
+    match *b.get(start)? {
+        open @ (b'{' | b'[') => {
+            *at += 1;
+            loop {
+                skip(at);
+                match *b.get(*at)? {
+                    b'}' | b']' => break,
+                    b',' => {
+                        *at += 1;
+                        skip(at);
+                    }
+                    _ => {}
+                }
+                let item = *at;
+                let key = if open == b'{' {
+                    let end = string_end(b, *at)?;
+                    let key = serde_json::from_slice::<String>(&b[*at..end]).ok()?;
+                    *at = end;
+                    skip(at);
+                    *at += 1; // the colon
+                    Some(key)
+                } else {
+                    None
+                };
+                items.push(Item { key, start: item, value: parse(b, at)? });
+            }
+            *at += 1;
+        }
+        b'"' => *at = string_end(b, start)?,
+        _ => *at += b[start..].iter().take_while(|c| !matches!(c, b',' | b'}' | b']') && !c.is_ascii_whitespace()).count(),
+    }
+    Some(Span { start, end: *at, items })
+}
+
+/// Just past the string that starts at `start`.
+fn string_end(b: &[u8], start: usize) -> Option<usize> {
+    let mut at = start + 1;
+    loop {
+        match *b.get(at)? {
+            b'\\' => at += 2,
+            b'"' => return Some(at + 1),
+            _ => at += 1,
+        }
+    }
+}
+
+/// `text` without item `i` of `container`, and without the comma and space that came with it.
+fn remove(text: &str, container: &Span, i: usize) -> String {
+    let items = &container.items;
+    let gone = match items.len() {
+        1 => container.start + 1..container.end - 1,
+        n if i + 1 == n => items[i - 1].value.end..items[i].value.end,
+        _ => items[i].start..items[i + 1].start,
+    };
+    let mut text = text.to_string();
+    text.replace_range(gone, "");
+    text
+}
+
+/// `text` with `value` (as member `key` of an object) after the last item of `container`, laid
+/// out like the items around it: on a line of its own, indented as they are, in a file that
+/// puts them so.
+fn append(text: &str, container: &Span, key: Option<&str>, value: &Value) -> String {
+    // The blanks that start the line `at` is on, and whether only they come before it there.
+    let lead = |at: usize| {
+        let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+        (&line[..line.len() - line.trim_start().len()], line.trim().is_empty())
+    };
+    // A pretty file's first indented line is one level in.
+    let unit = text.lines().map(|l| &l[..l.len() - l.trim_start().len()]).find(|w| !w.is_empty()).unwrap_or("  ");
+    let own_line = container.items.is_empty() || text[container.start..container.end].contains('\n');
+    let indent = match container.items.first().map(|first| lead(first.start)) {
+        Some((blanks, true)) => blanks.to_string(),
+        _ => format!("{}{unit}", lead(container.start).0),
+    };
+    let value = if own_line {
+        // serde_json indents by two spaces; the file may use another unit.
+        let pretty = serde_json::to_string_pretty(value).unwrap_or_default();
+        let lines: Vec<String> = pretty.lines().map(|l| format!("{}{}", unit.repeat((l.len() - l.trim_start().len()) / 2), l.trim_start())).collect();
+        lines.join(&format!("\n{indent}"))
+    } else {
+        value.to_string()
+    };
+    let item = match key {
+        Some(key) => format!("{}: {value}", Value::from(key)),
+        None => value,
+    };
+    let mut text = text.to_string();
+    match container.items.last() {
+        Some(last) if own_line => text.insert_str(last.value.end, &format!(",\n{indent}{item}")),
+        Some(last) => text.insert_str(last.value.end, &format!(", {item}")),
+        None => text.replace_range(container.start + 1..container.end - 1, &format!("\n{indent}{item}\n{}", lead(container.start).0)),
+    }
+    text
+}
+
+/// `text` without one of Ultira's hooks (any copy's), with the group and keys that held only it;
+/// `None` when it has none.
+fn remove_one_hook(text: &str) -> Option<String> {
+    let root = Span::of(text)?;
+    let (h, hooks) = root.member("hooks")?;
+    let (g, groups) = hooks.member("PermissionRequest")?;
+    for (i, group) in groups.items.iter().enumerate() {
+        let Some((_, list)) = group.value.member("hooks") else { continue };
+        for (j, hook) in list.items.iter().enumerate() {
+            let command = hook.value.member("command").and_then(|(_, c)| serde_json::from_str::<String>(&text[c.start..c.end]).ok());
+            if command.as_deref().and_then(ultira_program).is_none() {
+                continue;
+            }
+            return Some(match (list.items.len(), groups.items.len(), hooks.items.len()) {
+                (2.., ..) => remove(text, list, j),
+                (_, 2.., _) => remove(text, groups, i),
+                (.., 2..) => remove(text, hooks, g),
+                _ => remove(text, &root, h),
+            });
+        }
+    }
+    None
+}
+
+/// `text` without Ultira's hooks (any copy's), and without the groups and keys that held only
+/// them. Each goes with exactly the text that held it, so after [`with_hook`] the file reads
+/// as it did, byte for byte.
+fn without_hook(text: &str) -> String {
+    let mut text = text.to_string();
+    while let Some(less) = remove_one_hook(&text) {
+        text = less;
+    }
+    text
+}
+
+/// `text` with this Ultira's hook, in place of any other copy's; nothing else in it changes.
+fn with_hook(text: &str, command: &str) -> String {
+    let text = without_hook(text);
+    let Some(root) = Span::of(&text) else { return text };
+    let alone = || json!([entry(command)]);
+    let replace = |span: &Span, value: Value| {
+        let mut text = text.clone();
+        text.replace_range(span.start..span.end, &value.to_string());
+        text
+    };
+    match root.member("hooks") {
+        None => append(&text, &root, Some("hooks"), &json!({ "PermissionRequest": alone() })),
+        Some((_, hooks)) if !hooks.is(&text, b'{') => replace(hooks, json!({ "PermissionRequest": alone() })),
+        Some((_, hooks)) => match hooks.member("PermissionRequest") {
+            None => append(&text, hooks, Some("PermissionRequest"), &alone()),
+            Some((_, list)) if list.is(&text, b'[') => append(&text, list, None, &entry(command)),
+            Some((_, list)) => replace(list, alone()),
+        },
+    }
+}
+
+/// Adds or removes the hook, keeping the rest of the file as it is.
 fn change(on: bool) -> Result<(), String> {
     let path = settings_path().ok_or("there's no home folder")?;
-    let settings = match std::fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(settings) if settings.is_object() => settings,
-            _ => return Err(format!("{} isn't settings Ultira can read, so it stays as it is", crate::projects::short_home(&path))),
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{}\n".into(),
         Err(err) => return Err(err.to_string()),
     };
+    if !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object()) {
+        return Err(format!("{} isn't settings Ultira can read, so it stays as it is", crate::projects::short_home(&path)));
+    }
     let command = command();
     let (changed, what) = if on {
-        (with_hook(settings, &command), format!("adds the PermissionRequest hook {command}"))
+        (with_hook(&text, &command), format!("adds the PermissionRequest hook {command}"))
     } else {
-        (without_hook(settings), "removes Ultira's PermissionRequest hook".to_string())
+        (without_hook(&text), "removes Ultira's PermissionRequest hook".to_string())
     };
-    let text = serde_json::to_string_pretty(&changed).map_err(|e| e.to_string())? + "\n";
-    crate::sandbox::write_claude_settings(&path, &text, &what)
+    if changed == text {
+        return Ok(());
+    }
+    crate::sandbox::write_claude_settings(&path, &changed, &what)
 }
 
 /// The entry as Settings shows it: what goes under `hooks.PermissionRequest`.
@@ -223,7 +370,7 @@ mod tests {
         assert_eq!(ultira_program("/usr/local/bin/notify-me hook"), None);
         let other = r#"{"hooks": {"PermissionRequest": [{"hooks": [{"type": "command", "command": "'/tmp/build/ultira' hook"}]}]}}"#;
         assert_eq!(setup(other, MINE), HookSetup::Elsewhere("/tmp/build/ultira".into()));
-        assert_eq!(setup(&with_hook(serde_json::from_str(other).unwrap(), MINE).to_string(), MINE), HookSetup::On);
+        assert_eq!(setup(&with_hook(other, MINE), MINE), HookSetup::On);
         assert_eq!(setup("{}", MINE), HookSetup::Off);
         assert!(matches!(setup("[1]", MINE), HookSetup::Unreadable(_)));
         assert!(matches!(setup("{ // no comments", MINE), HookSetup::Unreadable(_)));
@@ -231,25 +378,33 @@ mod tests {
 
     #[test]
     fn adding_and_removing_keeps_everything_else() {
-        let before: Value = serde_json::from_str(
-            r#"{"model": "opus", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}],
-                "PermissionRequest": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "audit"}]}]}, "theme": "dark"}"#,
-        )
-        .unwrap();
-        let on = with_hook(before.clone(), MINE);
-        let groups = on["hooks"]["PermissionRequest"].as_array().unwrap();
+        let value = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let before = "{\n    \"model\": \"opus\",\n    \"env\": {\"NAME\": \"b\\u00e4r \\\"q\\\" }\"},\n    \"hooks\": {\n        \"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"say done\"}]}],\n        \"PermissionRequest\": [\n            {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"audit\"}]}\n        ]\n    },\n    \"theme\": \"dark\"\n}";
+        let on = with_hook(before, MINE);
+        let groups = value(&on)["hooks"]["PermissionRequest"].as_array().unwrap().clone();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[1], entry(MINE));
+        // Laid out like the file: on lines of its own, four spaces a level.
+        assert!(on.contains("\n            {\n                \"hooks\": [\n                    {\n"), "{on}");
+        assert!(on.starts_with("{\n    \"model\": \"opus\",\n    \"env\": {\"NAME\": \"b\\u00e4r"));
         // Turned on twice, it's still there once.
-        assert_eq!(with_hook(on.clone(), MINE)["hooks"]["PermissionRequest"].as_array().unwrap().len(), 2);
-        let off = without_hook(on);
-        assert_eq!(off, before);
-        // The keys stay in their order: the file reads as before.
-        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-        assert_eq!(keys(&off), ["model", "hooks", "theme"]);
-        assert_eq!(keys(&off["hooks"]), ["Stop", "PermissionRequest"]);
-        // Where it was alone, nothing of it is left.
-        let empty = json!({ "model": "opus" });
-        assert_eq!(without_hook(with_hook(empty.clone(), MINE)), empty);
+        assert_eq!(with_hook(&on, MINE), on);
+        // Off again, the file is as it was, byte for byte.
+        assert_eq!(without_hook(&on), before);
+    }
+
+    #[test]
+    fn removing_leaves_nothing_of_it() {
+        for before in ["{}", "{}\n", "{\"model\": \"opus\"}", "{\n  \"model\": \"opus\"\n}\n", "{\"hooks\": {\"Stop\": []}}"] {
+            let on = with_hook(before, MINE);
+            assert_eq!(serde_json::from_str::<Value>(&on).unwrap()["hooks"]["PermissionRequest"], json!([entry(MINE)]), "{on}");
+            assert_eq!(without_hook(&on), before);
+        }
+        assert_eq!(with_hook("{}\n", MINE), format!("{{\n  \"hooks\": {{\n    \"PermissionRequest\": [\n      {{\n        \"hooks\": [\n          {{\n            \"type\": \"command\",\n            \"command\": {},\n            \"timeout\": 3600\n          }}\n        ]\n      }}\n    ]\n  }}\n}}\n", Value::from(MINE)));
+        // Another copy's hook next to someone else's goes alone; this copy's takes its place.
+        let shared = r#"{"hooks": {"PermissionRequest": [{"hooks": [{"type": "command", "command": "audit"}, {"type": "command", "command": "/old/ultira hook"}, {"type": "command", "command": "notify"}]}]}}"#;
+        let off = without_hook(shared);
+        assert_eq!(off, r#"{"hooks": {"PermissionRequest": [{"hooks": [{"type": "command", "command": "audit"}, {"type": "command", "command": "notify"}]}]}}"#);
+        assert_eq!(serde_json::from_str::<Value>(&with_hook(shared, MINE)).unwrap()["hooks"]["PermissionRequest"][1], entry(MINE));
     }
 }

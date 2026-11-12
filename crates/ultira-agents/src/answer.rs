@@ -2,10 +2,10 @@
 //! ending the session. Only terminals that take keystrokes from another app exactly as given are
 //! typed into: iTerm2 (AppleScript `write text … newline NO`) and WezTerm (`wezterm cli send-text
 //! --no-paste`). Terminal's `do script` adds a line ending of its own, Ghostty and Warp take no
-//! input from outside, and the Claude app none at all. Keys and signals only go to a process
-//! that still runs the session ([`crate::runs`]): the system may have given its number to
-//! another program. Building the scripts is pure and tested; only [`seat`], [`send`] and
-//! [`stop`] touch the system.
+//! input from outside, and the Claude app none at all. Keys only go to a process that still runs
+//! the session ([`crate::runs`]) and signals only through [`crate::Agents::end`]: the system may
+//! have given its number to another program. Building the scripts is pure and tested; only
+//! [`seat`], [`send`] and [`stop`] touch the system.
 
 use std::process::Command;
 use std::time::Duration;
@@ -82,17 +82,14 @@ pub fn send(seat: &Seat, keys: &Keys) -> Result<(), String> {
     }
 }
 
-/// Ends a terminal session as closing its tab would, once the process is still the session's
-/// (a pid the system gave to something else since must not be hit).
-pub fn stop(agent: &Agent) -> Result<(), String> {
+/// Ends a terminal session as closing its tab would, as ending it anywhere else does: once its
+/// session file and process are still the session's (a pid the system gave to something else
+/// since must not be hit).
+pub fn stop(agents: &crate::Agents, agent: &Agent) -> Result<(), String> {
     if agent.surface != Surface::Cli {
         return Err("Only terminal sessions can be stopped from Ultira".into());
     }
-    let pid = agent.pid.ok_or("The session has ended")?;
-    if !crate::runs(agent) {
-        return Err("Its process isn't Claude Code any more".into());
-    }
-    crate::terminate(pid)
+    agents.end(agent).map_err(|not| not.why)
 }
 
 /// A running process's state as `ps` shows it (`S+`).

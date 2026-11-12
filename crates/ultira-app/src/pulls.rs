@@ -925,8 +925,8 @@ impl Hub {
             match result {
                 Ok(()) => {
                     this.closed_here.insert(id);
-                    this.toast_about(repo, ToastKind::Done, done, None);
-                    this.merged_here(merged, cx);
+                    let wrap_up = this.merged_here(merged, cx);
+                    this.toast_about(repo, ToastKind::Done, done, wrap_up);
                 }
                 Err(err) => this.toast_about(repo, ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
             }

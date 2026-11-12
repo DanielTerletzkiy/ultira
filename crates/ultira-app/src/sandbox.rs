@@ -114,12 +114,12 @@ pub(crate) fn type_into_agent(agent: &Agent, seat: &Seat, keys: &Keys) -> Result
 }
 
 /// Ends a terminal session; in a sandbox, records which (the mock ends it).
-pub(crate) fn stop_agent(agent: &Agent) -> Result<(), String> {
+pub(crate) fn stop_agent(sources: &ultira_agents::Agents, agent: &Agent) -> Result<(), String> {
     let pid = agent.pid.map_or("ended".to_string(), |p| format!("pid {p}"));
     if intercept("agent-stop", &format!("{} · session {} ({pid})", agent.title(), agent.session_id)) {
         return Ok(());
     }
-    ultira_agents::stop(agent)
+    ultira_agents::stop(sources, agent)
 }
 
 /// Replaces Claude Code's user settings file with `text`; in a sandbox only the sandbox's own

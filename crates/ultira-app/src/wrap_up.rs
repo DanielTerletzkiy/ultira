@@ -301,21 +301,21 @@ impl Hub {
     }
 
     /// After a merge from Ultira, when anything of yours is left to wrap up (your PR, the pinned
-    /// ticket's, a branch of it here): the sheet right away, or a toast offering it while another
-    /// dialog is open.
-    pub(crate) fn merged_here(&mut self, mut pr: PullRequest, cx: &mut Context<Self>) {
+    /// ticket's, a branch of it here): the sheet right away, or, while another dialog is open,
+    /// Wrap up on the merge's own toast (one toast for one merge).
+    pub(crate) fn merged_here(&mut self, mut pr: PullRequest, cx: &mut Context<Self>) -> Option<ToastAction> {
         pr.state = PrState::Merged;
         let pinned = self.context.as_ref().is_some_and(|c| pr.mentions(&c.key));
         if !(self.authored_by_you(&pr) || pinned || self.pr_branch_here(&pr).is_some()) {
-            return;
+            return None;
         }
         self.wrap_ups.offered.insert(pr.identity());
         // `modal_open` is as of the last frame: the merge may answer before the next one.
         if self.overlay_open() || self.status_menu.is_open() {
-            self.offer_wrap_up(pr, cx);
-        } else {
-            self.open_wrap_up(pr, cx);
+            return Some(ToastAction::new("Wrap up", move |this, cx| this.open_wrap_up(pr.clone(), cx)));
         }
+        self.open_wrap_up(pr, cx);
+        None
     }
 
     /// After a lookup of `key`'s PRs (`before`: what was known): a PR of the pinned ticket that
@@ -724,11 +724,11 @@ impl Hub {
                 let results = job.run();
                 (results, crate::scan::project(&catalog, &repo))
             },
-            move |this, ((results, over), fresh), cx| {
+            move |this, ((results, endings), fresh), cx| {
                 this.put_project(fresh);
                 this.apply_filter(cx);
-                for id in &over {
-                    this.forget_session(id);
+                for (id, ended) in &endings {
+                    this.note_ending(id, ended);
                 }
                 for (step, outcome) in results {
                     this.settle_wrap_up(Some(id), step, outcome, cx);
@@ -1023,10 +1023,13 @@ struct Cleanup {
     merged_head: Option<String>,
 }
 
+/// A session in the worktree, by id, and how ending it went.
+type Ended = (String, Result<(), NotEnded>);
+
 impl Cleanup {
-    /// The steps' outcomes, and the sessions found over already (their entries can go).
-    fn run(self) -> (Vec<(Step, Outcome)>, Vec<String>) {
-        let (mut out, mut over) = (Vec::new(), Vec::new());
+    /// The steps' outcomes, and how ending the sessions in the worktree went.
+    fn run(self) -> (Vec<(Step, Outcome)>, Vec<Ended>) {
+        let (mut out, mut endings) = (Vec::new(), Vec::new());
         let mut held = false;
         if let Some((path, sessions)) = &self.worktree {
             let shown = crate::projects::short_home(path);
@@ -1034,8 +1037,8 @@ impl Cleanup {
                 Ok(_) => {
                     let removed = format!("Removed the worktree {shown}");
                     // Only once the folder is gone: a refused removal leaves the session its work.
-                    let ended: Vec<(String, Result<(), NotEnded>)> = sessions.iter().map(|a| (a.session_id.clone(), crate::sandbox::end_agent(&self.sources, a))).collect();
-                    over.extend(ended.iter().filter(|(_, r)| r.as_ref().is_err_and(|e| e.over)).map(|(id, _)| id.clone()));
+                    let ended: Vec<Ended> = sessions.iter().map(|a| (a.session_id.clone(), crate::sandbox::end_agent(&self.sources, a))).collect();
+                    endings.extend(ended.iter().cloned());
                     match ended.iter().find_map(|(_, r)| r.as_ref().err().filter(|e| !e.over)) {
                         Some(err) => Outcome::Failed(format!("{removed}; its Claude session is still open ({})", err.why)),
                         None if ended.iter().any(|(_, r)| r.is_ok()) => Outcome::Done(format!("{removed}; ended the Claude session in it"), None),
@@ -1064,7 +1067,7 @@ impl Cleanup {
                 Err(err) => Outcome::Failed(format!("Kept origin/{branch}: {err:#}")),
             }));
         }
-        (out, over)
+        (out, endings)
     }
 
     /// Switches the main checkout off the branch when it's on it, then deletes the branch if its
