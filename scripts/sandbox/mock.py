@@ -124,6 +124,39 @@ def adf_text(node):
     return " ".join(p for p in parts if p)
 
 
+def adf_mentions(node):
+    """Account ids of the mention nodes in an ADF document."""
+    if isinstance(node, list):
+        return [m for n in node for m in adf_mentions(n)]
+    if not isinstance(node, dict):
+        return []
+    own = [node["attrs"]["id"]] if node.get("type") == "mention" and isinstance((node.get("attrs") or {}).get("id"), str) else []
+    return own + adf_mentions(node.get("content") or [])
+
+
+def stem(word):
+    """English endings folded away, as Jira's text search does (plurals, -ing, -ed), so "retrying"
+    matches "retry" and "webhooks" matches "webhook"."""
+    w = word.lower()
+    if len(w) <= 3:
+        return w
+    for suffix, repl in (("ies", "y"), ("ied", "y"), ("sses", "ss")):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            return w[: -len(suffix)] + repl
+    if w.endswith(("ses", "xes", "zes", "ches", "shes")):
+        w = w[:-2]
+    elif w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+    else:
+        for suffix in ("ing", "ed"):
+            if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+                w = w[: -len(suffix)]
+                if len(w) >= 4 and w[-1] == w[-2] and w[-1] not in "aeioulsz":
+                    w = w[:-1]
+                break
+    return w[:-1] if w.endswith("e") and len(w) > 3 else w
+
+
 # ============================================================================================ Jira constants
 
 STATUSES = {
@@ -623,6 +656,8 @@ class Mock:
                 return 200, self.search(q("jql", ""), fields.split(",") if fields else None, int(q("maxResults", 50) or 50), q("nextPageToken")), {}
             if path == "/rest/api/3/project/search":
                 return 200, self.project_search(query), {}
+            if path in ("/rest/api/3/user/viewissue/search", "/rest/api/3/user/search"):
+                return 200, self.user_search(path, q), {}
             if path == "/rest/api/3/user":
                 key = self.person_by_name(q("accountId", ""))
                 if not key:
@@ -811,6 +846,27 @@ class Mock:
         issue["updated"] = issue["status_changed"] = now().isoformat()
         self.touch()
 
+    def user_search(self, path, q):
+        """Users whose display name or email starts with the query (at any word of the name), as Jira's
+        user searches answer; `viewissue/search` also wants the issue or project they must see."""
+        if path.endswith("/viewissue/search"):
+            key, project = q("issueKey"), q("projectKey")
+            if not key and not project:
+                raise jira_error(400, "Either issueKey or projectKey is required.")
+            if key:
+                self.find_issue(key)
+            elif not self.space(project.upper()):
+                raise jira_error(404, f"No project could be found with key '{project}'.")
+        query = (q("query") or q("username") or "").strip().lower()
+        start, size = int(q("startAt", 0) or 0), max(1, min(int(q("maxResults", 50) or 50), 1000))
+        found = []
+        for key, p in self.people.items():
+            words = p["name"].lower().split() + [p["email"].lower()]
+            if not query or p["name"].lower().startswith(query) or any(w.startswith(query) for w in words):
+                found.append(self.jira_user(key))
+        found.sort(key=lambda u: u["displayName"].lower())
+        return found[start:start + size]
+
     def post_comment(self, issue, body):
         if self.archived(issue):
             raise jira_error(403, "You do not have permission to comment on this issue.")
@@ -818,6 +874,9 @@ class Mock:
         if not isinstance(doc, dict) or doc.get("type") != "doc" or not adf_text(doc).strip():
             raise jira_error(400, errors={"comment": "Comment body can not be empty!"})
         comment = self.add_comment(issue, self.me, doc)
+        for account in sorted(set(adf_mentions(doc))):
+            person = self.person_by_name(account)
+            self.log_line("JIRA", f"{issue['key']} comment {comment['id']} mentions {self.people[person]['name'] if person else 'unknown ' + account}")
         return self.comment_json(issue, comment)
 
     def add_comment(self, issue, author, doc):
@@ -938,10 +997,12 @@ class Mock:
                      "comment": [adf_text(c["body"]) for c in issue["comments"]]}
             texts = parts.get(field) or parts["summary"] + parts["description"] + parts["comment"]
             haystack = " ".join(texts).lower()
+            stems = {stem(w) for w in re.findall(r"[a-z0-9]+", haystack)}
             needle = (values[0][1] if values[0][0] == "lit" else "").lower()
             phrases = re.findall(r'"([^"]+)"', needle)
             words = re.sub(r'"[^"]+"', " ", needle).replace("*", " ").split()
-            return all(p in haystack for p in phrases) and all(re.search(r"(?<![a-z0-9])" + re.escape(w), haystack) for w in words)
+            return all(p in haystack for p in phrases) and all(
+                re.search(r"(?<![a-z0-9])" + re.escape(w), haystack) or stem(w) in stems for w in words)
 
         def lits(kind_name):
             out = []

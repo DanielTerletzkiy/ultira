@@ -69,3 +69,27 @@ fn plain_text_and_round_trip() {
     let doc = doc_from_text("first line\nsecond\n\nnew para");
     assert_eq!(plain_text(&parse(&doc)), "first line\nsecond\nnew para");
 }
+
+#[test]
+fn mentions_become_mention_nodes() {
+    let text = "@Maria Lopez can you check?\n\nthanks @Priya";
+    let mentions = [
+        MentionSpan { range: 0..12, account_id: "maria-id".into() },
+        MentionSpan { range: 36..42, account_id: "priya-id".into() },
+    ];
+    let doc = doc_with_mentions(text, &mentions);
+    assert_eq!(doc["content"][0]["content"][0], serde_json::json!({ "type": "mention", "attrs": { "id": "maria-id", "text": "@Maria Lopez", "accessLevel": "" } }));
+    assert_eq!(doc["content"][0]["content"][1]["text"], " can you check?");
+    assert_eq!(doc["content"][1]["content"][1]["attrs"]["id"], "priya-id");
+    assert_eq!(plain_text(&parse(&doc)), "@Maria Lopez can you check?\nthanks @Priya");
+    assert_eq!(parse(&doc)[0], Block::Paragraph(vec![
+        Inline::Mention { name: "Maria Lopez".into() },
+        Inline::Text { text: " can you check?".into(), marks: Marks::default() },
+    ]));
+}
+
+#[test]
+fn a_mention_that_does_not_fit_stays_text() {
+    let doc = doc_with_mentions("hi @Sam", &[MentionSpan { range: 3..20, account_id: "x".into() }]);
+    assert_eq!(doc["content"][0]["content"], serde_json::json!([{ "type": "text", "text": "hi @Sam" }]));
+}

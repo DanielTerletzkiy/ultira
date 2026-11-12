@@ -31,6 +31,7 @@ impl Hub {
     fn avatar_urls(&self) -> Vec<String> {
         let mut urls: Vec<String> = Vec::new();
         urls.extend(self.me.iter().filter_map(|m| m.avatar.clone()));
+        urls.extend(self.people_picker.avatars());
         urls.extend(self.issues.iter().filter_map(|i| i.assignee.as_ref()?.avatar.clone()));
         if let Some(issue) = &self.issue {
             urls.extend(issue.summary.assignee.iter().chain(issue.reporter.iter()).filter_map(|u| u.avatar.clone()));

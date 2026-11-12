@@ -297,27 +297,9 @@ impl PullRequest {
         !others.any(|r| r.provider == self.provider && same_repo(&self.repo, &r.full_name()))
     }
 
-    /// Stable identity across providers and lookups, for de-duplication.
-    /// The PR's URL without scheme, `www.`, query, fragment, trailing slash or sub-page
-    /// (`/diff`, `/overview`), lowercased: the same PR from different sources compares equal.
+    /// Stable identity across providers and lookups, for de-duplication (see [`pr_identity`]).
     pub fn identity(&self) -> String {
-        let url = self.url.trim().to_lowercase();
-        let url = url.split(['?', '#']).next().unwrap_or_default();
-        let url = url.split_once("://").map_or(url, |(_, rest)| rest);
-        let url = url.strip_prefix("www.").unwrap_or(url);
-        // Cut after the number: `…/pull-requests/114/diff` → `…/pull-requests/114`. Only a marker
-        // followed by digits counts (an owner or repo may itself be called `pull`).
-        for marker in ["/pull-requests/", "/pullrequests/", "/pull/"] {
-            for (at, _) in url.match_indices(marker) {
-                let start = at + marker.len();
-                let digits = url[start..].find(|c: char| !c.is_ascii_digit()).map_or(url.len(), |n| start + n);
-                let ends_cleanly = url[digits..].is_empty() || url[digits..].starts_with('/');
-                if digits > start && ends_cleanly {
-                    return url[..digits].to_string();
-                }
-            }
-        }
-        url.trim_end_matches('/').to_string()
+        pr_identity(&self.url)
     }
 
     /// Whether `other` is this PR seen through another source whose URL doesn't match (Jira's
@@ -375,6 +357,29 @@ pub fn same_repo(a: &str, b: &str) -> bool {
         return a == b;
     }
     a.rsplit('/').next() == b.rsplit('/').next()
+}
+
+/// A PR's stable identity across providers and lookups, for de-duplication: its URL without
+/// scheme, `www.`, query, fragment, trailing slash or sub-page (`/diff`, `/overview`),
+/// lowercased, so the same PR from different sources compares equal.
+pub fn pr_identity(url: &str) -> String {
+    let url = url.trim().to_lowercase();
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let url = url.strip_prefix("www.").unwrap_or(url);
+    // Cut after the number: `…/pull-requests/114/diff` → `…/pull-requests/114`. Only a marker
+    // followed by digits counts (an owner or repo may itself be called `pull`).
+    for marker in ["/pull-requests/", "/pullrequests/", "/pull/"] {
+        for (at, _) in url.match_indices(marker) {
+            let start = at + marker.len();
+            let digits = url[start..].find(|c: char| !c.is_ascii_digit()).map_or(url.len(), |n| start + n);
+            let ends_cleanly = url[digits..].is_empty() || url[digits..].starts_with('/');
+            if digits > start && ends_cleanly {
+                return url[..digits].to_string();
+            }
+        }
+    }
+    url.trim_end_matches('/').to_string()
 }
 
 /// `ABC-12` in `feature/ABC-12-x` but not in `ABC-123`.

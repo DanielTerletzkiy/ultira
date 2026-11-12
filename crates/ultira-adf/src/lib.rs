@@ -4,7 +4,9 @@
 //! Unknown nodes keep their plain text so nothing silently disappears.
 //! Spec: <https://developer.atlassian.com/cloud/jira/platform/apis/document/structure/>
 
-use serde_json::Value;
+use std::ops::Range;
+
+use serde_json::{Value, json};
 
 mod markdown;
 
@@ -109,22 +111,60 @@ pub fn plain_text(blocks: &[Block]) -> String {
 
 /// Wraps plain text into a minimal ADF document, e.g. for posting a comment.
 pub fn doc_from_text(text: &str) -> Value {
+    doc_with_mentions(text, &[])
+}
+
+/// An `@Name` in text being posted, by byte range, and whom it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionSpan {
+    pub range: Range<usize>,
+    pub account_id: String,
+}
+
+/// Like [`doc_from_text`], with each mention as a real mention node: Jira notifies only those.
+/// Mentions that cross a line break, overlap or don't fit the text stay plain text.
+pub fn doc_with_mentions(text: &str, mentions: &[MentionSpan]) -> Value {
+    let mut start = 0;
     let paragraphs: Vec<Value> = text
         .split("\n\n")
         .map(|para| {
             let mut content = Vec::new();
-            for (i, line) in para.lines().enumerate() {
+            let mut at = start;
+            for (i, raw) in para.split_inclusive('\n').enumerate() {
                 if i > 0 {
-                    content.push(serde_json::json!({ "type": "hardBreak" }));
+                    content.push(json!({ "type": "hardBreak" }));
                 }
-                if !line.is_empty() {
-                    content.push(serde_json::json!({ "type": "text", "text": line }));
-                }
+                let line = raw.trim_end_matches('\n').trim_end_matches('\r');
+                line_content(line, at, mentions, &mut content);
+                at += raw.len();
             }
-            serde_json::json!({ "type": "paragraph", "content": content })
+            start += para.len() + 2;
+            json!({ "type": "paragraph", "content": content })
         })
         .collect();
-    serde_json::json!({ "type": "doc", "version": 1, "content": paragraphs })
+    json!({ "type": "doc", "version": 1, "content": paragraphs })
+}
+
+/// Text and mention nodes of one line that starts at byte `offset` of the whole text.
+fn line_content(line: &str, offset: usize, mentions: &[MentionSpan], out: &mut Vec<Value>) {
+    let mut inside: Vec<&MentionSpan> = mentions
+        .iter()
+        .filter(|m| m.range.start >= offset && m.range.end <= offset + line.len() && !m.range.is_empty())
+        .collect();
+    inside.sort_by_key(|m| m.range.start);
+    let mut cursor = 0;
+    for m in inside {
+        let range = m.range.start - offset..m.range.end - offset;
+        let Some(name) = line.get(range.clone()).filter(|_| range.start >= cursor) else { continue };
+        if range.start > cursor {
+            out.push(json!({ "type": "text", "text": &line[cursor..range.start] }));
+        }
+        out.push(json!({ "type": "mention", "attrs": { "id": m.account_id, "text": name, "accessLevel": "" } }));
+        cursor = range.end;
+    }
+    if cursor < line.len() {
+        out.push(json!({ "type": "text", "text": &line[cursor..] }));
+    }
 }
 
 fn children(node: &Value) -> &[Value] {

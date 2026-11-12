@@ -113,6 +113,8 @@ pub struct Hub {
     pub(crate) jira_error: Option<SharedString>,
     /// Jira spaces whose tickets are left out (archived or quiet), as of the last ticket load.
     pub(crate) hidden_spaces: Vec<ultira_atlassian::HiddenSpace>,
+    /// Keys of the Jira site's projects, to tell ticket keys in text from look-alikes.
+    pub(crate) jira_projects: Vec<String>,
     pub(crate) selected_issue: Option<String>,
     pub(crate) issue: Option<Issue>,
     /// Jira's numeric ids of tickets loaded so far (the development panel needs them).
@@ -137,6 +139,8 @@ pub struct Hub {
     pub(crate) modal_open: bool,
     pub(crate) dialog_was_open: bool,
     pub(crate) comment: Entity<InputState>,
+    /// @mention suggestions while typing a comment.
+    pub(crate) people_picker: crate::people_picker::PeoplePicker,
     /// The ticket every action is scoped to; `None` shows everything.
     pub(crate) context: Option<IssueSummary>,
     /// Tickets: the selected ticket's page is open (otherwise the list).
@@ -255,12 +259,17 @@ impl Hub {
                     this.hide_typed(window, cx);
                 }
             }),
-            cx.subscribe_in(&comment, window, |this, _, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = event
-                    && let Some(key) = this.selected_issue.clone()
-                {
-                    this.post_comment(key, window, cx);
+            cx.subscribe_in(&comment, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.comment_typed(cx),
+                InputEvent::Blur if this.people_picker.is_open() => this.close_people(cx),
+                // With the @mention list open, Enter picks the person.
+                InputEvent::PressEnter { shift: false, .. } if this.pick_person(None, window, cx) => {}
+                InputEvent::PressEnter { shift: false, .. } => {
+                    if let Some(key) = this.selected_issue.clone() {
+                        this.post_comment(key, window, cx);
+                    }
                 }
+                _ => {}
             }),
         ];
 
@@ -290,6 +299,7 @@ impl Hub {
             issues_loading: false,
             jira_error: None,
             hidden_spaces: Vec::new(),
+            jira_projects: Vec::new(),
             selected_issue: None,
             issue: None,
             issue_ids: HashMap::new(),
@@ -307,6 +317,7 @@ impl Hub {
             modal_open: false,
             dialog_was_open: false,
             comment,
+            people_picker: Default::default(),
             context: None,
             ticket_open: false,
             project_open: false,

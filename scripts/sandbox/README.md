@@ -226,13 +226,15 @@ NAME` fires one now.
 - **Jira Cloud v3**: `myself`, `search/jql` (POST and GET, `fields`, `maxResults`, `nextPageToken`;
   the old `/search` answers 410 like Jira Cloud), `issue/{key}` (`fields=`, records issueHistory),
   `transitions` (GET/POST, workflow-aware, 400 for a transition that isn't available), `comment`
-  (GET/POST ADF, Sam autowatches), `assignee` (PUT, `accountId` or `null`), `project/search` (`status=archived&status=deleted`,
+  (GET/POST ADF, Sam autowatches, mention nodes logged as `JIRA … mentions Name`), `assignee` (PUT, `accountId` or `null`), `project/search` (`status=archived&status=deleted`,
   `expand=insight` with `lastIssueUpdateTime`, paged `isLast`), `project/{key}`, `user`,
+  `user/search` and `user/viewissue/search` (`query` at the start of any name word or the email),
   `serverInfo`, and the development panel `rest/dev-status/latest/issue/detail` (`bitbucket` has
   data, `stash` and `GitHub` are empty). JQL: `AND`/`OR`/`NOT`/parentheses, `= != ~ !~ < > <= >=
   IN, NOT IN, IS [NOT] EMPTY` on project, key, summary, description, comment, text, status,
   statusCategory, assignee, reporter, watcher, priority, type, labels, created, updated, resolved,
-  resolution, parent, lastViewed; functions `currentUser()`, `issueHistory()`, `now()`,
+  resolution, parent, lastViewed (text fields match words in any order, by word start or by stem,
+  so `retrying` finds `retry`); functions `currentUser()`, `issueHistory()`, `now()`,
   `startOf…/endOf…(Day|Week|Month)`; relative dates (`-7d`); `ORDER BY` with `lastViewed`. Errors
   use Jira's wording (`Field 'x' does not exist…`, `The value 'X' does not exist for the field
   'project'.`, unbounded queries refused).

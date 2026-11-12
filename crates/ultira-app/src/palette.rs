@@ -13,6 +13,7 @@ use gpui_kit::*;
 use ultira_atlassian::IssueSummary;
 
 use crate::hub::{Hub, View};
+use crate::matcher::{Score, score};
 use crate::theme::{self, BLUE, BORDER, CARD, SELECTED, SIDEBAR, TEXT, TEXT_FAINT, TEXT_MUTED, VIOLET, c};
 use crate::ui;
 
@@ -29,6 +30,8 @@ pub struct Palette {
     cursor: usize,
     /// Tickets asked of Jira by exact key, because no loaded list has them.
     lookups: HashMap<String, Lookup>,
+    /// Jira's full-text search for the query.
+    pub(crate) text: crate::ticket_search::TextSearch,
     /// Where focus was before the palette opened; Esc gives it back.
     pub(crate) return_focus: Option<FocusHandle>,
     scroll: ScrollHandle,
@@ -93,45 +96,17 @@ struct Section {
     hits: Vec<Hit>,
 }
 
-/// How well a query fits a field, lower is better: exact, prefix, a word's start, anywhere,
-/// every word somewhere; then how much of the field is left over, so a short name beats a long
-/// title that merely starts the same way.
-type Score = (u8, usize);
-
-/// Best [`Score`] of `query` (trimmed, lowercase) over `fields`; `None` when nothing matches.
-/// An empty query matches everything equally.
-fn score(query: &str, fields: &[&str]) -> Option<Score> {
-    if query.is_empty() {
-        return Some((0, 0));
-    }
-    let lowered: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
-    let whole = lowered
-        .iter()
-        .filter_map(|field| {
-            let rank = if *field == query {
-                0
-            } else if field.starts_with(query) {
-                1
-            } else if field.match_indices(query).any(|(i, _)| !field[..i].chars().next_back().is_some_and(char::is_alphanumeric)) {
-                2
-            } else if field.contains(query) {
-                3
-            } else {
-                return None;
-            };
-            Some((rank, field.len() - query.len()))
-        })
-        .min();
-    whole.or_else(|| {
-        let words: Vec<&str> = query.split_whitespace().collect();
-        (words.len() > 1 && words.iter().all(|w| lowered.iter().any(|f| f.contains(w)))).then(|| (4, lowered.iter().map(String::len).min().unwrap_or(0)))
-    })
-}
-
 /// The ticket key `query` names exactly ("shop-155" → "SHOP-155").
 fn exact_key(query: &str) -> Option<String> {
     let upper = query.trim().to_uppercase();
     ultira_git::issue_key(&upper).filter(|k| *k == upper)
+}
+
+impl Palette {
+    /// What is typed, trimmed and lowercase.
+    pub(crate) fn query(&self, cx: &App) -> String {
+        self.input.read(cx).value().trim().to_lowercase()
+    }
 }
 
 impl Hub {
@@ -149,7 +124,7 @@ impl Hub {
         });
         let return_focus = window.focused(cx);
         input.update(cx, |s, cx| s.focus(window, cx));
-        self.palette = Some(Palette { input, cursor: 0, lookups: HashMap::new(), return_focus, scroll: ScrollHandle::new(), _input_events: events });
+        self.palette = Some(Palette { input, cursor: 0, lookups: HashMap::new(), text: Default::default(), return_focus, scroll: ScrollHandle::new(), _input_events: events });
         self.modal_open = true;
         cx.notify();
     }
@@ -167,11 +142,21 @@ impl Hub {
         let Some(palette) = self.palette.as_mut() else { return };
         palette.cursor = 0;
         palette.scroll.scroll_to_item(0);
-        let key = exact_key(&palette.input.read(cx).value()).filter(|k| !palette.lookups.contains_key(k));
-        if let Some(key) = key.filter(|k| !self.ticket_known(k)) {
+        let query = palette.query(cx);
+        let typed_key = exact_key(&query);
+        let key = typed_key.clone().filter(|k| !palette.lookups.contains_key(k));
+        // A key no list has is asked by key; anything else that isn't a key, by its words.
+        let lookup = key.filter(|k| !self.ticket_known(k));
+        let words = typed_key.is_none().then_some(query);
+        if lookup.is_some() || words.is_some() {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(LOOKUP_DELAY).await;
-                this.update(cx, |this, cx| this.look_up_ticket(key, cx)).ok();
+                this.update(cx, |this, cx| match (lookup, words) {
+                    (Some(key), _) => this.look_up_ticket(key, cx),
+                    (None, Some(words)) => this.search_ticket_text(words, cx),
+                    (None, None) => {}
+                })
+                .ok();
             })
             .detach();
         }
@@ -372,15 +357,21 @@ impl Hub {
             .chain(self.assigned_by_status())
             .chain(&self.issues)
             .chain(found)
+            .chain(self.palette.iter().flat_map(|p| p.text.found()))
             .filter(|i| seen.insert(i.key.clone()))
             .filter_map(|i| {
                 let pinned = self.context.as_ref().is_some_and(|c| c.key == i.key);
+                // Title hits first; then what matched in a description or comment, saying where.
+                let (score, place) = match score(q, &[&i.key, &i.summary]) {
+                    Some(score) => (score, None),
+                    None => self.body_match(&i.key, q).map(|m| (m.score, Some(m.place)))?,
+                };
                 Some(Hit {
-                    score: score(q, &[&i.key, &i.summary])?,
+                    score,
                     icon: crate::tickets::type_icon(&i.issue_type),
                     hex: crate::tickets::type_hex(&i.issue_type),
                     title: format!("{} {}", i.key, i.summary),
-                    detail: format!("{}{}", i.status.name, if pinned { " · working on" } else { "" }),
+                    detail: [Some(i.status.name.as_str()), pinned.then_some("working on"), place].into_iter().flatten().collect::<Vec<_>>().join(" · "),
                     keys: None,
                     target: Target::Ticket(i.key.clone()),
                 })
@@ -603,7 +594,7 @@ impl Hub {
                                             .gap_1()
                                             .py_8()
                                             .child(div().text_size(px(15.)).text_color(c(TEXT_MUTED)).child(format!("Nothing matches “{}”", query.trim())))
-                                            .child(ui::faint("Search by ticket key or title, PR number, project, branch, agent or action.")),
+                                            .child(ui::faint("Search by ticket key, title or text, PR number, project, branch, agent or action.")),
                                     )
                                 }),
                         )
@@ -667,24 +658,7 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::{exact_key, score};
-
-    #[test]
-    fn exact_beats_prefix_beats_word_beats_anywhere() {
-        assert_eq!(score("shop-155", &["SHOP-155", "Safari iframe bug"]), Some((0, 0)));
-        assert_eq!(score("mobile", &["mobile-app"]), Some((1, 4)));
-        assert_eq!(score("retry", &["PAY-311 Webhook retry"]).map(|s| s.0), Some(2));
-        assert_eq!(score("etry", &["Webhook retry"]).map(|s| s.0), Some(3));
-        assert_eq!(score("webhook jitter", &["Webhook retries with jitter"]).map(|s| s.0), Some(4));
-        assert_eq!(score("design", &["web-shop"]), None);
-    }
-
-    #[test]
-    fn a_short_name_beats_a_long_title_that_starts_the_same() {
-        let project = score("mobile", &["mobile-app"]).unwrap();
-        let ticket = score("mobile", &["MOB-198", "Mobile checkout crashes on older Android phones"]).unwrap();
-        assert!(project < ticket);
-    }
+    use super::exact_key;
 
     #[test]
     fn only_a_whole_key_is_a_key() {
