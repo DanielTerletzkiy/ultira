@@ -7,6 +7,8 @@ use crate::http::{self, encode};
 use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
 
 const API: &str = "https://api.github.com";
+/// The most a list request may ask GitHub for.
+const PAGE: u64 = 100;
 
 pub struct GitHub {
     auth: String,
@@ -133,21 +135,24 @@ impl GitHub {
         Ok(())
     }
 
-    /// The latest conversation comments (not those on diff lines), newest first.
+    /// The latest conversation comments and what reviews said with their verdict (not comments
+    /// on diff lines), newest first. GitHub lists both oldest first, so the newest comments of a
+    /// long thread are on its last pages.
     pub fn comments(&self, pr: &PullRequest) -> Result<Vec<Comment>> {
-        let list = http::get(&self.agent, &format!("{API}/repos/{}/issues/{}/comments?per_page=100", pr.repo, pr.number), &self.auth)?;
-        let mut comments: Vec<Comment> = list
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|c| Comment {
-                author: c["user"]["login"].as_str().unwrap_or_default().into(),
-                text: c["body"].as_str().unwrap_or_default().into(),
-                created: c["created_at"].as_str().unwrap_or_default().into(),
-            })
-            .collect();
-        comments.reverse();
-        Ok(comments)
+        let issue = format!("{API}/repos/{}/issues/{}", pr.repo, pr.number);
+        let page = |n: u64| http::get(&self.agent, &format!("{issue}/comments?per_page={PAGE}&page={n}"), &self.auth);
+        let mut pages = vec![page(1)?];
+        if pages[0].as_array().is_some_and(|p| p.len() as u64 == PAGE) {
+            let last = http::get(&self.agent, &issue, &self.auth)?["comments"].as_u64().unwrap_or(PAGE).div_ceil(PAGE);
+            if last > 2 {
+                pages = vec![page(last - 1)?];
+            }
+            if last > 1 {
+                pages.push(page(last)?);
+            }
+        }
+        let reviews = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/reviews?per_page={PAGE}", pr.repo, pr.number), &self.auth)?;
+        Ok(conversation(&pages, &reviews))
     }
 
     pub fn approve(&self, pr: &PullRequest) -> Result<()> {
@@ -207,6 +212,29 @@ fn github_strategy(repo: &Value) -> MergeStrategy {
         .map_or_else(|| MergeStrategy::new("merge", "Merge commit"), |(_, id, label)| MergeStrategy::new(id, label))
 }
 
+/// Pages of issue comments plus the reviews that said something, newest first. A review's text
+/// leads with its verdict: requesting changes usually comes with the reason.
+fn conversation(pages: &[Value], reviews: &Value) -> Vec<Comment> {
+    let comments = pages.iter().flat_map(|page| page.as_array().into_iter().flatten()).map(|c| Comment {
+        author: c["user"]["login"].as_str().unwrap_or_default().into(),
+        text: c["body"].as_str().unwrap_or_default().into(),
+        created: c["created_at"].as_str().unwrap_or_default().into(),
+    });
+    // A pending review is a draft only its author sees: it has no submission time.
+    let said = reviews.as_array().into_iter().flatten().filter_map(|r| {
+        let body = r["body"].as_str().map(str::trim).filter(|b| !b.is_empty())?;
+        let verdict = match r["state"].as_str() {
+            Some("APPROVED") => "Approved: ",
+            Some("CHANGES_REQUESTED") => "Requested changes: ",
+            _ => "",
+        };
+        Some(Comment { author: r["user"]["login"].as_str().unwrap_or_default().into(), text: format!("{verdict}{body}"), created: r["submitted_at"].as_str()?.into() })
+    });
+    let mut all: Vec<Comment> = comments.chain(said).collect();
+    all.sort_by(|a, b| b.created.cmp(&a.created));
+    all
+}
+
 fn parse_item(v: &Value) -> Option<PullRequest> {
     let pr = v.get("pull_request")?;
     let state = match (v["state"].as_str()?, v["draft"].as_bool().unwrap_or(false), pr["merged_at"].is_string()) {
@@ -258,6 +286,19 @@ mod tests {
         let prs: Vec<_> = page["items"].as_array().unwrap().iter().filter_map(parse_item).collect();
         assert_eq!(prs.len(), 1);
         assert_eq!((prs[0].repo.as_str(), prs[0].state), ("DanielTerletzkiy/ultira", PrState::Merged));
+    }
+
+    #[test]
+    fn the_conversation_includes_what_reviews_said() {
+        let comment = |who: &str, at: &str| serde_json::json!({ "user": { "login": who }, "body": format!("{who} here"), "created_at": at });
+        let pages = [serde_json::json!([comment("kim", "2026-11-09T10:00:00Z")]), serde_json::json!([comment("lea", "2026-11-10T09:00:00Z")])];
+        let reviews = serde_json::json!([
+            { "user": { "login": "kim" }, "state": "CHANGES_REQUESTED", "body": "Needs a test for DST.", "submitted_at": "2026-11-10T12:00:00Z" },
+            { "user": { "login": "lea" }, "state": "APPROVED", "body": "", "submitted_at": "2026-11-10T13:00:00Z" },
+            { "user": { "login": "me" }, "state": "PENDING", "body": "half a thought" }
+        ]);
+        let said: Vec<(String, String)> = conversation(&pages, &reviews).into_iter().map(|c| (c.author, c.text)).collect();
+        assert_eq!(said, [("kim".into(), "Requested changes: Needs a test for DST.".into()), ("lea".into(), "lea here".into()), ("kim".into(), "kim here".into())]);
     }
 
     #[test]

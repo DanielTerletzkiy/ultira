@@ -392,7 +392,7 @@ impl Hub {
                 } else {
                     el.children(rows.iter().take(HOME_ROWS).enumerate().map(|(i, pr)| {
                         let target = pr.identity();
-                        pr_row(1000 + i, pr, false, &me).on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
+                        pr_row(1000 + i, pr, self.review_of(pr), false, &me).on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
                     }))
                 }
             })

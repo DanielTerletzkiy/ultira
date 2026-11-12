@@ -708,13 +708,14 @@ def pull_requests(t):
 
 
 def github_pull_requests(t):
-    """GitHub PRs in sam-rivera/dotfiles (GitHub is not connected by default)."""
+    """GitHub PRs in sam-rivera/dotfiles (GitHub is not connected by default). said: like Bitbucket's."""
     return [
         {"repo": "sam-rivera/dotfiles", "number": 2, "title": "Add tmux config", "author": "sam-rivera", "state": "closed", "merged": True,
          "head": "tmux-config", "base": "main", "created": t(32, "20:00"), "updated": t(30, "21:10"), "draft": False, "comments": 0,
          "requested_reviewers": [], "reviews": [], "checks": [("shellcheck", "completed", "success")], "body": "tmux with vi keys and a quieter status line."},
         {"repo": "sam-rivera/dotfiles", "number": 3, "title": "Switch prompt to starship", "author": "sam-rivera", "state": "open", "merged": False,
          "head": "starship-prompt", "base": "main", "created": t(6, "21:30"), "updated": t(6, "21:35"), "draft": True, "comments": 1,
+         "said": [("sam-rivera", "Still missing: the git status segment and the kubectl context.")],
          "requested_reviewers": [], "reviews": [], "checks": [("shellcheck", "completed", "success")], "body": "Replaces the hand-written zsh prompt with starship."},
         {"repo": "sam-rivera/dotfiles", "number": 4, "title": "Bump actions/checkout from 4 to 5", "author": "dependabot[bot]", "state": "open", "merged": False,
          "head": "dependabot/github_actions/actions/checkout-5", "base": "main", "created": t(3, "05:12"), "updated": t(3, "05:12"), "draft": False,
@@ -830,14 +831,19 @@ Probably the captured amount is `nil` when the payment was captured in several p
         {"name": "reviews", "at": 360, "summary": "Maria requests changes on Sam's web-shop#87 (with a comment); Jonas approves Sam's payments-api#216",
          "ops": [
              {"op": "pr_review", "repo": "web-shop", "id": 87, "user": "maria", "state": "changes_requested"},
-             {"op": "pr_comments", "repo": "web-shop", "id": 87, "add": 1},
+             {"op": "pr_comments", "repo": "web-shop", "id": 87, "said": [
+                 ("maria", "Tested on staging: an expired code still gets the discount when the cart comes back from the session, "
+                           "`useCouponCode` only checks `expiresAt` when the code is typed. Please add the expired-coupon test before this goes in.")]},
              {"op": "pr_review", "repo": "payments-api", "id": 216, "user": "jonas", "state": "approved"},
          ]},
         {"name": "ticket-comment", "at": 420, "summary": "Priya comments on PAY-311 and mentions Sam",
          "ops": [{"op": "jira_comment", "key": "PAY-311", "author": "priya",
                   "body": "@[Sam Rivera] the partner team asks whether retries respect the 24 h window from the merchant contract. Can you confirm before Thursday's call? :thinking:"}]},
         {"name": "pr-comments", "at": 480, "summary": "Priya leaves two comments on Sam's payments-api#216",
-         "ops": [{"op": "pr_comments", "repo": "payments-api", "id": 216, "add": 2}]},
+         "ops": [{"op": "pr_comments", "repo": "payments-api", "id": 216, "said": [
+             ("priya", "The migration builds the unique index with a plain `CREATE INDEX`, which locks `refunds` for the whole build. "
+                       "Can we use `CREATE UNIQUE INDEX CONCURRENTLY`?"),
+             ("priya", "And a retry with the same key but another amount should get a 422, not the first refund back: otherwise a client bug looks like a success.")]}]},
         {"name": "assign", "at": 540, "summary": "New incident PAY-330 (Highest) is created and assigned to Sam",
          "ops": [{"op": "jira_create", "issue": pay330}]},
         {"name": "qa-passed", "at": 660, "summary": "Maria verifies SHOP-149 on staging and moves it to Done",

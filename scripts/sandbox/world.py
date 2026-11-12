@@ -769,7 +769,8 @@ exec /usr/bin/git "${{verb#git-}}" "$local"'''
             r = repos[p["repo"]]
             merged = r.merged.get(p["id"], {})
             source_commit = merged.get("source_commit") or self.git(r.bare, "rev-parse", f"refs/heads/{p['source']}", check=False).strip() or None
-            prs.append({**p, "created": iso(p["created"]), "updated": iso(p["updated"]),
+            # `commented`: the world's comments were all made by then; the timeline's come later.
+            prs.append({**p, "created": iso(p["created"]), "updated": iso(p["updated"]), "commented": iso(p["updated"]),
                         "closed": iso(p["updated"]) if p["state"] in ("MERGED", "DECLINED") else None,
                         "reviewers": [{**rv, "at": iso(rv["at"])} for rv in p["reviewers"]],
                         "source_commit": source_commit, "merge_commit": merged.get("merge_commit")})
@@ -778,7 +779,7 @@ exec /usr/bin/git "${{verb#git-}}" "$local"'''
         for p in self.gh_prs:
             merged = dot.merged.get(p["number"], {})
             head_sha = merged.get("source_commit") or self.git(dot.bare, "rev-parse", f"refs/heads/{p['head']}", check=False).strip() or None
-            gh_prs.append({**p, "created": iso(p["created"]), "updated": iso(p["updated"]), "head_sha": head_sha,
+            gh_prs.append({**p, "created": iso(p["created"]), "updated": iso(p["updated"]), "commented": iso(p["updated"]), "head_sha": head_sha,
                            "merge_commit": merged.get("merge_commit"), "closed": iso(p["updated"]) if p["state"] == "closed" else None})
 
         agents = []

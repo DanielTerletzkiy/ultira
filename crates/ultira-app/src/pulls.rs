@@ -30,8 +30,20 @@ use crate::ui::{self, TooltipText};
 /// Comments the preview pane lists, newest first.
 const PREVIEW_COMMENTS: usize = 5;
 
-/// A PR's latest comments, or why they couldn't be fetched; `None` while they load.
-pub(crate) type Comments = Option<Result<Vec<ultira_forge::Comment>, String>>;
+/// A PR's latest comments as the preview pane has them.
+#[derive(Default)]
+pub(crate) struct Comments {
+    /// The PR's update time and comment count they were asked for: when either moves, they are
+    /// asked for again.
+    version: (String, Option<u32>),
+    /// The last list that came in, newest first; it stays while a newer one loads.
+    list: Option<Vec<ultira_forge::Comment>>,
+    /// Why the last fetch failed; the list, if any, is from before it.
+    error: Option<String>,
+    /// The fetch whose answer counts (its [`Hub::prs_request`] number): an earlier one that
+    /// answers late has older comments.
+    loading: Option<u32>,
+}
 
 /// Every PR for a ticket: a search of repos with a branch for it, your own PRs for it in any
 /// state (merged ones lose their branch), and Jira's development panel; with details.
@@ -54,8 +66,9 @@ pub(crate) fn find_ticket_prs(jira: Option<&ultira_atlassian::Jira>, forges: &Fo
 }
 
 /// Quick filters over the PR list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PrFilter {
+    #[default]
     All,
     Ready,
     Blocked,
@@ -65,12 +78,20 @@ pub enum PrFilter {
 }
 
 impl PrFilter {
-    const ALL: [PrFilter; 6] = [PrFilter::All, PrFilter::Ready, PrFilter::Blocked, PrFilter::ChangesRequested, PrFilter::BuildFailing, PrFilter::OpenTasks];
+    /// The chips a tab offers. Review requests go without Ready and Blocked: those say where a PR
+    /// stands for its author, and where it stands for you is its group.
+    fn chips(tab: PrTab) -> &'static [PrFilter] {
+        match tab {
+            PrTab::Reviewing => &[PrFilter::All, PrFilter::ChangesRequested, PrFilter::BuildFailing, PrFilter::OpenTasks],
+            PrTab::Mine | PrTab::Ticket => &[PrFilter::All, PrFilter::Ready, PrFilter::Blocked, PrFilter::ChangesRequested, PrFilter::BuildFailing, PrFilter::OpenTasks],
+        }
+    }
 
-    /// The next chip (F on the PR page).
-    pub(crate) fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|f| *f == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
+    /// The tab's next chip (F on the PR page).
+    pub(crate) fn next(self, tab: PrTab) -> Self {
+        let chips = Self::chips(tab);
+        let i = chips.iter().position(|f| *f == self).unwrap_or(0);
+        chips[(i + 1) % chips.len()]
     }
 
     fn label(self) -> &'static str {
@@ -92,6 +113,52 @@ impl PrFilter {
             PrFilter::ChangesRequested => pr.reviewers.iter().any(|r| r.review == Review::ChangesRequested),
             PrFilter::BuildFailing => pr.build.is_some_and(|b| b.state == BuildState::Failed),
             PrFilter::OpenTasks => pr.tasks.is_some_and(|t| t.open > 0),
+        }
+    }
+}
+
+/// What narrows one PR tab's list. Every tab keeps its own, so Hide drafts or a chip picked on
+/// one list never hides rows of another (your own failing draft, say).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Narrowing {
+    pub(crate) filter: PrFilter,
+    pub(crate) hide_drafts: bool,
+}
+
+impl Narrowing {
+    fn keeps(self, pr: &PullRequest) -> bool {
+        self.filter.matches(pr) && !(self.hide_drafts && pr.state == PrState::Draft)
+    }
+
+    /// "the “Blocked” filter and Hide drafts": what leaves rows out.
+    fn names(self) -> String {
+        let filter = (self.filter != PrFilter::All).then(|| format!("the “{}” filter", self.filter.label()));
+        [filter, self.hide_drafts.then(|| "Hide drafts".to_string())].into_iter().flatten().collect::<Vec<_>>().join(" and ")
+    }
+}
+
+/// Each PR tab's [`Narrowing`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PrFilters {
+    reviewing: Narrowing,
+    mine: Narrowing,
+    ticket: Narrowing,
+}
+
+impl PrFilters {
+    pub(crate) fn of(&self, tab: PrTab) -> Narrowing {
+        match tab {
+            PrTab::Reviewing => self.reviewing,
+            PrTab::Mine => self.mine,
+            PrTab::Ticket => self.ticket,
+        }
+    }
+
+    pub(crate) fn of_mut(&mut self, tab: PrTab) -> &mut Narrowing {
+        match tab {
+            PrTab::Reviewing => &mut self.reviewing,
+            PrTab::Mine => &mut self.mine,
+            PrTab::Ticket => &mut self.ticket,
         }
     }
 }
@@ -314,6 +381,12 @@ impl Hub {
         pr.queue(&self.me_names(), self.reviewed.commit(pr))
     }
 
+    /// Where `pr` stands for you when it is one of your review requests, wherever it is listed;
+    /// `None` for every other PR, which goes by where it stands for its author.
+    pub(crate) fn review_of(&self, pr: &PullRequest) -> Option<Queue> {
+        self.reviewing.pull_requests.iter().any(|p| p.identity() == pr.identity()).then(|| self.queue_of(pr))
+    }
+
     /// The review requests by queue (Needs you first), most recently updated first within each.
     pub(crate) fn review_queue(&self) -> Vec<(Queue, &PullRequest)> {
         let mut prs: Vec<(Queue, &PullRequest)> = self.reviewing.pull_requests.iter().map(|pr| (self.queue_of(pr), pr)).collect();
@@ -488,22 +561,26 @@ impl Hub {
                 }
                 this.prs_looking.remove(&key);
                 this.ticket_prs.insert(key, found);
+                // A teammate's PR on the Ticket tab is in no other list that refreshes it.
+                this.refresh_preview(cx);
                 this.fetch_avatars(cx);
             },
         );
     }
 
-    /// The current PR tab narrowed by the list's search box.
+    /// The current PR tab narrowed by the list's search box and its Hide drafts.
     fn texted_prs(&self, cx: &App) -> Vec<PullRequest> {
         let q = self.pr_search.read(cx).value().trim().to_lowercase();
+        let hide_drafts = self.pr_filters.of(self.pr_tab).hide_drafts;
         let found = self.prs_for(self.pr_tab);
-        found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &q) && !(self.pr_hide_drafts && pr.state == PrState::Draft)).cloned().collect()
+        found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &q) && !(hide_drafts && pr.state == PrState::Draft)).cloned().collect()
     }
 
     /// Exactly the rows the PR list shows, in order (also what the keyboard cursor walks): the
     /// review requests grouped by where they stand for you, each group in the chosen order.
     pub(crate) fn shown_prs(&self, cx: &App) -> Vec<PullRequest> {
-        let mut prs: Vec<PullRequest> = self.texted_prs(cx).into_iter().filter(|pr| self.pr_filter.matches(pr)).collect();
+        let filter = self.pr_filters.of(self.pr_tab).filter;
+        let mut prs: Vec<PullRequest> = self.texted_prs(cx).into_iter().filter(|pr| filter.matches(pr)).collect();
         match self.pr_sort {
             PrSort::Updated => prs.sort_by(|a, b| b.updated.cmp(&a.updated)),
             PrSort::WaitingLongest => prs.sort_by(|a, b| a.updated.cmp(&b.updated)),
@@ -519,17 +596,16 @@ impl Hub {
     /// The whole list of `tab` on the PR page, as Home counts it: no filter, search or Hide drafts
     /// left over from earlier narrows it.
     pub(crate) fn show_whole_list(&mut self, tab: PrTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.pr_filter = PrFilter::All;
-        self.pr_hide_drafts = false;
+        *self.pr_filters.of_mut(tab) = Narrowing::default();
         let search = self.pr_search.clone();
         self.clear_search(&search, window, cx);
         self.set_pr_tab(tab, cx);
         self.go_to(View::PullRequests, cx);
     }
 
-    /// Shows `tab` with `filter` (a stat card's click).
+    /// Shows `tab` with `filter` (a stat card's click), drafts too: the card counts them.
     fn show_prs(&mut self, tab: PrTab, filter: PrFilter, cx: &mut Context<Self>) {
-        self.pr_filter = filter;
+        *self.pr_filters.of_mut(tab) = Narrowing { filter, hide_drafts: false };
         self.set_pr_tab(tab, cx);
         self.set_view(View::PullRequests, cx);
     }
@@ -554,8 +630,7 @@ impl Hub {
         self.set_view(View::PullRequests, cx);
         self.set_pr_tab(tab, cx);
         if !self.shown_prs(cx).iter().any(|p| p.identity() == id) {
-            self.pr_filter = PrFilter::All;
-            self.pr_hide_drafts = false;
+            *self.pr_filters.of_mut(tab) = Narrowing::default();
             if let Some(window) = window {
                 let search = self.pr_search.clone();
                 self.clear_search(&search, window, cx);
@@ -570,30 +645,49 @@ impl Hub {
         let Some(pr) = self.pr_by_id(&id).cloned() else { return };
         self.pr_preview = Some(id);
         self.activity.mark_read(|e| e.tag.ends_with(&pr.url));
-        self.load_comments(pr, cx);
+        self.load_comments(pr, false, cx);
         cx.notify();
     }
 
-    /// Fetches the PR's comments unless those of its current version are there.
-    fn load_comments(&mut self, pr: PullRequest, cx: &mut Context<Self>) {
+    /// Fetches the PR's comments unless those of its current version (update time and comment
+    /// count) are there or on their way; `again` asks anyway.
+    fn load_comments(&mut self, pr: PullRequest, again: bool, cx: &mut Context<Self>) {
         let id = pr.identity();
-        if self.pr_comments.get(&id).is_some_and(|(updated, c)| *updated == pr.updated && matches!(c, Some(Ok(_)))) {
+        let version = (pr.updated.clone(), pr.comments);
+        let current = self.pr_comments.get(&id).is_some_and(|c| c.version == version && (c.loading.is_some() || (c.list.is_some() && c.error.is_none())));
+        if current && !again {
             return;
         }
-        // The older comments stay until the new ones are in.
-        let loading = self.pr_comments.get(&id).and_then(|(_, c)| c.clone()).filter(|c| c.is_ok());
-        self.pr_comments.insert(id.clone(), (pr.updated.clone(), loading));
+        self.prs_request += 1;
+        let request = self.prs_request;
+        let comments = self.pr_comments.entry(id.clone()).or_default();
+        comments.version = version;
+        comments.loading = Some(request);
         let forges = self.forges.clone();
-        let updated = pr.updated.clone();
-        self.background(cx, move || forges.comments(&pr).map_err(|e| format!("{e:#}")), move |this, comments, _| {
-            this.pr_comments.insert(id, (updated, Some(comments)));
+        self.background(cx, move || forges.comments(&pr).map_err(|e| format!("{e:#}")), move |this, result, _| {
+            let Some(comments) = this.pr_comments.get_mut(&id).filter(|c| c.loading == Some(request)) else { return };
+            comments.loading = None;
+            match result {
+                Ok(list) => (comments.list, comments.error) = (Some(list), None),
+                Err(err) => comments.error = Some(err),
+            }
         });
     }
 
     /// After a refresh: the previewed PR may have changed, and with it its comments.
     pub(crate) fn refresh_preview(&mut self, cx: &mut Context<Self>) {
         if let Some(pr) = self.pr_preview.as_deref().and_then(|id| self.pr_by_id(id)).cloned() {
-            self.load_comments(pr, cx);
+            self.load_comments(pr, false, cx);
+        }
+    }
+
+    /// Refresh on the PR page: the lists, and the previewed PR's comments even when the PR looks
+    /// unchanged, so Refresh always shows the newest.
+    pub(crate) fn refresh_prs(&mut self, cx: &mut Context<Self>) {
+        self.load_pr_overview(cx);
+        self.load_prs(cx);
+        if let Some(pr) = self.pr_preview.as_deref().and_then(|id| self.pr_by_id(id)).cloned() {
+            self.load_comments(pr, true, cx);
         }
     }
 
@@ -830,13 +924,11 @@ impl Hub {
         }
         let header = page_header("Pull requests", self.provider_summary())
             .child(segmented)
-            .child(ui::refresh_button("refresh-prs", self.prs_refreshing()).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| {
-                this.load_pr_overview(cx);
-                this.load_prs(cx);
-            })));
+            .child(ui::refresh_button("refresh-prs", self.prs_refreshing()).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.refresh_prs(cx))));
 
         // Each card shows its list: they look clickable, so they are.
-        let filter = self.pr_filter;
+        let narrowing = self.pr_filters.of(tab);
+        let filter = narrowing.filter;
         let stat = |id: &'static str, card: Div, tip: &'static str, shows: (PrTab, PrFilter)| {
             card.id(id)
                 .cursor_pointer()
@@ -929,11 +1021,11 @@ impl Hub {
             .pb_3()
             .gap_2()
             .flex_wrap()
-            .children(PrFilter::ALL.iter().map(|&f| {
+            .children(PrFilter::chips(tab).iter().map(|&f| {
                 let n = texted.iter().filter(|pr| f.matches(pr)).count();
                 chip(SharedString::from(format!("pr-filter-{}", f.label())), f == filter)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pr_filter = f;
+                        this.pr_filters.of_mut(tab).filter = f;
                         cx.notify();
                     }))
                     .child(f.label())
@@ -941,13 +1033,14 @@ impl Hub {
             }))
             .when(drafts > 0, |el| {
                 el.child(
-                    chip("pr-hide-drafts".into(), self.pr_hide_drafts)
-                        .tooltip_text(if self.pr_hide_drafts { "Show drafts again" } else { "Leave drafts out of the list" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pr_hide_drafts = !this.pr_hide_drafts;
+                    chip("pr-hide-drafts".into(), narrowing.hide_drafts)
+                        .tooltip_text(if narrowing.hide_drafts { "Show drafts again" } else { "Leave drafts out of this list" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let narrowing = this.pr_filters.of_mut(tab);
+                            narrowing.hide_drafts = !narrowing.hide_drafts;
                             cx.notify();
                         }))
-                        .child(Icon::new(if self.pr_hide_drafts { IconName::EyeOff } else { IconName::Eye }).xsmall())
+                        .child(Icon::new(if narrowing.hide_drafts { IconName::EyeOff } else { IconName::Eye }).xsmall())
                         .child("Hide drafts")
                         .child(div().opacity(0.7).child(drafts.to_string())),
                 )
@@ -991,16 +1084,16 @@ impl Hub {
             if texted.is_empty() && !query.is_empty() {
                 ui::no_matches(format!("No pull request here matches “{query}”."), self.clear_search_button("prs-clear-search", cx))
             } else if texted.is_empty() {
-                ui::no_matches("Only drafts here, and drafts are hidden.", ui::outline_button("show-drafts", None, "Show drafts").on_click(cx.listener(|this, _, _, cx| {
-                    this.pr_hide_drafts = false;
+                ui::no_matches("Only drafts here, and drafts are hidden.", ui::outline_button("show-drafts", None, "Show drafts").on_click(cx.listener(move |this, _, _, cx| {
+                    this.pr_filters.of_mut(tab).hide_drafts = false;
                     cx.notify();
                 })))
             } else {
                 let matching = if query.is_empty() { String::new() } else { format!(" of the {} matching “{query}”", texted.len()) };
                 ui::no_matches(
                     format!("None{matching} fits the “{}” filter.", filter.label()),
-                    ui::outline_button("show-all-prs", None, "Show all").on_click(cx.listener(|this, _, _, cx| {
-                        this.pr_filter = PrFilter::All;
+                    ui::outline_button("show-all-prs", None, "Show all").on_click(cx.listener(move |this, _, _, cx| {
+                        this.pr_filters.of_mut(tab).filter = PrFilter::All;
                         cx.notify();
                     })),
                 )
@@ -1018,8 +1111,9 @@ impl Hub {
                 }
                 let id = pr.identity();
                 let (selected, previewed) = (cursor.as_deref() == Some(id.as_str()), preview.is_some_and(|p| p.identity() == id));
+                let review = queues[i].or_else(|| self.review_of(pr));
                 rows.push(
-                    pr_row(i, pr, preview.is_none(), &me)
+                    pr_row(i, pr, review, preview.is_none(), &me)
                         .when(selected || previewed, |el| el.bg(c(theme::SELECTED)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pr_cursor = Some(id.clone());
@@ -1028,6 +1122,15 @@ impl Hub {
                         .context_menu(self.pr_menu(pr, cx))
                         .into_any_element(),
                 );
+            }
+            // Rows the search would show but this tab's chip or Hide drafts leaves out.
+            let query = self.pr_search.read(cx).value().trim().to_lowercase();
+            let hidden: Vec<&PullRequest> = found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &query) && !narrowing.keeps(pr)).collect();
+            if !hidden.is_empty() {
+                rows.push(hidden_note(&hidden, narrowing).child(ui::outline_button("show-hidden-prs", None, "Show all").on_click(cx.listener(move |this, _, _, cx| {
+                    *this.pr_filters.of_mut(tab) = Narrowing::default();
+                    cx.notify();
+                }))).into_any_element());
             }
             v_flex().children(rows).into_any_element()
         };
@@ -1068,7 +1171,8 @@ impl Hub {
     /// comments) and what to do about it, without leaving Ultira.
     fn render_pr_preview(&self, pr: &PullRequest, cx: &mut Context<Self>) -> AnyElement {
         let me = self.me_names();
-        let (label, hex) = standing_pill(pr.standing());
+        let review = self.review_of(pr);
+        let (label, hex) = badge(pr, review);
         let section = |title: String| div().px_5().pt_4().pb_1().child(ui::th(&title));
         let target = pr.clone();
         let act = |button: Stateful<Div>, run: fn(&mut Hub, &PullRequest, &mut Context<Hub>), cx: &mut Context<Hub>| {
@@ -1080,7 +1184,11 @@ impl Hub {
             (Some(s), None) => s.clone(),
             _ => String::new(),
         };
-        let note = (pr.standing() == Standing::Blocked).then(|| standing_note(pr, &me));
+        // Why it is where it is: what blocks your own, or that a review request is your turn.
+        let note = match review {
+            Some(queue) => review_note(pr, queue).map(|note| (note, theme::accent())),
+            None => (pr.standing() == Standing::Blocked).then(|| (standing_note(pr, &me), RED)),
+        };
         let checks: Vec<AnyElement> = if pr.checks.is_empty() {
             let text = match pr.build {
                 Some(b) => format!("{} of {} passed", b.passed, b.total),
@@ -1116,11 +1224,18 @@ impl Hub {
                 })
                 .collect()
         };
-        let comments: AnyElement = match self.pr_comments.get(&pr.identity()).map(|(_, c)| c) {
-            None | Some(None) => div().px_5().py_1().child(ui::faint("Loading comments…")).into_any_element(),
-            Some(Some(Err(err))) => div().px_5().py_1().text_size(px(13.)).text_color(c(RED)).child(format!("Couldn't load the comments: {err}")).into_any_element(),
-            Some(Some(Ok(list))) if list.is_empty() => div().px_5().py_1().child(ui::faint("No comments yet")).into_any_element(),
-            Some(Some(Ok(list))) => v_flex()
+        let fetched = self.pr_comments.get(&pr.identity());
+        let error = fetched.and_then(|f| f.error.as_deref());
+        let problem = |text: String, hex: u32| div().px_5().py_1().text_size(px(13.)).text_color(c(hex)).child(text);
+        let comments: AnyElement = match fetched.and_then(|f| f.list.as_ref()) {
+            None => match error {
+                Some(err) => problem(format!("Couldn't load the comments: {err}"), RED).into_any_element(),
+                None => div().px_5().py_1().child(ui::faint("Loading comments…")).into_any_element(),
+            },
+            Some(list) if list.is_empty() && error.is_none() => div().px_5().py_1().child(ui::faint("No comments yet")).into_any_element(),
+            // The last list stays, saying it may not be the newest.
+            Some(list) => v_flex()
+                .when_some(error, |el, err| el.child(problem(format!("Couldn't check for newer comments: {err}"), theme::AMBER)))
                 .children(list.iter().take(PREVIEW_COMMENTS).map(|comment| {
                     v_flex()
                         .px_5()
@@ -1166,7 +1281,7 @@ impl Hub {
                     .child(ui::avatar_img(&pr.author, pr.author_avatar.as_deref(), 20.))
                     .child(ui::faint(format!("{} · updated {}", pr.author, ago(&pr.updated)))),
             )
-            .when_some(note, |el, note| el.child(div().px_5().pt_3().text_size(px(14.)).font_medium().text_color(c(RED)).child(note)))
+            .when_some(note, |el, (note, hex)| el.child(div().px_5().pt_3().text_size(px(14.)).font_medium().text_color(c(hex)).child(note)))
             .child(
                 h_flex()
                     .px_5()
@@ -1271,9 +1386,10 @@ impl Hub {
     }
 }
 
-/// A PR row: state tile, title + details, reviewers, where it stands. `me`: your names, so your
-/// own reviews read "you". The caller decides what a click does.
-pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) -> Stateful<Div> {
+/// A PR row: state tile, title + details, reviewers, where it stands (for you, when it is one of
+/// your review requests: `review`). `me`: your names, so your own reviews read "you". The caller
+/// decides what a click does.
+pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide: bool, me: &[String]) -> Stateful<Div> {
     let branches = match (&pr.source_branch, &pr.target_branch) {
         (Some(s), Some(t)) if wide => Some(format!("{s} → {t}")),
         _ => None,
@@ -1283,7 +1399,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) 
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
-    let (standing, hex) = standing_pill(pr.standing());
+    let (label, hex) = badge(pr, review);
     ui::table_row(("pr", index), false)
         .py_2()
         .child(ui::icon_tile(pr_icon(pr.state), pr_hex(pr.state), 34.))
@@ -1295,7 +1411,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) 
                 .gap(px(2.))
                 .child(ui::truncated(pr.title.clone()).text_size(px(15.)).font_medium().text_color(c(TEXT)))
                 .child(ui::truncated(details.join("  ·  ")).text_size(px(13.)).text_color(c(TEXT_FAINT)))
-                .child(pr_facts(pr, me, !wide)),
+                .child(pr_facts(pr, me, review, !wide)),
         )
         .when(wide, |el| {
             el.child(h_flex().gap_1().children(pr.reviewers.iter().take(5).enumerate().map(|(i, r)| {
@@ -1311,7 +1427,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, wide: bool, me: &[String]) 
                     .tooltip_text(format!("{}{you} – {}", r.name, verdict_label(r.review).0.to_lowercase()))
             })))
         })
-        .child(ui::pill(standing, hex))
+        .child(ui::pill(label, hex))
 }
 
 /// The heading of one review-queue group, with how many it holds.
@@ -1339,8 +1455,67 @@ fn queue_header(queue: Queue, n: usize) -> Stateful<Div> {
         .child(div().text_color(c(TEXT_FAINT)).child(n.to_string()))
 }
 
-/// The PR's one primary badge.
-pub(crate) fn standing_pill(standing: Standing) -> (&'static str, u32) {
+/// Under a list that leaves rows out: how many, by what, and the failing builds among them, which
+/// shouldn't go unseen. The caller adds the button that shows them.
+fn hidden_note(hidden: &[&PullRequest], narrowing: Narrowing) -> Div {
+    let failing: Vec<String> = hidden.iter().filter(|pr| pr.build.is_some_and(|b| b.state == BuildState::Failed)).map(|pr| format!("#{}", pr.number)).collect();
+    let mut text = format!("{} hidden by {}", ui::count(hidden.len(), "more pull request"), narrowing.names());
+    match failing.as_slice() {
+        [] => {}
+        [one] => text.push_str(&format!(" · {one} has a failing build")),
+        many => text.push_str(&format!(" · {} have failing builds", many.join(", "))),
+    }
+    h_flex()
+        .px_5()
+        .py_3()
+        .gap_3()
+        .border_t_1()
+        .border_color(c(theme::BORDER_SUBTLE))
+        .text_size(px(13.))
+        .text_color(c(if failing.is_empty() { TEXT_FAINT } else { theme::AMBER }))
+        .child(Icon::new(if failing.is_empty() { IconName::EyeOff } else { IconName::TriangleAlert }).small())
+        .child(div().flex_1().min_w_0().child(text))
+}
+
+/// The PR's one badge: where it stands, or for one of your review requests (`review`) where it
+/// stands for you. A reviewer reads "Blocked" as nothing to do, so that stays for authors.
+pub(crate) fn badge(pr: &PullRequest, review: Option<Queue>) -> (&'static str, u32) {
+    match review {
+        Some(Queue::NeedsYou) => ("Needs your review", theme::accent()),
+        Some(Queue::Updated) => ("New commits", theme::accent()),
+        Some(Queue::WaitingOnAuthor) => ("Waiting on author", TEXT_MUTED),
+        Some(Queue::YouApproved) => ("You approved", GREEN),
+        Some(Queue::Draft) | None => standing_pill(pr.standing()),
+    }
+}
+
+/// Why a review request is your turn, as its reviewer sees it: whose turn it is ("Needs your
+/// review") and whether it can be reviewed now ("build passing · 2 tasks open", maybe empty).
+/// `None` while it isn't your turn.
+fn your_turn(pr: &PullRequest, queue: Queue) -> Option<(&'static str, String)> {
+    let turn = match queue {
+        Queue::NeedsYou => "Needs your review",
+        Queue::Updated => "New commits since your review",
+        Queue::WaitingOnAuthor | Queue::YouApproved | Queue::Draft => return None,
+    };
+    let build = pr.build.map(|b| match b.state {
+        BuildState::Passed => "build passing",
+        BuildState::Failed => "build failing",
+        BuildState::Running => "build running",
+        BuildState::Stopped => "build stopped",
+    });
+    let tasks = pr.tasks.filter(|t| t.open > 0).map(|t| format!("{} open", ui::count(t.open as usize, "task")));
+    Some((turn, [build.map(str::to_string), tasks].into_iter().flatten().collect::<Vec<_>>().join(" · ")))
+}
+
+/// [`your_turn`] in one line: "Needs your review · build passing · 2 tasks open".
+fn review_note(pr: &PullRequest, queue: Queue) -> Option<String> {
+    let (turn, why) = your_turn(pr, queue)?;
+    Some(if why.is_empty() { turn.to_string() } else { format!("{turn} · {why}") })
+}
+
+/// The PR's badge by where it stands for its author.
+fn standing_pill(standing: Standing) -> (&'static str, u32) {
     match standing {
         Standing::Ready => ("Ready to merge", GREEN),
         Standing::Blocked => ("Blocked", RED),
@@ -1485,12 +1660,19 @@ fn verdict(names: Vec<&str>, me: &[String], by: &str, only_you: &str) -> String 
     format!("{by} {}", names.join(", "))
 }
 
-/// Review verdicts, tasks, build and comments of a PR, most pressing first. What blocks it is
-/// one headline ("Blocked: changes requested by Maria · 1 task open"), before approvals and
-/// passing builds.
-fn facts(pr: &PullRequest, me: &[String]) -> Vec<Fact> {
+/// Review verdicts, tasks, build and comments of a PR, most pressing first. One headline says
+/// why it is where it is, and what it says isn't repeated: what blocks your own PR ("Blocked:
+/// changes requested by Maria · 1 task open"), or for one of your review requests (`review`)
+/// whether it can be reviewed now ("Build passing · 2 tasks open"; that it's your turn, its
+/// badge says). A review request is never "Blocked" to you: its open tasks and red builds are
+/// its author's to fix.
+fn facts(pr: &PullRequest, me: &[String], review: Option<Queue>) -> Vec<Fact> {
     let fact = |rank: u8, icon, hex, full: String, short: String| (rank, Fact { icon, hex, full, short });
-    let blocked = pr.standing() == Standing::Blocked;
+    let blocked = review.is_none() && pr.standing() == Standing::Blocked;
+    let reviewable = review.and_then(|queue| your_turn(pr, queue)).map(|(_, why)| why).filter(|why| !why.is_empty()).map(|mut why| {
+        why[..1].make_ascii_uppercase();
+        why
+    });
     let approvers = pr.approvers();
     let changes = pr.changes_requested_by();
     let pending = pr.reviewers.len() - approvers.len() - changes.len();
@@ -1500,6 +1682,9 @@ fn facts(pr: &PullRequest, me: &[String]) -> Vec<Fact> {
     } else if !changes.is_empty() {
         let n = changes.len().to_string();
         facts.push(fact(1, IconName::CircleX, RED, verdict(changes, me, "Changes requested by", "You requested changes"), n));
+    }
+    if let Some(note) = &reviewable {
+        facts.push(fact(0, IconName::Eye, theme::accent(), note.clone(), String::new()));
     }
     if !approvers.is_empty() {
         let n = approvers.len().to_string();
@@ -1512,11 +1697,11 @@ fn facts(pr: &PullRequest, me: &[String]) -> Vec<Fact> {
         let short = format!("{}/{}", t.total - t.open, t.total);
         if t.open == 0 {
             facts.push(fact(7, IconName::ListChecks, GREEN, format!("{} done", ui::count(t.total as usize, "task")), short));
-        } else if !blocked {
+        } else if !blocked && reviewable.is_none() {
             facts.push(fact(2, IconName::ListTodo, theme::AMBER, format!("{} of {} open", t.open, ui::count(t.total as usize, "task")), short));
         }
     }
-    if let Some(b) = pr.build.filter(|b| !(blocked && b.state == BuildState::Failed)) {
+    if let Some(b) = pr.build.filter(|b| !(blocked && b.state == BuildState::Failed) && reviewable.is_none()) {
         let short = format!("{}/{}", b.passed, b.total);
         facts.push(match b.state {
             BuildState::Failed => fact(0, IconName::CircleX, RED, format!("Build failed {short}"), short),
@@ -1532,10 +1717,11 @@ fn facts(pr: &PullRequest, me: &[String]) -> Vec<Fact> {
     facts.into_iter().map(|(_, f)| f).collect()
 }
 
-/// A PR's facts as one line. `compact` (narrow cards) spells out only the most pressing one and
-/// keeps the rest to icon counts with the words in a tooltip, so nothing that matters is cut off.
-pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], compact: bool) -> Div {
-    h_flex().gap_x_3().gap_y(px(2.)).min_w_0().overflow_hidden().children(facts(pr, me).into_iter().enumerate().map(|(i, f)| {
+/// A PR's facts as one line (`review`: as [`facts`] takes it). `compact` (narrow cards) spells
+/// out only the most pressing one and keeps the rest to icon counts with the words in a tooltip,
+/// so nothing that matters is cut off.
+pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], review: Option<Queue>, compact: bool) -> Div {
+    h_flex().gap_x_3().gap_y(px(2.)).min_w_0().overflow_hidden().children(facts(pr, me, review).into_iter().enumerate().map(|(i, f)| {
         let short = compact && i > 0;
         h_flex()
             .id(("fact", i))
@@ -1551,8 +1737,8 @@ pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], compact: bool) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{facts, standing_summary};
-    use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Review, Reviewer, Tasks};
+    use super::{PrFilter, PrFilters, PrTab, badge, facts, review_note, standing_summary};
+    use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Queue, Review, Reviewer, Standing, Tasks};
 
     fn pr() -> PullRequest {
         PullRequest {
@@ -1583,7 +1769,12 @@ mod tests {
     }
 
     fn texts(pr: &PullRequest) -> Vec<String> {
-        facts(pr, &["sam rivera".into()]).into_iter().map(|f| f.full).collect()
+        reviewed(pr, None)
+    }
+
+    /// The facts as `review` (one of your review requests, where it stands for you) shows them.
+    fn reviewed(pr: &PullRequest, review: Option<Queue>) -> Vec<String> {
+        facts(pr, &["sam rivera".into()], review).into_iter().map(|f| f.full).collect()
     }
 
     #[test]
@@ -1612,5 +1803,36 @@ mod tests {
         assert!(texts(&pr).contains(&"Approved by you, Maria L.".to_string()));
         pr.reviewers[0].review = Review::ChangesRequested;
         assert_eq!(texts(&pr)[0], "Blocked: changes requested by you · build failed · 1 task open");
+    }
+
+    #[test]
+    fn a_review_request_is_never_blocked_to_its_reviewer() {
+        let me = ["sam rivera".to_string()];
+        let mut pr = pr();
+        pr.reviewers[0].review = Review::Pending;
+        pr.build = Some(Build { state: BuildState::Passed, passed: 2, total: 2 });
+        pr.tasks = Some(Tasks { open: 2, total: 3 });
+        assert_eq!((pr.standing(), badge(&pr, None).0), (Standing::Blocked, "Blocked"), "its author's list");
+        let queue = pr.queue(&me, None);
+        assert_eq!(badge(&pr, Some(queue)).0, "Needs your review");
+        assert_eq!(review_note(&pr, queue).as_deref(), Some("Needs your review · build passing · 2 tasks open"));
+        assert_eq!(reviewed(&pr, Some(queue)), ["Build passing · 2 tasks open", "2 reviews pending", "3 comments"], "its badge says whose turn");
+        pr.reviewers[0].review = Review::ChangesRequested;
+        let queue = pr.queue(&me, None);
+        assert_eq!((queue, badge(&pr, Some(queue)).0), (Queue::WaitingOnAuthor, "Waiting on author"));
+        assert_eq!(reviewed(&pr, Some(queue))[..2], ["You requested changes", "2 of 3 tasks open"], "nothing is your turn: just the facts");
+    }
+
+    #[test]
+    fn each_tab_keeps_its_own_filter() {
+        let mut filters = PrFilters::default();
+        *filters.of_mut(PrTab::Reviewing) = super::Narrowing { filter: PrFilter::OpenTasks, hide_drafts: true };
+        let mut draft = pr();
+        draft.state = PrState::Draft;
+        assert!(!filters.of(PrTab::Reviewing).keeps(&draft));
+        assert!(filters.of(PrTab::Mine).keeps(&draft), "your own failing draft stays in your list");
+        assert_eq!(filters.of(PrTab::Reviewing).names(), "the “Open tasks” filter and Hide drafts");
+        assert!(!PrFilter::chips(PrTab::Reviewing).contains(&PrFilter::Blocked), "where a request stands for you is its group");
+        assert_eq!([PrFilter::OpenTasks.next(PrTab::Reviewing), PrFilter::Blocked.next(PrTab::Mine)], [PrFilter::All, PrFilter::ChangesRequested]);
     }
 }

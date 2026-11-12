@@ -129,10 +129,9 @@ pub struct Hub {
     pub(crate) pr_cursor: Option<String>,
     /// The PR shown in the PR page's preview pane (its identity).
     pub(crate) pr_preview: Option<String>,
-    /// Latest comments per PR identity, with the PR's update time they belong to.
-    pub(crate) pr_comments: HashMap<String, (String, crate::pulls::Comments)>,
+    /// The preview pane's latest comments, per PR identity.
+    pub(crate) pr_comments: HashMap<String, crate::pulls::Comments>,
     pub(crate) pr_sort: crate::pulls::PrSort,
-    pub(crate) pr_hide_drafts: bool,
     /// A dialog, the cheat sheet or a dropdown is open (adds `Modal` to the key context).
     pub(crate) modal_open: bool,
     pub(crate) dialog_was_open: bool,
@@ -152,7 +151,8 @@ pub struct Hub {
     pub(crate) forges: Forges,
     pub(crate) forge_status: Vec<ForgeStatus>,
     pub(crate) pr_tab: PrTab,
-    pub(crate) pr_filter: crate::pulls::PrFilter,
+    /// Each tab's quick filter and Hide drafts.
+    pub(crate) pr_filters: crate::pulls::PrFilters,
     pub(crate) pr_search: Entity<InputState>,
     /// Each ticket's own PR lookup (repo search + Jira's development panel), by key, so a page
     /// never shows another ticket's list while its own loads.
@@ -160,7 +160,8 @@ pub struct Hub {
     /// Tickets whose PR lookup is running, with the latest request's number (older answers
     /// are dropped).
     pub(crate) prs_looking: HashMap<String, u32>,
-    /// The last lookup's number; never reused, so a late answer can't pass for a newer one.
+    /// The last lookup's number (a ticket's PRs, a PR's comments); never reused, so a late answer
+    /// can't pass for a newer one.
     pub(crate) prs_request: u32,
     /// Open PRs you authored / waiting for your review, refreshed in the background.
     pub(crate) mine: Found,
@@ -304,7 +305,6 @@ impl Hub {
             pr_preview: None,
             pr_comments: HashMap::new(),
             pr_sort: crate::pulls::PrSort::Updated,
-            pr_hide_drafts: false,
             modal_open: false,
             dialog_was_open: false,
             comment,
@@ -318,7 +318,7 @@ impl Hub {
             forges: Forges::default(),
             forge_status: Vec::new(),
             pr_tab: PrTab::Reviewing,
-            pr_filter: crate::pulls::PrFilter::All,
+            pr_filters: Default::default(),
             pr_search,
             ticket_prs: HashMap::new(),
             prs_looking: HashMap::new(),

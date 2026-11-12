@@ -217,11 +217,7 @@ impl Hub {
                     .cursor_pointer()
                     .hover(|el| el.text_color(c(TEXT)))
                     .tooltip_text("Pull requests waiting for your review: not reviewed yet, or changed since you did")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.pr_filter = crate::pulls::PrFilter::All;
-                        this.set_pr_tab(PrTab::Reviewing, cx);
-                        this.go_to(View::PullRequests, cx);
-                    }))
+                    .on_click(cx.listener(|this, _, window, cx| this.show_whole_list(PrTab::Reviewing, window, cx)))
                     .into_any_element(),
             );
         }

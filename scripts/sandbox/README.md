@@ -216,9 +216,9 @@ NAME` fires one now.
 |---|---|---|
 | +3 min | `review-request` — Maria opens a web-shop PR for SHOP-160 (Sam, Alex reviewers); SHOP-160 → In Code Review | Review requested (on the next full check, ≤5 min) |
 | +5 min | `agent-needs-input` — the PAY-311 CLI agent asks to run `go test -race` | "Claude needs you" |
-| +6 min | `reviews` — Maria requests changes on #87 (+1 comment); Jonas approves #216 | Changes requested, approved, 1 new comment |
+| +6 min | `reviews` — Maria requests changes on #87 and says why in a comment; Jonas approves #216 | Changes requested, approved, 1 new comment |
 | +7 min | `ticket-comment` — Priya comments on PAY-311, mentions Sam | ticket updated |
-| +8 min | `pr-comments` — 2 new comments on #216 | 2 new comments |
+| +8 min | `pr-comments` — Priya leaves 2 new comments on #216 | 2 new comments, the newest in the preview |
 | +9 min | `assign` — new incident PAY-330 (Highest) assigned to Sam | New ticket for you |
 | +11 min | `qa-passed` — Maria comments on SHOP-149 and moves it to Done | leaves Assigned |
 | +12 min | `ratelimit-on` — Bitbucket answers 429 to everything | warning banner, last PRs kept |
@@ -246,12 +246,15 @@ NAME` fires one now.
 - **Bitbucket Cloud 2.0**: `user`, `workspaces/{ws}/pullrequests/{user}`, `repositories/{ws}`,
   `…/{repo}`, `…/pullrequests` (GET with BBQL `q`, repeated `state`, `sort`, `pagelen`/`page`, `next`
   links back to the mock; POST to create), `…/pullrequests/{id}`, `/tasks`, `/statuses`, `/comments`
-  (a PR's `said` lines, then made-up ones up to its comment count; `sort=-created_on`), POST
+  (a PR's `said` lines, then made-up ones up to its comment count, at fixed times before the world
+  was made; the timeline's own comments come at the time they're made; `sort=-created_on`), POST
   `/approve` (as Sam, not on his own PRs) and `/merge` (a real merge, like the timeline's). `fields=`
   partial responses (`a.b`, `+x`, `-y`) like the real API.
 - **GitHub**: `user`, `search/issues` (`is:`, `author:`, `review-requested:`, `reviewed-by:`,
   `user:`/`org:`/`repo:`, `-qualifier`, quoted text), `repos/{o}/{r}`, `pulls` (GET/POST),
-  `pulls/{n}`, `pulls/{n}/reviews`, `commits/{sha}/check-runs`, `rate_limit`.
+  `pulls/{n}`, `pulls/{n}/reviews`, `issues/{n}`, `issues/{n}/comments` (oldest first, `per_page`
+  up to 100 and `page`, with a `Link` header; made like Bitbucket's), `commits/{sha}/check-runs`,
+  `rate_limit`.
 - **Auth**: any Basic or Bearer credentials, except the token `wrong` (401 with each service's real
   error body). **Rate limit**: Bitbucket only, 429 with `Retry-After: 60`.
 - `/__control/state`, `/events`, `/event?name=`, `/ratelimit?on=1|0|auto`, `/log?n=` (no auth).
@@ -265,9 +268,9 @@ NAME` fires one now.
 - `repos.py`: each repository's files and history, written in chronological order with a "team"
   actor (pushes to the bare remote, merges PRs like Bitbucket) and Sam's clone (local branches,
   unpushed commits, worktrees, uncommitted changes).
-- Timeline operations (`Mock.apply_op`): `pr_create`, `pr_review`, `pr_comments`, `pr_status`,
-  `pr_merge`, `jira_transition`, `jira_comment`, `jira_create`, `ratelimit`, `agent_status`,
-  `agent_end`.
+- Timeline operations (`Mock.apply_op`): `pr_create`, `pr_review`, `pr_comments` (`said`: who
+  writes what, now), `pr_status`, `pr_merge`, `jira_transition`, `jira_comment`, `jira_create`,
+  `ratelimit`, `agent_status`, `agent_end`.
 - `sbxlib.py`: paths, time formats, Claude Code session files and transcripts.
 
 Then `sbx new NAME --force`. Times are relative to generation: create the world right before

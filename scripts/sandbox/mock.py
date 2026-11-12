@@ -1355,19 +1355,28 @@ class Mock:
     def bb_default_strategy(self, repo):
         return self.world["bitbucket"]["repos"][repo].get("merge_strategy") or "merge_commit"
 
-    def bb_comments(self, pr):
-        """`comment_count` comments, oldest first: the PR's own `said`, then filler from its
-        reviewers and author, spread between its creation and last update."""
+    @staticmethod
+    def thread(pr, count, people):
+        """(who, text, when) of a PR's `count` comments, oldest first: its own `said`, then filler
+        from `people`, spread between its creation and `commented` (when the world was made, so
+        they keep their times when the PR changes later), then those the timeline `added`."""
         filler = ["Looks good to me.", "Small nit inline, otherwise fine.", "Can you add a test for this?", "Done, thanks for the review.",
                   "Rebased on main.", "Works on staging."]
-        people = [r["user"] for r in pr["reviewers"]] + [pr["author"]]
         said = [tuple(c) for c in pr.get("said") or []]
-        count = pr["comment_count"]
-        start, end = parse(pr["created"]), parse(pr["updated"])
+        added = pr.get("added") or []
+        made = count - len(added)
+        start, end = parse(pr["created"]), parse(pr.get("commented") or pr["updated"])
         out = []
-        for n in range(count):
+        for n in range(made):
             who, text = said[n] if n < len(said) else (people[n % len(people)], filler[n % len(filler)])
-            at = start + (end - start) * (n + 1) / (count + 1)
+            out.append((who, text, start + (end - start) * (n + 1) / (made + 1)))
+        return out + [(who, text, parse(at)) for who, text, at in added]
+
+    def bb_comments(self, pr):
+        """`comment_count` comments, oldest first (see `thread`)."""
+        people = [r["user"] for r in pr["reviewers"]] + [pr["author"]]
+        out = []
+        for n, (who, text, at) in enumerate(self.thread(pr, pr["comment_count"], people)):
             out.append({"id": pr["id"] * 1000 + n + 1, "type": "pullrequest_comment", "created_on": bitbucket_time(at), "updated_on": bitbucket_time(at),
                         "content": {"type": "rendered", "raw": text, "markup": "markdown", "html": f"<p>{text}</p>"},
                         "user": self.bb_user(who), "deleted": False, "pending": False,
@@ -1553,6 +1562,14 @@ class Mock:
                     if m2.group(2):
                         return 200, [self.gh_review_json(pr, r, n) for n, r in enumerate(pr.get("reviews") or [], 1)], {}
                     return 200, self.gh_pr_json(pr), {}
+                m2 = re.fullmatch(r"/issues/(\d+)(/comments)?", rest)
+                if m2:
+                    pr = self.state["gh_prs"].get(f"{full}#{m2.group(1)}")
+                    if not pr:
+                        raise gh_error(404, "Not Found")
+                    if not m2.group(2):
+                        return 200, self.gh_issue_json(pr), {}
+                    return self.gh_page(self.gh_comments(pr), query, f"{GH_API}/repos/{full}/issues/{pr['number']}/comments")
                 m2 = re.fullmatch(r"/commits/([0-9a-f]{7,40})/check-runs", rest)
                 if m2:
                     pr = next((p for p in self.state["gh_prs"].values() if p["repo"] == full and (p.get("head_sha") or "").startswith(m2.group(1))), None)
@@ -1601,6 +1618,43 @@ class Mock:
             "base": {"label": f"{full.split('/')[0]}:{p['base']}", "ref": p["base"], "sha": self.branch_sha(bare, p["base"]) or "", "repo": self.gh_repo_json(full)},
         }
 
+    def gh_issue_json(self, p):
+        """A PR as GitHub's issues API (and its search) shows it."""
+        full, me = p["repo"], self.world["github"]["user"]["login"]
+        return {
+            "url": f"{GH_API}/repos/{full}/issues/{p['number']}", "repository_url": f"{GH_API}/repos/{full}", "html_url": f"https://github.com/{full}/pull/{p['number']}",
+            "id": 2200000000 + p["number"], "number": p["number"], "title": p["title"], "user": self.gh_user(p["author"]), "labels": [],
+            "state": p["state"], "locked": False, "assignee": None, "comments": p.get("comments", 0), "created_at": github_time(parse(p["created"])),
+            "updated_at": github_time(parse(p["updated"])), "closed_at": github_time(parse(p["closed"])) if p.get("closed") else None,
+            "author_association": "OWNER" if p["author"] == me else "CONTRIBUTOR", "draft": bool(p.get("draft")), "body": p.get("body") or "",
+            "pull_request": {"url": f"{GH_API}/repos/{full}/pulls/{p['number']}", "html_url": f"https://github.com/{full}/pull/{p['number']}",
+                             "merged_at": github_time(parse(p["closed"])) if p.get("merged") and p.get("closed") else None},
+        }
+
+    def gh_comments(self, pr):
+        """The PR's `comments` issue comments, oldest first like the real API (see `thread`)."""
+        full, me = pr["repo"], self.world["github"]["user"]["login"]
+        out = []
+        for n, (who, text, at) in enumerate(self.thread(pr, pr.get("comments", 0), [pr["author"], *(pr.get("requested_reviewers") or [])]), 1):
+            cid = 1900000000 + pr["number"] * 1000 + n
+            out.append({"id": cid, "node_id": f"IC_kwDO{cid}", "url": f"{GH_API}/repos/{full}/issues/comments/{cid}",
+                        "html_url": f"https://github.com/{full}/pull/{pr['number']}#issuecomment-{cid}", "issue_url": f"{GH_API}/repos/{full}/issues/{pr['number']}",
+                        "user": self.gh_user(who), "body": text, "created_at": github_time(at), "updated_at": github_time(at),
+                        "author_association": "OWNER" if who == me else "CONTRIBUTOR"})
+        return out
+
+    @staticmethod
+    def gh_page(values, query, url):
+        """One page of a GitHub list (`per_page` up to 100, `page`), with its `Link` header."""
+        try:
+            per_page, page = max(1, min(int((query.get("per_page") or ["30"])[0]), 100)), max(1, int((query.get("page") or ["1"])[0]))
+        except ValueError:
+            raise gh_error(422, "Validation Failed")
+        last = max(1, -(-len(values) // per_page))
+        rels = [("next", page + 1)] * (page < last) + [("last", last)] * (page < last) + [("first", 1)] * (page > 1) + [("prev", page - 1)] * (page > 1)
+        link = ", ".join(f'<{url}?per_page={per_page}&page={n}>; rel="{rel}"' for rel, n in rels)
+        return 200, values[(page - 1) * per_page:page * per_page], {"Link": link} if link else {}
+
     def gh_review_json(self, pr, r, n):
         return {"id": 3000000 + n, "user": self.gh_user(r["user"]), "body": r.get("body", ""), "state": r["state"],
                 "submitted_at": github_time(parse(r.get("at") or pr["updated"])), "commit_id": self.gh_head_sha(pr)}
@@ -1638,19 +1692,7 @@ class Mock:
 
         hits = [p for p in prs if all(keep(p, term) for term in terms)]
         hits.sort(key=lambda p: parse(p["updated"]), reverse=True)
-        items = []
-        for p in hits[:max(1, min(per_page, 100))]:
-            full = p["repo"]
-            items.append({
-                "url": f"{GH_API}/repos/{full}/issues/{p['number']}", "repository_url": f"{GH_API}/repos/{full}", "html_url": f"https://github.com/{full}/pull/{p['number']}",
-                "id": 2200000000 + p["number"], "number": p["number"], "title": p["title"], "user": self.gh_user(p["author"]), "labels": [],
-                "state": p["state"], "locked": False, "assignee": None, "comments": p.get("comments", 0), "created_at": github_time(parse(p["created"])),
-                "updated_at": github_time(parse(p["updated"])), "closed_at": github_time(parse(p["closed"])) if p.get("closed") else None,
-                "author_association": "OWNER" if p["author"] == me else "CONTRIBUTOR", "draft": bool(p.get("draft")), "body": p.get("body") or "",
-                "pull_request": {"url": f"{GH_API}/repos/{full}/pulls/{p['number']}", "html_url": f"https://github.com/{full}/pull/{p['number']}",
-                                 "merged_at": github_time(parse(p["closed"])) if p.get("merged") and p.get("closed") else None},
-                "score": 1.0,
-            })
+        items = [{**self.gh_issue_json(p), "score": 1.0} for p in hits[:max(1, min(per_page, 100))]]
         return {"total_count": len(hits), "incomplete_results": False, "items": items}
 
     def gh_merge(self, full, pr, body):
@@ -1754,7 +1796,8 @@ class Mock:
             pr["updated"] = at
         elif kind == "pr_comments":
             pr = self.state["prs"][f"{op['repo']}#{op['id']}"]
-            pr["comment_count"] += op.get("add", 1)
+            pr.setdefault("added", []).extend([who, text, at] for who, text in op["said"])
+            pr["comment_count"] += len(op["said"])
             pr["updated"] = at
         elif kind == "pr_status":
             pr = self.state["prs"][f"{op['repo']}#{op['id']}"]

@@ -276,7 +276,9 @@ impl Hub {
                 }
             }))
             .on_action(cx.listener(|this, _: &NextFilter, _, cx| {
-                this.pr_filter = this.pr_filter.next();
+                let tab = this.pr_tab;
+                let narrowing = this.pr_filters.of_mut(tab);
+                narrowing.filter = narrowing.filter.next(tab);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| this.toggle_preview(cx)))
@@ -304,10 +306,7 @@ impl Hub {
         match self.page_id() {
             "ticket" => self.refresh_open_ticket_now(cx),
             "tickets" if self.jira.is_some() => self.load_issues(cx),
-            "pulls" => {
-                self.load_pr_overview(cx);
-                self.load_prs(cx);
-            }
+            "pulls" => self.refresh_prs(cx),
             "projects" | "project" => self.rescan(cx),
             "agents" => self.refresh_agents(cx),
             "home" => {
@@ -365,8 +364,8 @@ impl Hub {
             self.clear_search(&input, window, cx);
         } else if self.view == View::Projects && self.project_filter != ProjectFilter::All {
             self.set_project_filter(ProjectFilter::All, cx);
-        } else if self.view == View::PullRequests && self.pr_filter != PrFilter::All {
-            self.pr_filter = PrFilter::All;
+        } else if self.view == View::PullRequests && self.pr_filters.of(self.pr_tab).filter != PrFilter::All {
+            self.pr_filters.of_mut(self.pr_tab).filter = PrFilter::All;
         } else if self.view == View::Agents && self.agents_page.filter != AgentFilter::All {
             self.agents_page.filter = AgentFilter::All;
         }

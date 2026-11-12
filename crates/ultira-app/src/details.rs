@@ -6,7 +6,7 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_agents::State;
-use ultira_forge::{PrState, PullRequest, RepoRef, same_repo};
+use ultira_forge::{PrState, PullRequest, Queue, RepoRef, same_repo};
 use ultira_git::{NewWorktreeReason, Plan, RepoStatus, Switching};
 
 use crate::hub::{BranchTab, Hub};
@@ -79,7 +79,7 @@ impl Hub {
             .when(prs.is_empty(), |el| el.child(div().px_5().pb_4().child(ui::faint(if looking { "Looking for pull requests…" } else { "None linked yet" }))))
             .children(prs.iter().enumerate().map(|(i, pr)| {
                 let target = pr.identity();
-                compact_pr(i, pr, &me).on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
+                compact_pr(i, pr, self.review_of(pr), &me).on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
             }));
 
         let agents = self.render_agents_panel("ticket-agent", self.agents_for_ticket(&s.key), true, cx);
@@ -389,9 +389,10 @@ pub(crate) fn pr_icon(state: PrState) -> IconName {
     }
 }
 
-/// A PR on the ticket page; the caller decides what a click does.
-fn compact_pr(index: usize, pr: &PullRequest, me: &[String]) -> Stateful<Div> {
-    let (standing, hex) = crate::pulls::standing_pill(pr.standing());
+/// A PR on the ticket page (`review`: where it stands for you when it asks for your review); the
+/// caller decides what a click does.
+fn compact_pr(index: usize, pr: &PullRequest, review: Option<Queue>, me: &[String]) -> Stateful<Div> {
+    let (badge, hex) = crate::pulls::badge(pr, review);
     side_row(("side-pr", index))
         .items_start()
         .py_3()
@@ -410,7 +411,7 @@ fn compact_pr(index: usize, pr: &PullRequest, me: &[String]) -> Stateful<Div> {
                     .text_size(px(13.))
                     .text_color(c(TEXT_FAINT)),
                 )
-                .child(crate::pulls::pr_facts(pr, me, false).flex_wrap()),
+                .child(crate::pulls::pr_facts(pr, me, review, false).flex_wrap()),
         )
-        .child(ui::pill(standing, hex))
+        .child(ui::pill(badge, hex))
 }

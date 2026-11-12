@@ -151,7 +151,9 @@ impl Build {
 }
 
 impl PullRequest {
-    /// Takes reviewers, tasks, build and comments from an earlier fetch of the same PR.
+    /// Takes reviewers, tasks, build and comments from an earlier fetch of the same PR. A comment
+    /// count the list itself has is the freshest there is, so it stays: a new comment doesn't
+    /// always move the PR's update time.
     pub fn reuse_details(&mut self, earlier: &PullRequest) {
         self.reviewers = earlier.reviewers.clone();
         self.tasks = earlier.tasks;
@@ -159,7 +161,7 @@ impl PullRequest {
         self.checks = earlier.checks.clone();
         self.open_tasks = earlier.open_tasks.clone();
         self.head = self.head.take().or_else(|| earlier.head.clone());
-        self.comments = earlier.comments.or(self.comments);
+        self.comments = self.comments.or(earlier.comments);
         self.details = earlier.details;
     }
 
@@ -765,6 +767,20 @@ mod tests {
         let mut fresh = Found::default();
         fresh.keep_failed_from(&previous);
         assert!(fresh.pull_requests.is_empty() && !fresh.carried);
+    }
+
+    #[test]
+    fn reused_details_keep_a_fresher_comment_count() {
+        let mut earlier = pr("https://x/1", PrState::Open, "2026-11-10");
+        earlier.details = true;
+        earlier.comments = Some(3);
+        let mut now = pr("https://x/1", PrState::Open, "2026-11-10");
+        now.comments = Some(5);
+        now.reuse_details(&earlier);
+        assert_eq!((now.comments, now.details), (Some(5), true), "the list counted two new comments");
+        now.comments = None;
+        now.reuse_details(&earlier);
+        assert_eq!(now.comments, Some(3), "a list without a count (GitHub's search) keeps the last one");
     }
 
     #[test]
