@@ -34,6 +34,8 @@ pub(crate) struct Confirm {
     button: SharedString,
     /// `None` while something it names is still being looked up: nothing to confirm yet.
     run: Option<Run>,
+    /// Why `run` won't come after all (the lookup failed).
+    blocked: Option<SharedString>,
     /// The other way to go ("Merge without them"), next to Cancel.
     alternative: Option<(SharedString, Run)>,
     /// It took focus, so Enter reaches it.
@@ -54,6 +56,7 @@ impl Confirm {
             warning: None,
             button: button.into(),
             run: None,
+            blocked: None,
             alternative: None,
             focused: false,
         }
@@ -93,6 +96,11 @@ impl Confirm {
 
     pub(crate) fn set_run(&mut self, run: impl FnOnce(&mut Hub, &mut Context<Hub>) + 'static) {
         self.run = Some(Box::new(run));
+    }
+
+    /// There will be nothing to confirm: the button says why instead of "Still looking it up".
+    pub(crate) fn block(&mut self, why: impl Into<SharedString>) {
+        self.blocked = Some(why.into());
     }
 
     pub(crate) fn alternative(mut self, label: impl Into<SharedString>, run: impl FnOnce(&mut Hub, &mut Context<Hub>) + 'static) -> Self {
@@ -155,7 +163,7 @@ impl Hub {
         let confirm = ui::accent_button("confirm-yes", None, open.button.clone())
             .child(ui::kbd("⏎").text_color(c(on_accent)).border_color(theme::tint(on_accent, 0.4)))
             .when(!ready, |el| el.opacity(0.5).cursor_default())
-            .tooltip_key(if ready { "Confirm" } else { "Still looking it up" }, "⏎")
+            .tooltip_key(if ready { "Confirm".into() } else { open.blocked.clone().unwrap_or_else(|| "Still looking it up".into()) }, "⏎")
             .on_click(cx.listener(|this, _, _, cx| this.confirm_now(cx)));
         Some(
             div()
@@ -228,7 +236,8 @@ impl Hub {
                                             .text_size(px(14.))
                                             .text_color(c(AMBER))
                                             .child(gpui_kit::component::Icon::new(IconName::TriangleAlert).mt(px(2.)).flex_shrink_0())
-                                            .child(text),
+                                            // Wraps: it names a branch, which can be long.
+                                            .child(div().flex_1().min_w_0().child(text)),
                                     )
                                 }),
                         )

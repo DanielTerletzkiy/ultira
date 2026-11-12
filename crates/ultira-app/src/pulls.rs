@@ -737,10 +737,8 @@ impl Hub {
         let from = pr.source_branch.clone().unwrap_or_else(|| "its branch".into());
         let head = pr.head.as_deref().map(|h| h.chars().take(7).collect::<String>()).unwrap_or_else(|| "unknown".into());
         let unpushed = self.unpushed_for(pr);
-        let button = match &unpushed {
-            Some((_, branch, _)) => format!("Push {branch} first"),
-            None => format!("Merge #{}", pr.number),
-        };
+        // The warning names the branch: a long name in the button would push it out of the modal.
+        let button = if unpushed.is_some() { "Push first".to_string() } else { format!("Merge #{}", pr.number) };
         let mut ask = Confirm::new(about.clone(), IconName::GitMerge, theme::VIOLET, format!("Merge #{} into {into}?", pr.number), format!("{} · {}", pr.title, pr.repo), button)
             .fact("Branches", format!("{from} → {into}"))
             .fact("Strategy", "looking it up…")
@@ -771,16 +769,19 @@ impl Hub {
                         ask.set_run(merge);
                     }
                 }
-                Err(err) => ask.set_fact("Strategy", format!("unknown, so Ultira won't merge it: {err}")),
+                Err(err) => {
+                    ask.set_fact("Strategy", format!("unknown, so Ultira won't merge it: {err}"));
+                    ask.block("Without the strategy there is nothing to confirm: close this and merge again to retry");
+                }
             }
             cx.notify();
         });
     }
 
     /// Commits on your local copy of the PR's branch that were never pushed, as (project folder,
-    /// branch, count).
+    /// branch, count). A fork's branch isn't on origin: a local branch of that name is another one.
     fn unpushed_for(&self, pr: &PullRequest) -> Option<(PathBuf, String, u32)> {
-        let branch = pr.source_branch.as_deref()?;
+        let branch = pr.source_branch.as_deref().filter(|_| !pr.from_fork)?;
         (0..self.projects.len())
             .filter(|&i| self.pr_in_project(pr, i))
             .map(|i| (self.projects[i].path.clone(), branch.to_string(), self.to_push(i, branch)))

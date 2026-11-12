@@ -210,7 +210,8 @@ impl Hub {
                     None => (place, tip),
                 }
             }
-            Plan::NewWorktree(reason @ NewWorktreeReason::LocalChanges) => (
+            // On a detached HEAD there is no branch for a stash to wait on: only a new worktree.
+            Plan::NewWorktree(reason @ NewWorktreeReason::LocalChanges) if status.branch.is_some() => (
                 format!("asks first: {} on {current}", ui::count(status.dirty_files, "changed file")),
                 format!("{}\nAsks whether to stash them and switch, or open {branch} in a new worktree{in_ide}", self.worktree_reason(project, reason)),
             ),

@@ -99,7 +99,8 @@ impl Hub {
             }
         };
         let ask = match reason {
-            NewWorktreeReason::LocalChanges => {
+            // A stash waits on the branch it was made on; a detached HEAD has none to come back to.
+            NewWorktreeReason::LocalChanges if p.branch().is_some() => {
                 let files = ui::count(status.dirty_files, "changed file");
                 Confirm::new(about, IconName::TriangleAlert, AMBER, format!("Switch {name} to {branch}?"), format!("{files} on {current}, not committed"), "New worktree")
                     .note(format!("Stash and switch puts them aside on {current}: switch back to {current} and Ultira offers to bring them back. {worktree_note}"))
@@ -195,12 +196,13 @@ impl Hub {
         );
     }
 
-    /// Puts changes [`ultira_git::stash_and_switch`] stashed on `branch` back into the main checkout.
+    /// Puts changes [`ultira_git::stash_and_switch`] stashed on `branch` back into the main
+    /// checkout, if it's still on `branch` (the toast may be clicked after another switch).
     fn restore_stash(&mut self, repo: PathBuf, branch: String, stash: String, cx: &mut Context<Self>) {
-        let catalog = self.catalog.clone();
+        let (catalog, on) = (self.catalog.clone(), branch.clone());
         self.background(
             cx,
-            move || (ultira_git::restore_stash(&repo, &stash), scan::project(&catalog, &repo)),
+            move || (ultira_git::restore_stash(&repo, &stash, &on), scan::project(&catalog, &repo)),
             move |this, (result, refreshed), cx| {
                 this.put_project(refreshed);
                 this.apply_filter(cx);

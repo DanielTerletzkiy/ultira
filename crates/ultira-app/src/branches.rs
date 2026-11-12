@@ -99,8 +99,10 @@ impl Hub {
                     })
                     // A worktree's branch can't be switched to; its IDE button opens the worktree.
                     .when(!current && status.worktree_for(branch).is_none(), |el| {
-                        // Only a new worktree will do: an agent works in the main checkout, or git is in the middle of something.
+                        // Only a new worktree will do: an agent works in the main checkout, git is in the middle of
+                        // something, or changes on a detached HEAD have no branch to be stashed on.
                         let switchable = match status.checkout_plan(branch, self.switching(index)) {
+                            Plan::NewWorktree(NewWorktreeReason::LocalChanges) if status.branch.is_none() => false,
                             Plan::NewWorktree(NewWorktreeReason::LocalChanges | NewWorktreeReason::UntrackedFiles(_)) => self.switching(index) != Switching::Never,
                             Plan::NewWorktree(_) => false,
                             _ => true,

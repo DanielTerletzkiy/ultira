@@ -34,9 +34,9 @@ pub struct Worktree {
 pub struct BranchInfo {
     /// Its own commits are all in the default branch (local or `origin`'s): its work landed.
     pub merged: bool,
-    /// No commits of its own: it points at a commit of the default branch's own line, and nothing
-    /// was ever committed on it here, like a branch just created for a ticket or an agent. Git
-    /// counts it as merged too, but there was no work to land.
+    /// No commits of its own: it points at a commit of the default branch's own line, nothing was
+    /// ever committed on it here and origin's copy has nothing more, like a branch just created
+    /// for a ticket or an agent. Git counts it as merged too, but there was no work to land.
     pub empty: bool,
     /// It tracked a remote branch that no longer exists (typically deleted on PR merge).
     pub upstream_gone: bool,
@@ -335,8 +335,12 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         let mut parts = line.split('\t');
         let Some(name) = parts.next().filter(|n| !n.is_empty()) else { continue };
         let track = parts.next().unwrap_or_default();
+        let (last_commit, upstream) = (parts.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0), parts.next().unwrap_or_default().trim());
         let count = |word: &str| track.split_once(word).and_then(|(_, rest)| rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0);
-        let base = in_base.get(name).filter(|_| status.default_branch.as_deref() != Some(name));
+        // Origin's copy has commits this one lacks (made elsewhere): its work isn't all here, so
+        // it's neither empty nor known to be merged.
+        let behind_origin = count("behind") > 0 && upstream == format!("refs/remotes/origin/{name}");
+        let base = in_base.get(name).filter(|_| status.default_branch.as_deref() != Some(name) && !behind_origin);
         let empty = base.is_some_and(|base| !committed_on(common.as_deref(), name) && on_first_parent_line(repo, base, name));
         let mut info = BranchInfo {
             merged: base.is_some() && !empty,
@@ -344,8 +348,8 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
             upstream_gone: track.contains("gone"),
             ahead: count("ahead"),
             behind: count("behind"),
-            last_commit: parts.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0),
-            has_upstream: parts.next().is_some_and(|u| !u.trim().is_empty()),
+            last_commit,
+            has_upstream: !upstream.is_empty(),
             local_only: false,
         };
         // Not merged into the local default isn't enough: a new branch starts at `origin/main`
@@ -663,13 +667,17 @@ pub fn stash_and_switch(repo: &Path, branch: &str) -> Result<Opened> {
         return Ok(Opened { checkout: Checkout::AlreadyThere(wt.path.clone()), created: None });
     }
     let created = (!status.branches.iter().any(|b| b == branch)).then(|| fresh_base(repo, &status));
+    let newest = || git(repo, &["rev-parse", "--verify", "--quiet", "refs/stash"]).ok().map(|sha| sha.trim().to_string());
+    let before = newest();
     git(repo, &["stash", "push", "--quiet", "--include-untracked", "--message", LEFT_HERE])?;
-    let stash = git(repo, &["rev-parse", "refs/stash"])?.trim().to_string();
+    // Nothing was left to put aside (committed since you were asked): any stash there is yours.
+    let stash = newest().filter(|now| before.as_ref() != Some(now));
     match switch(repo, branch, created.as_ref().map(|b| b.name.as_str())) {
         Ok(true) => Ok(Opened { checkout: Checkout::Switched(repo.to_path_buf()), created }),
         refused => {
-            restore_stash(repo, &stash).context("the switch failed, and your changes are still stashed")?;
             let why = refused.err().unwrap_or_else(|| anyhow::anyhow!("ignored files the branch tracks are in the way"));
+            let Some(stash) = stash else { return Err(why) };
+            restore_stash(repo, &stash, from).context("the switch failed, and your changes are still stashed")?;
             Err(why.context("your changes are back where they were"))
         }
     }
@@ -683,8 +691,13 @@ pub fn left_stash(repo: &Path, branch: &str) -> Option<String> {
 }
 
 /// Puts the changes of `stash` (a stash commit) back into the main checkout, staged ones staged,
-/// and drops it. Git refuses rather than overwrite changes made meanwhile; the stash stays then.
-pub fn restore_stash(repo: &Path, stash: &str) -> Result<()> {
+/// and drops it: only while it's on `branch`, where they were left, never on a branch switched to
+/// since. Git refuses rather than overwrite changes made meanwhile; the stash stays then.
+pub fn restore_stash(repo: &Path, stash: &str, branch: &str) -> Result<()> {
+    let on = head_branch(repo);
+    if on.as_deref() != Some(branch) {
+        bail!("the checkout is on {} now, not {branch}", on.as_deref().unwrap_or("a detached HEAD"));
+    }
     if let Err(err) = git_env(repo, &["stash", "apply", "--quiet", "--index", stash], &[("LC_ALL", "C")]) {
         // Only when nothing was applied: what's staged no longer applies, the changes still do.
         if !err.to_string().contains("Try without --index") {
@@ -854,12 +867,16 @@ pub fn unpushed(repo: &Path, branch: &str) -> Option<usize> {
     out.trim().parse().ok()
 }
 
-/// Commits on `branch` that `target` lacks: what a pull request into `target` would show.
-/// Compared with `origin`'s `target` when there is one, as the pull request will be.
+/// Commits on `branch` that `target` lacks: what a pull request into `target` would show, from
+/// this copy of the branch or origin's (committed on elsewhere). Compared with `origin`'s
+/// `target` when there is one, as the pull request will be.
 pub fn ahead_of(repo: &Path, branch: &str, target: &str) -> Result<u32> {
+    let exists = |name: &str| git(repo, &["rev-parse", "--verify", "--quiet", name]).is_ok();
     let remote = format!("refs/remotes/origin/{target}");
-    let base = if git(repo, &["rev-parse", "--verify", "--quiet", &remote]).is_ok() { remote } else { format!("refs/heads/{target}") };
-    let count = git(repo, &["rev-list", "--count", &format!("{base}..refs/heads/{branch}")])?;
+    let base = if exists(&remote) { remote } else { format!("refs/heads/{target}") };
+    let (local, pushed) = (format!("refs/heads/{branch}"), format!("refs/remotes/origin/{branch}"));
+    let tips = if exists(&pushed) { vec![local.as_str(), pushed.as_str()] } else { vec![local.as_str()] };
+    let count = git(repo, &[&["rev-list", "--count"], tips.as_slice(), &["--not", &base]].concat())?;
     Ok(count.trim().parse()?)
 }
 
@@ -1129,6 +1146,13 @@ mod tests {
         // Someone else's branch, merged on the server: no commits here, but it took work in.
         sh(&repo, &["push", "-q", "origin", "main"]);
         sh(&repo, &["branch", "--track", "PAY-5-review", "origin/main"]);
+        // Pushed empty, then committed on elsewhere (another machine, the web editor): this copy
+        // is behind, origin has the work.
+        sh(&repo, &["branch", "--no-track", "PAY-6-elsewhere", "main"]);
+        push(&repo, "PAY-6-elsewhere").unwrap();
+        let elsewhere = git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", "main^{tree}", "-p", "main", "-m", "PAY-6 work"]).unwrap();
+        sh(&repo, &["push", "-q", "origin", &format!("{}:refs/heads/PAY-6-elsewhere", elsewhere.trim())]);
+        sh(&repo, &["fetch", "-q", "origin"]);
         let st = status(&repo).unwrap();
         let info = |b: &str| (st.branch_info[b].merged, st.branch_info[b].empty);
         assert_eq!(info("PAY-1-new"), (false, true), "pushed, but nothing of its own");
@@ -1136,8 +1160,10 @@ mod tests {
         assert_eq!(info("PAY-3-fast-forwarded"), (true, false), "its commit was made here");
         assert_eq!(info("PAY-4-open"), (false, false));
         assert_eq!(info("PAY-5-review"), (false, true), "at main's tip");
+        assert_eq!(info("PAY-6-elsewhere"), (false, false), "its work is on origin, not in main");
         assert_eq!(ahead_of(&repo, "PAY-1-new", "main").unwrap(), 0);
         assert_eq!(ahead_of(&repo, "PAY-4-open", "main").unwrap(), 1);
+        assert_eq!(ahead_of(&repo, "PAY-6-elsewhere", "main").unwrap(), 1, "a pull request has origin's commits");
     }
 
     #[test]
@@ -1158,9 +1184,11 @@ mod tests {
         assert!(!status(&repo).unwrap().is_dirty(), "untracked files went into the stash too");
         assert_eq!(left_stash(&repo, "main"), None);
         let stash = left_stash(&repo, "SHOP-1").unwrap();
+        assert!(restore_stash(&repo, &stash, "SHOP-1").is_err(), "not onto main, where they don't belong");
+        assert_eq!(left_stash(&repo, "SHOP-1").as_deref(), Some(stash.as_str()));
 
         sh(&repo, &["switch", "-q", "SHOP-1"]);
-        restore_stash(&repo, &stash).unwrap();
+        restore_stash(&repo, &stash, "SHOP-1").unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "two");
         assert!(repo.join("notes.md").exists());
         assert_eq!(status(&repo).unwrap().tracked_changes, 1, "staged as before");
@@ -1186,6 +1214,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(repo.join(".gitignore")).unwrap(), ".env\nmore\n");
         assert_eq!(std::fs::read_to_string(repo.join(".env")).unwrap(), "SECRET=1", "the ignored file stays");
         assert_eq!(left_stash(&repo, "main"), None);
+    }
+
+    #[test]
+    fn a_refused_switch_with_nothing_to_stash_leaves_your_stashes_alone() {
+        let (_tmp, repo) = fixture();
+        std::fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "one").unwrap();
+        sh(&repo, &["add", ".gitignore", "a.txt"]);
+        commit(&repo, "ignore");
+        sh(&repo, &["switch", "-q", "-c", "with-env"]);
+        std::fs::write(repo.join(".env"), "tracked").unwrap();
+        sh(&repo, &["add", "-f", ".env"]);
+        commit(&repo, "tracks .env");
+        sh(&repo, &["switch", "-q", "main"]);
+        // A stash of your own, and nothing left to stash now (committed since Ultira asked).
+        std::fs::write(repo.join("a.txt"), "mine").unwrap();
+        sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "stash", "push", "-q", "-m", "mine"]);
+        std::fs::write(repo.join(".env"), "SECRET=1").unwrap();
+        assert!(stash_and_switch(&repo, "with-env").is_err());
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one", "your stash isn't applied");
+        assert_eq!(git(&repo, &["stash", "list", "--format=%gs"]).unwrap().trim(), "On main: mine");
     }
 
     #[test]
