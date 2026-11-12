@@ -206,12 +206,21 @@ impl Hub {
             [] => format!("Comment added to {key}"),
             names => format!("Comment added to {key}, mentioning {}", names.join(", ")),
         };
+        let draft = self.comment.read(cx).content();
         self.comment.update(cx, |input, cx| input.set_value("", window, cx));
+        // No change event for this: reset the @mention list, so an Esc here doesn't carry over.
+        self.close_people(cx);
         let k = key.clone();
-        self.background(cx, move || jira.add_comment_with_mentions(&k, &text, &mentions), move |this, result, cx| {
+        self.background_in(window, cx, move || jira.add_comment_with_mentions(&k, &text, &mentions), move |this, result, window, cx| {
             match result {
                 Ok(()) => this.toast(ToastKind::Done, done, None),
-                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't comment on {key}: {err:#}"), None),
+                Err(err) => {
+                    this.toast(ToastKind::Failed, format!("Couldn't comment on {key}: {err:#}"), None);
+                    // The comment comes back, mentions and all, unless you went on to another.
+                    if this.selected_issue.as_deref() == Some(key.as_str()) && this.comment.read(cx).value().is_empty() {
+                        this.comment.update(cx, |input, cx| input.set_value(draft, window, cx));
+                    }
+                }
             }
             this.select_issue(key, cx);
         });
@@ -518,7 +527,8 @@ impl Hub {
             .child(header)
             .child(
                 h_flex()
-                    .id("ticket-page")
+                    // Its own scroll position per ticket: one opened from a link starts at the top.
+                    .id(SharedString::from(format!("ticket-page-{key}")))
                     .flex_1()
                     .min_h_0()
                     .items_start()

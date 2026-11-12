@@ -262,7 +262,7 @@ impl Hub {
             cx.subscribe_in(&comment, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.comment_typed(cx),
                 InputEvent::Blur if this.people_picker.is_open() => this.close_people(cx),
-                // With the @mention list open, Enter picks the person.
+                // With the @mention list open, Enter goes to the list and never posts.
                 InputEvent::PressEnter { shift: false, .. } if this.pick_person(None, window, cx) => {}
                 InputEvent::PressEnter { shift: false, .. } => {
                     if let Some(key) = this.selected_issue.clone() {

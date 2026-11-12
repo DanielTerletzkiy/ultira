@@ -212,6 +212,24 @@ impl Hub {
         cx.notify();
     }
 
+    /// The highlighted result's title, to find it again once an answer from Jira changed the list.
+    pub(crate) fn palette_highlight(&self, cx: &App) -> Option<String> {
+        let palette = self.palette.as_ref()?;
+        self.palette_sections(&palette.input.read(cx).value()).into_iter().flat_map(|s| s.hits).nth(palette.cursor).map(|h| h.title)
+    }
+
+    /// Puts the highlight back on the result titled `title` (the first one if it's gone): results
+    /// arriving while you pick must not slide another one under the highlight, and Enter.
+    pub(crate) fn keep_palette_highlight(&mut self, title: Option<String>, cx: &mut Context<Self>) {
+        let Some(palette) = &self.palette else { return };
+        let mut hits = self.palette_sections(&palette.input.read(cx).value()).into_iter().flat_map(|s| s.hits);
+        let at = title.and_then(|title| hits.position(|h| h.title == title)).unwrap_or(0);
+        if let Some(palette) = self.palette.as_mut() {
+            palette.cursor = at;
+        }
+        self.palette_move(0, cx);
+    }
+
     /// Enter (or a click) on the highlighted result: go there. `secondary` (Cmd) opens it in the
     /// IDE where that means something, else does the same as Enter.
     fn pick(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {

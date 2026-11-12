@@ -3,7 +3,9 @@
 //! The pick becomes one token in the comment and is posted as a real mention, so Jira notifies
 //! them.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{IndentInline, InlineToken, MoveDown, MoveUp};
@@ -32,8 +34,11 @@ pub(crate) struct PeoplePicker {
     request: u32,
     loading: bool,
     error: Option<String>,
-    /// Where the `@` is whose list Esc closed: typing on after it doesn't bring the list back.
+    /// Where the `@` is whose list Esc (or Enter with no one to pick) closed: typing on after it
+    /// doesn't bring the list back.
     dismissed: Option<usize>,
+    /// Where the comment box was last drawn: the list sits above it, or below without room.
+    comment_box: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl PeoplePicker {
@@ -151,29 +156,48 @@ impl Hub {
     }
 
     /// Enter or Tab with the list open: puts the highlighted person (or `index`) in the comment.
-    /// Whether someone was picked, so Enter posts the comment otherwise.
+    /// The key is the list's while it shows, so Enter never posts a half-typed `@name`: with no
+    /// one to pick the list closes (still looking, it waits for Jira). Whether the list was open.
     pub(crate) fn pick_person(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let picker = &self.people_picker;
-        let Some(person) = picker.people.get(index.unwrap_or(picker.cursor)).filter(|_| picker.is_open()).cloned() else { return false };
-        let Some((range, _)) = self.typed_mention(cx) else { return false };
-        let token = InlineToken::new(person.account_id, format!("@{}", person.name));
-        self.comment.update(cx, |state, cx| {
-            if state.replace_range_with_token(range, token, window, cx).is_ok() {
-                state.insert(" ", window, cx);
+        if !picker.is_open() {
+            return false;
+        }
+        let person = picker.people.get(index.unwrap_or(picker.cursor)).cloned();
+        match (person, self.typed_mention(cx)) {
+            (Some(person), Some((range, _))) => {
+                let token = InlineToken::new(person.account_id, format!("@{}", person.name));
+                self.comment.update(cx, |state, cx| {
+                    if state.replace_range_with_token(range, token, window, cx).is_ok() {
+                        state.insert(" ", window, cx);
+                    }
+                    state.focus(window, cx);
+                });
+                self.close_people(cx);
             }
-            state.focus(window, cx);
-        });
-        self.close_people(cx);
+            (None, Some(_)) if self.people_picker.loading => {}
+            // No one matches, or the caret left the `@name`.
+            _ => self.dismiss_people(cx),
+        }
         true
     }
 
+    /// Closes the list and forgets an Esc: the next `@` (say, in the next comment) opens it.
     pub(crate) fn close_people(&mut self, cx: &mut Context<Self>) {
         let picker = &mut self.people_picker;
         picker.query = None;
         picker.people.clear();
         picker.loading = false;
+        picker.dismissed = None;
         picker.request += 1;
         cx.notify();
+    }
+
+    /// Closes the list for the `@name` being typed: typing on after its `@` doesn't bring it back.
+    fn dismiss_people(&mut self, cx: &mut Context<Self>) {
+        let at = self.typed_mention(cx).map(|(range, _)| range.start);
+        self.close_people(cx);
+        self.people_picker.dismissed = at;
     }
 
     fn people_move(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -191,12 +215,14 @@ impl Hub {
         (content.text().to_string(), mentions)
     }
 
-    /// The comment box with the list over it and its keys: ↑/↓ move, Tab picks (Enter is the
+    /// The comment box with the list next to it and its keys: ↑/↓ move, Tab picks (Enter is the
     /// box's own event), Esc closes the list before anything else.
     pub(crate) fn with_people_picker(&self, comment_box: Div, cx: &mut Context<Self>) -> Div {
         let open = self.people_picker.is_open();
+        let drawn = self.people_picker.comment_box.clone();
         comment_box
             .relative()
+            .child(canvas(move |bounds, _, _| drawn.set(bounds), |_, _, _, _| {}).absolute().inset_0())
             .when(open, |el| {
                 el.capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                     cx.stop_propagation();
@@ -208,15 +234,18 @@ impl Hub {
                 }))
                 .capture_action(cx.listener(|this, _: &crate::shortcuts::Dismiss, _, cx| {
                     cx.stop_propagation();
-                    this.people_picker.dismissed = this.typed_mention(cx).map(|(range, _)| range.start);
-                    this.close_people(cx);
+                    this.dismiss_people(cx);
                 }))
                 .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                     if this.pick_person(None, window, cx) {
                         cx.stop_propagation();
                     }
                 }))
-                .child(div().absolute().top_0().left_0().child(deferred(anchored().anchor(Anchor::BottomLeft).offset(point(px(0.), px(-6.))).child(self.render_people(cx))).with_priority(1)))
+                // Above the box; below it when the window has no room above, never over it.
+                .child(
+                    deferred(anchored().attach(self.people_picker.comment_box.get(), Anchor::TopLeft).anchor(Anchor::BottomLeft).offset(point(px(0.), px(-6.))).child(self.render_people(cx)))
+                        .with_priority(1),
+                )
             })
     }
 
