@@ -82,7 +82,9 @@ impl GitHub {
         if let Some(state) = pull_state(&v) {
             pr.state = state;
         }
-        if let Some(updated) = v["updated_at"].as_str() {
+        // An open PR keeps the search's update time (the issue's): light checks compare it with
+        // the next search's to reuse these details.
+        if let Some(updated) = v["updated_at"].as_str().filter(|_| !pr.state.is_open()) {
             pr.updated = updated.into();
         }
         pr.source_branch = v["head"]["ref"].as_str().map(str::to_string);

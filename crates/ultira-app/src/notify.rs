@@ -261,6 +261,12 @@ impl Hub {
     /// Refreshes assigned tickets and PRs, then notifies about differences to the last check.
     /// Light checks reuse PR details that can't have changed and skip the per-repo review scan.
     pub(crate) fn check_for_changes(&mut self, full: bool, cx: &mut Context<Self>) {
+        // Before the first scan finds the projects there are no Bitbucket Cloud workspaces to ask,
+        // and that empty answer would become the baseline: PRs leaving the lists meanwhile would
+        // go unnoticed.
+        if self.scanning && self.projects.is_empty() {
+            return;
+        }
         let jira = self.jira.clone();
         let forges = self.forges.clone();
         let repos = self.repos(None);
@@ -365,8 +371,10 @@ impl Hub {
                     let events = this.notified.take_new(watch::diff(&previous, &snapshot), snapshot.taken);
                     this.activity.add(events.iter().map(|e| entry(e, snapshot.taken)).collect());
                     this.note_departures(&events, gone, snapshot.taken);
-                    for pr in events.iter().filter_map(Event::pr) {
-                        this.refresh_pr(&pr.id, cx);
+                    // Once per PR, however many events it had.
+                    let changed: std::collections::BTreeSet<String> = events.iter().filter_map(Event::pr).map(|pr| pr.id.clone()).collect();
+                    for id in changed {
+                        this.refresh_pr(&id, cx);
                     }
                     if this.config.notifications {
                         this.notify_events(events, cx);

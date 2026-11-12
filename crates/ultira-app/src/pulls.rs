@@ -569,7 +569,7 @@ impl Hub {
                 self.clear_search(&search, window, cx);
             }
         }
-        self.closed_open |= self.closed.get(id).is_some();
+        self.show_departed(id, cx);
         self.pr_cursor = Some(id.to_string());
         self.preview_pr(id.to_string(), cx);
     }

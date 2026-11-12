@@ -65,6 +65,13 @@ impl Closed {
         self.prs.iter().find(|d| d.pr.identity() == id)
     }
 
+    /// Takes a fresher copy of a departed PR, without saving it.
+    fn update(&mut self, pr: PullRequest) {
+        if let Some(departed) = self.prs.iter_mut().find(|d| d.pr.identity() == pr.identity()) {
+            departed.pr = pr;
+        }
+    }
+
     /// Notes the PRs `events` say were merged, declined or taken off your queue, from their
     /// latest copies in `prs`, and forgets those `listed` again (a review re-requested).
     pub fn record(&mut self, events: &[Event], prs: &[PullRequest], listed: &BTreeSet<String>, now: DateTime<Utc>) {
@@ -131,6 +138,30 @@ impl Hub {
         self.closed.prs.iter().filter(|d| d.mine == mine && crate::pulls::pr_matches_text(&d.pr, query)).collect()
     }
 
+    /// Opens the "Recently closed" group on the departed PR `id`. One an earlier session saved
+    /// has no details (reviewers, builds): they are fetched for its preview.
+    pub(crate) fn show_departed(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(departed) = self.closed.get(id) else { return };
+        self.closed_open = true;
+        if departed.pr.details {
+            return;
+        }
+        let mut found = Found { pull_requests: vec![departed.pr.clone()], ..Found::default() };
+        let forges = self.forges.clone();
+        self.background(
+            cx,
+            move || {
+                forges.enrich(&mut found);
+                found.pull_requests.pop().filter(|pr| pr.details)
+            },
+            |this, pr, _| {
+                if let Some(pr) = pr {
+                    this.closed.update(pr);
+                }
+            },
+        );
+    }
+
     /// The "Recently closed" group under a PR list: collapsed to its heading unless opened, or
     /// while the search matches some of it.
     pub(crate) fn render_closed(&self, tab: PrTab, query: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -187,6 +218,7 @@ impl Hub {
                 )
                 .child(ui::pill(label, hex))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.show_departed(&id, cx);
                     this.pr_cursor = Some(id.clone());
                     this.preview_pr(id.clone(), cx);
                 }))
