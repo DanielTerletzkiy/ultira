@@ -708,7 +708,8 @@ def pull_requests(t):
 
 
 def github_pull_requests(t):
-    """GitHub PRs in sam-rivera/dotfiles (GitHub is not connected by default). said: like Bitbucket's."""
+    """GitHub PRs in sam-rivera/dotfiles (GitHub is not connected by default). said: like Bitbucket's;
+    review_said: (who, file, text) of comments on the diff."""
     return [
         {"repo": "sam-rivera/dotfiles", "number": 2, "title": "Add tmux config", "author": "sam-rivera", "state": "closed", "merged": True,
          "head": "tmux-config", "base": "main", "created": t(32, "20:00"), "updated": t(30, "21:10"), "draft": False, "comments": 0,
@@ -716,6 +717,7 @@ def github_pull_requests(t):
         {"repo": "sam-rivera/dotfiles", "number": 3, "title": "Switch prompt to starship", "author": "sam-rivera", "state": "open", "merged": False,
          "head": "starship-prompt", "base": "main", "created": t(6, "21:30"), "updated": t(6, "21:35"), "draft": True, "comments": 1,
          "said": [("sam-rivera", "Still missing: the git status segment and the kubectl context.")],
+         "review_said": [("alexkim-acme", "starship.toml", "Is `command_timeout = 500` enough? The git module stalls on big monorepos for me.")],
          "requested_reviewers": [], "reviews": [], "checks": [("shellcheck", "completed", "success")], "body": "Replaces the hand-written zsh prompt with starship."},
         {"repo": "sam-rivera/dotfiles", "number": 4, "title": "Bump actions/checkout from 4 to 5", "author": "dependabot[bot]", "state": "open", "merged": False,
          "head": "dependabot/github_actions/actions/checkout-5", "base": "main", "created": t(3, "05:12"), "updated": t(3, "05:12"), "draft": False,

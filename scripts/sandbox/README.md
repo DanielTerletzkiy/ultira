@@ -247,14 +247,20 @@ NAME` fires one now.
   `…/{repo}`, `…/pullrequests` (GET with BBQL `q`, repeated `state`, `sort`, `pagelen`/`page`, `next`
   links back to the mock; POST to create), `…/pullrequests/{id}`, `/tasks`, `/statuses`, `/comments`
   (a PR's `said` lines, then made-up ones up to its comment count, at fixed times before the world
-  was made; the timeline's own comments come at the time they're made; `sort=-created_on`), POST
-  `/approve` (as Sam, not on his own PRs) and `/merge` (a real merge, like the timeline's). `fields=`
-  partial responses (`a.b`, `+x`, `-y`) like the real API.
+  was made; the timeline's own comments come at the time they're made; `sort=-created_on`; POST
+  as Sam, `parent.id` for a reply in a thread), POST/DELETE `/approve` and `/request-changes` (as
+  Sam, not on his own PRs, one verdict at a time), POST `/decline`, PUT `…/pullrequests/{id}`
+  (title, description, draft, reviewers) and POST `/merge` (a real merge, like the timeline's).
+  `fields=` partial responses (`a.b`, `+x`, `-y`) like the real API.
 - **GitHub**: `user`, `search/issues` (`is:`, `author:`, `review-requested:`, `reviewed-by:`,
   `user:`/`org:`/`repo:`, `-qualifier`, quoted text), `repos/{o}/{r}`, `pulls` (GET/POST),
-  `pulls/{n}`, `pulls/{n}/reviews`, `issues/{n}`, `issues/{n}/comments` (oldest first, `per_page`
-  up to 100 and `page`, with a `Link` header; made like Bitbucket's), `commits/{sha}/check-runs`,
-  `rate_limit`.
+  `pulls/{n}` (GET, PATCH to close or reopen), `pulls/{n}/reviews` (GET; POST with an event as
+  Sam: no verdict on his own PRs, a body for REQUEST_CHANGES and COMMENT),
+  `pulls/{n}/reviews/{id}/dismissals`, `pulls/{n}/comments` (comments on the diff, `sort` and
+  `direction`; from a PR's `review_said`) and `…/comments/{id}/replies`, `issues/{n}`,
+  `issues/{n}/comments` (oldest first, `per_page` up to 100 and `page`, with a `Link` header; made
+  like Bitbucket's), `commits/{sha}/check-runs`, `rate_limit`, and `graphql` with the
+  `markPullRequestReadyForReview` mutation (errors in a 200, like GitHub).
 - **Auth**: any Basic or Bearer credentials, except the token `wrong` (401 with each service's real
   error body). **Rate limit**: Bitbucket only, 429 with `Retry-After: 60`.
 - `/__control/state`, `/events`, `/event?name=`, `/ratelimit?on=1|0|auto`, `/log?n=` (no auth).
@@ -281,8 +287,8 @@ using it (`sbx start` warns when it is more than 6 hours old).
 - Notifications never show on screen: read them with `sbx log NAME` (kind `notification`).
 - The mock remembers everything in `SBX/state.json`; `sbx stop` + `sbx start` resumes (fired
   events stay fired, the stalled agent stays gone). `sbx new --force` starts over.
-- Ticket edits other than status and comments (assignee, fields), Bitbucket PR decline, GitHub
-  approve/merge, Bitbucket Data Center and Jira's own UI (`/browse/…`) aren't modeled.
+- Ticket edits other than status and comments (assignee, fields), Bitbucket Data Center and Jira's
+  own UI (`/browse/…`) aren't modeled.
 - Don't move a sandbox folder: worktrees and configs contain absolute paths.
 - To look at a sandbox's repos by hand, use `HOME=SBX/home GIT_OPTIONAL_LOCKS=0 git …` (as Ultira
   does): a plain `git status` rewrites `.git/index`, and Ultira takes the index time as the

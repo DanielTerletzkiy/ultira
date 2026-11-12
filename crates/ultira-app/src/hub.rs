@@ -131,6 +131,8 @@ pub struct Hub {
     pub(crate) pr_preview: Option<String>,
     /// The preview pane's latest comments, per PR identity.
     pub(crate) pr_comments: HashMap<String, crate::pulls::Comments>,
+    /// Verdicts and comments on their way, and the composer under the preview.
+    pub(crate) review: crate::review::ReviewState,
     pub(crate) pr_sort: crate::pulls::PrSort,
     /// A dialog, the cheat sheet or a dropdown is open (adds `Modal` to the key context).
     pub(crate) modal_open: bool,
@@ -304,6 +306,7 @@ impl Hub {
             pr_cursor: None,
             pr_preview: None,
             pr_comments: HashMap::new(),
+            review: Default::default(),
             pr_sort: crate::pulls::PrSort::Updated,
             modal_open: false,
             dialog_was_open: false,

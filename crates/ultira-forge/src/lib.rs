@@ -9,6 +9,7 @@ pub mod dev_status;
 mod github;
 mod http;
 mod remote;
+mod review;
 
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ pub use bitbucket_server::BitbucketServer;
 pub use github::GitHub;
 pub use http::Rejected;
 pub use remote::{Provider, RepoRef};
+pub use review::ReasonNotPosted;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PrState {
@@ -120,6 +122,11 @@ pub struct Comment {
     pub text: String,
     /// ISO 8601.
     pub created: String,
+    /// The comment a reply goes under; `None` where the provider doesn't thread comments
+    /// (GitHub's conversation), so a reply quotes this one instead.
+    pub thread: Option<u64>,
+    /// The file a comment on the diff is about.
+    pub file: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -505,7 +512,7 @@ impl Forges {
     pub fn approve(&self, pr: &PullRequest) -> anyhow::Result<()> {
         match pr.provider {
             Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.approve(pr)),
-            Provider::BitbucketServer => Some(Err(anyhow::anyhow!("approving on Bitbucket Data Center isn't supported yet: approve it there"))),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.set_status(pr, "APPROVED")),
             Provider::GitHub => self.github.as_ref().map(|c| c.approve(pr)),
         }
         .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
@@ -723,7 +730,7 @@ mod tests {
         assert_eq!(found.pull_requests[0].target_branch.as_deref(), Some("main"), "details filled from the duplicate");
     }
 
-    fn pr(url: &str, state: PrState, updated: &str) -> PullRequest {
+    pub(crate) fn pr(url: &str, state: PrState, updated: &str) -> PullRequest {
         PullRequest {
             provider: Provider::GitHub,
             details: false,

@@ -51,34 +51,67 @@ pub(crate) fn sandboxed(url: &str) -> std::borrow::Cow<'_, str> {
     url.into()
 }
 
+fn headers<B>(request: ureq::RequestBuilder<B>, auth: &str) -> ureq::RequestBuilder<B> {
+    request.header("Authorization", auth).header("Accept", "application/json").header("User-Agent", "ultira")
+}
+
 pub fn get(agent: &ureq::Agent, url: &str, auth: &str) -> Result<Value> {
-    let response = agent
-        .get(sandboxed(url).as_ref())
-        .header("Authorization", auth)
-        .header("Accept", "application/json")
-        .header("User-Agent", "ultira")
-        .call()?;
-    read(response)
+    read(headers(agent.get(sandboxed(url).as_ref()), auth).call()?)
+}
+
+/// [`get`], plus the answer's `header`.
+pub fn get_with_header(agent: &ureq::Agent, url: &str, auth: &str, header: &str) -> Result<(Value, Option<String>)> {
+    let response = headers(agent.get(sandboxed(url).as_ref()), auth).call()?;
+    let value = response.headers().get(header).and_then(|v| v.to_str().ok()).map(str::to_string);
+    Ok((read(response)?, value))
 }
 
 pub fn post(agent: &ureq::Agent, url: &str, auth: &str, body: &Value) -> Result<Value> {
-    let response = agent
-        .post(sandboxed(url).as_ref())
-        .header("Authorization", auth)
-        .header("Accept", "application/json")
-        .header("User-Agent", "ultira")
-        .send_json(body)?;
-    read(response)
+    read(headers(agent.post(sandboxed(url).as_ref()), auth).send_json(body)?)
 }
 
 pub fn put(agent: &ureq::Agent, url: &str, auth: &str, body: &Value) -> Result<Value> {
-    let response = agent
-        .put(sandboxed(url).as_ref())
-        .header("Authorization", auth)
-        .header("Accept", "application/json")
-        .header("User-Agent", "ultira")
-        .send_json(body)?;
-    read(response)
+    read(headers(agent.put(sandboxed(url).as_ref()), auth).send_json(body)?)
+}
+
+/// One write to a provider, built apart from sending it so what each action asks for can be
+/// tested.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Call {
+    pub method: &'static str,
+    pub url: String,
+    /// `Null` sends no body.
+    pub body: Value,
+}
+
+impl Call {
+    pub fn post(url: String, body: Value) -> Self {
+        Call { method: "POST", url, body }
+    }
+
+    pub fn put(url: String, body: Value) -> Self {
+        Call { method: "PUT", url, body }
+    }
+
+    pub fn patch(url: String, body: Value) -> Self {
+        Call { method: "PATCH", url, body }
+    }
+
+    pub fn delete(url: String) -> Self {
+        Call { method: "DELETE", url, body: Value::Null }
+    }
+
+    pub fn send(&self, agent: &ureq::Agent, auth: &str) -> Result<Value> {
+        let url = sandboxed(&self.url);
+        let request = match self.method {
+            "DELETE" => return read(headers(agent.delete(url.as_ref()), auth).call()?),
+            "PUT" => agent.put(url.as_ref()),
+            "PATCH" => agent.patch(url.as_ref()),
+            _ => agent.post(url.as_ref()),
+        };
+        let request = headers(request, auth);
+        read(if self.body.is_null() { request.send_empty()? } else { request.send_json(&self.body)? })
+    }
 }
 
 /// Raw bytes (images), with optional auth. Fails on non-2xx.
@@ -101,8 +134,8 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     if !(200..300).contains(&code) {
         let detail = serde_json::from_str::<Value>(&text)
             .ok()
-            .and_then(|v| match (v["message"].as_str(), v["errors"][0]["message"].as_str()) {
-                // GitHub: "Validation Failed", and what failed.
+            .and_then(|v| match (v["message"].as_str(), v["errors"][0]["message"].as_str().or(v["errors"][0].as_str())) {
+                // GitHub: "Validation Failed", and what failed (an object or, for reviews, a sentence).
                 (Some(summary), Some(what)) => Some(format!("{summary}: {what}")),
                 _ => v["error"]["message"].as_str().or(v["message"].as_str()).or(v["errors"][0]["message"].as_str()).map(str::to_string),
             })

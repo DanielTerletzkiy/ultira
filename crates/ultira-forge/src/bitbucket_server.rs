@@ -1,10 +1,12 @@
 //! Bitbucket Data Center REST 1.0 with an HTTP access token (Bearer).
 
-use anyhow::Result;
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::http::{self, encode};
-use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
+use crate::http::{self, Call, encode};
+use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, ReasonNotPosted, RepoRef, Review, Reviewer, Tasks, parallel};
 
 pub struct BitbucketServer {
     /// `https://bitbucket.example.com`, without trailing slash.
@@ -12,6 +14,7 @@ pub struct BitbucketServer {
     host: String,
     auth: String,
     agent: ureq::Agent,
+    slug: OnceLock<String>,
 }
 
 impl BitbucketServer {
@@ -19,7 +22,7 @@ impl BitbucketServer {
         let base = base_url.trim().trim_end_matches('/');
         let base = if base.starts_with("http") { base.to_string() } else { format!("https://{base}") };
         let host = base.split("://").nth(1).unwrap_or_default().split(['/', ':']).next().unwrap_or_default().to_lowercase();
-        BitbucketServer { base, host, auth: format!("Bearer {}", token.trim()), agent: http::agent() }
+        BitbucketServer { base, host, auth: format!("Bearer {}", token.trim()), agent: http::agent(), slug: OnceLock::new() }
     }
 
     /// Host name, used to recognise this server's remotes.
@@ -114,6 +117,8 @@ impl BitbucketServer {
                 author: a["comment"]["author"]["displayName"].as_str().unwrap_or_default().into(),
                 text: a["comment"]["text"].as_str().unwrap_or_default().into(),
                 created: a["comment"]["createdDate"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|d| d.to_rfc3339()).unwrap_or_default(),
+                thread: a["comment"]["id"].as_u64(),
+                file: a["commentAnchor"]["path"].as_str().map(str::to_string),
             })
             .collect())
     }
@@ -166,6 +171,94 @@ impl BitbucketServer {
             }),
         }
     }
+}
+
+/// Review actions.
+impl BitbucketServer {
+    fn send(&self, call: Call) -> Result<Value> {
+        call.send(&self.agent, &self.auth)
+    }
+
+    /// Your user slug, which the participant endpoints are addressed by: Bitbucket names the
+    /// signed-in user of every answer in `X-AUSERNAME`, and the user search has that user's slug.
+    fn slug(&self) -> Result<String> {
+        if let Some(slug) = self.slug.get() {
+            return Ok(slug.clone());
+        }
+        let url = format!("{}/rest/api/latest/dashboard/pull-requests?limit=1", self.base);
+        let name = http::get_with_header(&self.agent, &url, &self.auth, "X-AUSERNAME")?.1.context("Bitbucket didn't say whose token this is")?;
+        let users = self.get(&format!("/rest/api/latest/users?filter={}&limit=100", encode(&name)))?;
+        let slug = user_slug(&users, &name).with_context(|| format!("Bitbucket has no user {name}"))?;
+        Ok(self.slug.get_or_init(|| slug).clone())
+    }
+
+    /// Sets your status on the PR: `APPROVED`, `NEEDS_WORK` or `UNAPPROVED` (neither).
+    pub fn set_status(&self, pr: &PullRequest, status: &str) -> Result<()> {
+        self.send(status_call(&self.base, pr, &self.slug()?, status)).map(drop)
+    }
+
+    /// Marks it as needing work, then says why in a comment.
+    pub fn request_changes(&self, pr: &PullRequest, why: &str) -> Result<()> {
+        self.set_status(pr, "NEEDS_WORK")?;
+        self.comment(pr, why, None).map_err(|err| ReasonNotPosted(format!("{err:#}")).into())
+    }
+
+    /// Comments on the PR, or under the comment `parent`.
+    pub fn comment(&self, pr: &PullRequest, text: &str, parent: Option<u64>) -> Result<()> {
+        self.send(comment_call(&self.base, pr, text, parent)).map(drop)
+    }
+
+    /// Declines it at the version read along with it.
+    pub fn decline(&self, pr: &PullRequest) -> Result<()> {
+        let now = self.get(&Self::pr_path(pr))?;
+        self.send(decline_call(&self.base, pr, now["version"].as_i64().unwrap_or(0))).map(drop)
+    }
+
+    /// Clears the draft flag (Data Center 8.18 and later). An update may reset what it leaves
+    /// out, so the title, description and reviewers go along as they are now.
+    pub fn mark_ready(&self, pr: &PullRequest) -> Result<()> {
+        let now = self.get(&Self::pr_path(pr))?;
+        if self.send(ready_call(&self.base, pr, &now))?["draft"].as_bool() == Some(true) {
+            anyhow::bail!("Bitbucket kept it a draft: mark it ready on Bitbucket");
+        }
+        Ok(())
+    }
+}
+
+fn status_call(base: &str, pr: &PullRequest, slug: &str, status: &str) -> Call {
+    Call::put(format!("{base}{}/participants/{}", BitbucketServer::pr_path(pr), encode(slug)), serde_json::json!({ "status": status }))
+}
+
+fn comment_call(base: &str, pr: &PullRequest, text: &str, parent: Option<u64>) -> Call {
+    let mut body = serde_json::json!({ "text": text });
+    if let Some(id) = parent {
+        body["parent"] = serde_json::json!({ "id": id });
+    }
+    Call::post(format!("{base}{}/comments", BitbucketServer::pr_path(pr)), body)
+}
+
+fn decline_call(base: &str, pr: &PullRequest, version: i64) -> Call {
+    Call::post(format!("{base}{}/decline?version={version}", BitbucketServer::pr_path(pr)), serde_json::json!({}))
+}
+
+/// The update that takes the PR out of draft, from the PR as it is `now`.
+fn ready_call(base: &str, pr: &PullRequest, now: &Value) -> Call {
+    let mut body = serde_json::json!({ "version": now["version"], "draft": false });
+    for field in ["title", "description"] {
+        if !now[field].is_null() {
+            body[field] = now[field].clone();
+        }
+    }
+    if let Some(reviewers) = now["reviewers"].as_array() {
+        body["reviewers"] = reviewers.iter().filter_map(|r| Some(serde_json::json!({ "user": { "name": r["user"]["name"].as_str()? } }))).collect();
+    }
+    Call::put(format!("{base}{}", BitbucketServer::pr_path(pr)), body)
+}
+
+/// The slug of the user called `name` in an answer of the user search.
+fn user_slug(users: &Value, name: &str) -> Option<String> {
+    let user = users["values"].as_array()?.iter().find(|u| u["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+    user["slug"].as_str().map(str::to_string)
 }
 
 fn parse_page(page: &Value) -> Vec<PullRequest> {
@@ -244,5 +337,36 @@ mod tests {
         assert_eq!(pr.reviewers[0].review, Review::ChangesRequested);
         assert!(pr.updated.starts_with("2025-11-09"));
         assert_eq!(BitbucketServer::new("bitbucket.check24.de/", "t").host(), "bitbucket.check24.de");
+    }
+
+    #[test]
+    fn builds_review_calls() {
+        let page = serde_json::json!({ "values": [{
+            "id": 42, "title": "FFMTHV-542 new tariff", "state": "OPEN",
+            "toRef": { "displayId": "integration", "repository": { "slug": "hhv-core", "project": { "key": "VVTHV" } } },
+            "links": { "self": [{ "href": "https://bitbucket.example.com/projects/VVTHV/repos/hhv-core/pull-requests/42" }] }
+        }]});
+        let pr = &parse_page(&page)[0];
+        let (base, api) = ("https://bitbucket.example.com", "https://bitbucket.example.com/rest/api/latest/projects/VVTHV/repos/hhv-core/pull-requests/42");
+        assert_eq!(status_call(base, pr, "daniel.t", "NEEDS_WORK"), Call::put(format!("{api}/participants/daniel.t"), serde_json::json!({ "status": "NEEDS_WORK" })));
+        assert_eq!(status_call(base, pr, "jo@corp", "APPROVED").url, format!("{api}/participants/jo%40corp"));
+        assert_eq!(comment_call(base, pr, "Why?", None), Call::post(format!("{api}/comments"), serde_json::json!({ "text": "Why?" })));
+        assert_eq!(comment_call(base, pr, "Done.", Some(7)).body, serde_json::json!({ "text": "Done.", "parent": { "id": 7 } }));
+        assert_eq!(decline_call(base, pr, 3).url, format!("{api}/decline?version=3"));
+        let now = serde_json::json!({ "version": 5, "title": "T", "description": "D", "draft": true, "reviewers": [{ "user": { "name": "kim", "slug": "kim" }, "status": "APPROVED" }] });
+        assert_eq!(
+            ready_call(base, pr, &now),
+            Call::put(api.to_string(), serde_json::json!({ "version": 5, "draft": false, "title": "T", "description": "D", "reviewers": [{ "user": { "name": "kim" } }] }))
+        );
+    }
+
+    #[test]
+    fn finds_your_slug_among_similar_users() {
+        let users = serde_json::json!({ "values": [
+            { "name": "daniel.terletzkiy2", "slug": "daniel.terletzkiy2" },
+            { "name": "Daniel.Terletzkiy", "slug": "daniel.terletzkiy" }
+        ]});
+        assert_eq!(user_slug(&users, "daniel.terletzkiy").as_deref(), Some("daniel.terletzkiy"));
+        assert_eq!(user_slug(&users, "someone"), None);
     }
 }
