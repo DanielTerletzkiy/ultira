@@ -176,14 +176,14 @@ pub enum PrSort {
     Priority,
 }
 
-/// Free-text match on title, repository, branches, author and `#number`.
+/// Free-text match on title, repository, branches and author, words in any order (see
+/// [`crate::matcher`]), or the number (`#87` only that).
 pub(crate) fn pr_matches_text(pr: &PullRequest, query: &str) -> bool {
-    query.is_empty()
-        || [Some(pr.title.as_str()), Some(pr.repo.as_str()), pr.source_branch.as_deref(), pr.target_branch.as_deref(), Some(pr.author.as_str())]
-            .into_iter()
-            .flatten()
-            .any(|t| t.to_lowercase().contains(query))
-        || query.trim_start_matches('#') == pr.number.to_string()
+    if let Some(number) = query.strip_prefix('#') {
+        return number == pr.number.to_string();
+    }
+    let fields: Vec<&str> = [Some(pr.title.as_str()), Some(pr.repo.as_str()), pr.source_branch.as_deref(), pr.target_branch.as_deref(), Some(pr.author.as_str())].into_iter().flatten().collect();
+    crate::matcher::score(query, &fields).is_some() || query == pr.number.to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1808,7 +1808,7 @@ pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], review: Option<Queue>, c
 
 #[cfg(test)]
 mod tests {
-    use super::{PrFilter, PrFilters, PrTab, badge, facts, review_note, standing_summary};
+    use super::{PrFilter, PrFilters, PrTab, badge, facts, pr_matches_text, review_note, standing_summary};
     use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Queue, Review, Reviewer, Standing, Tasks};
 
     fn pr() -> PullRequest {
@@ -1841,6 +1841,17 @@ mod tests {
 
     fn texts(pr: &PullRequest) -> Vec<String> {
         reviewed(pr, None)
+    }
+
+    #[test]
+    fn the_list_search_finds_half_remembered_words() {
+        let mut pr = pr();
+        pr.source_branch = Some("feature/SHOP-142-coupon-validation".into());
+        let finds = |q: &str| pr_matches_text(&pr, q);
+        assert!(finds("") && finds("coupons shop") && finds("validating coupon") && finds("alex web-shop"), "any order, any form, any field");
+        assert!(finds("cuopon"), "one typo in a longer word");
+        assert!(finds("#87") && finds("87") && !finds("#8"), "#87 is only the number");
+        assert!(!finds("payments"));
     }
 
     /// The facts as `review` (one of your review requests, where it stands for you) shows them.

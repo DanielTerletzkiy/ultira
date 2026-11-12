@@ -533,12 +533,7 @@ impl Hub {
             .iter()
             .enumerate()
             .filter(|(i, _)| self.project_filter.keeps(self, *i))
-            .filter(|(_, p)| {
-                q.is_empty()
-                    || p.name.to_lowercase().contains(&q)
-                    || p.path.to_string_lossy().to_lowercase().contains(&q)
-                    || p.status.as_ref().is_some_and(|s| s.branches.iter().any(|b| b.to_lowercase().contains(&q)))
-            })
+            .filter(|(_, p)| crate::projects::search_match(p, &q).is_some())
             .map(|(i, _)| i)
             .collect();
         let opens = |i: usize| self.config.open_counts.get(&self.projects[i].path.to_string_lossy().to_string()).copied().unwrap_or(0);

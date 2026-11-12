@@ -514,10 +514,7 @@ impl Hub {
         let ide = project.preferred.as_ref().map(|p| p.0.clone());
         let dirty = project.dirty_files();
         // Found by one of its branches rather than its name or path: say which.
-        let query = self.project_search.read(cx).value().trim().to_lowercase();
-        let by_branch = (!query.is_empty() && !project.name.to_lowercase().contains(&query) && !project.path.to_string_lossy().to_lowercase().contains(&query))
-            .then(|| project.status.as_ref()?.branches.iter().find(|b| b.to_lowercase().contains(&query)).cloned())
-            .flatten();
+        let by_branch = search_match(project, &self.project_search.read(cx).value()).flatten().map(str::to_string);
         let unpushed = project.unpushed_branches();
         let (ahead, behind) = project.status.as_ref().map_or((0, 0), |s| (s.ahead, s.behind));
         ui::table_row(("project", index), self.selected == Some(index))
@@ -893,6 +890,16 @@ fn standing(status: &RepoStatus) -> String {
 }
 
 /// The project table's title under a stat card's filter.
+/// How the project search finds `project`: by its name or path (`Some(None)`), else by the
+/// branch that fits best (`Some(Some(branch))`), words in any order (see [`crate::matcher`]).
+pub(crate) fn search_match<'a>(project: &'a scan::Project, query: &str) -> Option<Option<&'a str>> {
+    if crate::matcher::score(query, &[&project.name, &project.path.to_string_lossy()]).is_some() {
+        return Some(None);
+    }
+    let branches = project.status.iter().flat_map(|s| s.branches.iter().map(String::as_str));
+    branches.filter_map(|b| Some((crate::matcher::score(query, &[b])?, b))).min_by_key(|(score, _)| *score).map(|(_, b)| Some(b))
+}
+
 fn filter_title(filter: ProjectFilter) -> &'static str {
     match filter {
         ProjectFilter::All => "All projects",
@@ -1010,7 +1017,28 @@ fn ide_color(id: &str) -> Hsla {
 
 #[cfg(test)]
 mod tests {
-    use super::branch_name;
+    use super::{branch_name, search_match};
+
+    #[test]
+    fn the_project_search_says_which_branch_it_found() {
+        let status = ultira_git::RepoStatus { branches: vec!["main".into(), "PAY-311-retry-webhooks".into(), "PAY-300-refunds".into()], ..Default::default() };
+        let project = crate::scan::Project {
+            name: "payments-api".into(),
+            path: "/Users/sam/Projects/payments-api".into(),
+            status: Some(status),
+            languages: Vec::new(),
+            used_by: Vec::new(),
+            preferred: None,
+            ides: Vec::new(),
+            other_ides: Vec::new(),
+            last_used: None,
+            ide_uses: 0,
+            icon: None,
+        };
+        assert_eq!(search_match(&project, "api payments"), Some(None), "by name, words in any order");
+        assert_eq!(search_match(&project, "webhook retries"), Some(Some("PAY-311-retry-webhooks")));
+        assert_eq!(search_match(&project, "refunds webhooks"), None, "one branch has to have every word");
+    }
 
     #[test]
     fn branch_names_are_slugged_and_bounded() {

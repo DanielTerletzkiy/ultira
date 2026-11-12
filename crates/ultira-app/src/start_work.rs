@@ -103,10 +103,9 @@ impl Hub {
     /// Projects to offer for ticket `key`: those with a branch for it first, then those with
     /// branches of its Jira space, then by last use.
     pub(crate) fn ticket_projects(&self, key: &str, filter: &str) -> Vec<usize> {
-        let filter = filter.trim().to_lowercase();
         let mut list: Vec<usize> = (0..self.projects.len())
             .filter(|&i| self.projects[i].status.is_some())
-            .filter(|&i| filter.is_empty() || self.projects[i].name.to_lowercase().contains(&filter))
+            .filter(|&i| crate::matcher::score(filter, &[&self.projects[i].name]).is_some())
             .collect();
         list.sort_by_key(|&i| {
             let p = &self.projects[i];
