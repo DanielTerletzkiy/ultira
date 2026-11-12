@@ -131,7 +131,9 @@ pub struct Hub {
     pub(crate) issue: Option<Issue>,
     /// Jira's numeric ids of tickets loaded so far (the development panel needs them).
     pub(crate) issue_ids: HashMap<String, String>,
-    pub(crate) issue_loading: bool,
+    /// The ticket being loaded, until its answer comes: an earlier one answering late doesn't
+    /// end it.
+    pub(crate) issue_loading: Option<String>,
     pub(crate) transitions: Vec<Transition>,
     pub(crate) status_menu: crate::status_select::StatusMenu,
     /// The root view's focus: page shortcuts apply while it (not a text field) has focus.
@@ -325,7 +327,7 @@ impl Hub {
             selected_issue: None,
             issue: None,
             issue_ids: HashMap::new(),
-            issue_loading: false,
+            issue_loading: None,
             transitions: Vec::new(),
             status_menu: crate::status_select::StatusMenu::new(cx),
             focus: cx.focus_handle(),

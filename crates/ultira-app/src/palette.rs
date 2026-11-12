@@ -79,7 +79,7 @@ enum Target {
 }
 
 struct Hit {
-    score: Score,
+    rank: Rank,
     icon: IconName,
     hex: u32,
     title: String,
@@ -94,6 +94,19 @@ struct Section {
     /// How many match in all (only the first [`GROUP_ROWS`] are shown).
     total: usize,
     hits: Vec<Hit>,
+}
+
+/// How well a hit fits: one that matched only through a branch name ("feature/PAY-311-retry-
+/// webhooks", shorter than any title) after every one that matched its own text, then by score.
+type Rank = (bool, Score);
+
+fn own(score: Score) -> Rank {
+    (false, score)
+}
+
+/// The rank of `q` over an item's own text, else over its branch names.
+fn own_or_branch(q: &str, text: &[&str], branches: &[&str]) -> Option<Rank> {
+    score(q, text).map(own).or_else(|| Some((true, score(q, branches)?)))
 }
 
 /// The ticket key `query` names exactly ("shop-155" → "SHOP-155").
@@ -351,13 +364,13 @@ impl Hub {
             .filter(|(_, hits)| !hits.is_empty())
             .map(|(group, mut hits)| {
                 // Stable: equal scores keep each source's own order (recent, pinned first…).
-                hits.sort_by_key(|h| h.score);
+                hits.sort_by_key(|h| h.rank);
                 let total = hits.len();
                 hits.truncate(GROUP_ROWS);
                 Section { group, total, hits }
             })
             .collect();
-        sections.sort_by_key(|s| (s.hits[0].score, s.group));
+        sections.sort_by_key(|s| (s.hits[0].rank, s.group));
         sections
     }
 
@@ -385,7 +398,7 @@ impl Hub {
                     None => self.body_match(&i.key, q).map(|m| (m.score, Some(m.place)))?,
                 };
                 Some(Hit {
-                    score,
+                    rank: own(score),
                     icon: crate::tickets::type_icon(&i.issue_type),
                     hex: crate::tickets::type_hex(&i.issue_type),
                     title: format!("{} {}", i.key, i.summary),
@@ -402,7 +415,7 @@ impl Hub {
                 Some(Lookup::Running) | None if self.jira.is_some() => "Looking it up in Jira…",
                 _ => "Jira isn't connected",
             };
-            hits.push(Hit { score: (0, 0), icon: IconName::Ticket, hex: TEXT_MUTED, title: format!("Open {key}"), detail: detail.into(), keys: None, target: Target::Ticket(key) });
+            hits.push(Hit { rank: own((0, 0)), icon: IconName::Ticket, hex: TEXT_MUTED, title: format!("Open {key}"), detail: detail.into(), keys: None, target: Target::Ticket(key) });
         }
         hits
     }
@@ -418,13 +431,13 @@ impl Hub {
             .chain(self.known_prs())
             .filter(|pr| seen.insert(pr.identity()))
             .filter_map(|pr| {
-                let score = if !number.is_empty() && number == pr.number.to_string() {
-                    (0, 0)
+                let rank = if !number.is_empty() && number == pr.number.to_string() {
+                    own((0, 0))
                 } else {
-                    score(q, &[&pr.title, &pr.repo, pr.source_branch.as_deref().unwrap_or_default(), &pr.author])?
+                    own_or_branch(q, &[&pr.title, &pr.repo, &pr.author], &[pr.source_branch.as_deref().unwrap_or_default()])?
                 };
                 Some(Hit {
-                    score,
+                    rank,
                     icon: crate::details::pr_icon(pr.state),
                     hex: crate::details::pr_hex(pr.state),
                     title: format!("#{} {}", pr.number, pr.title),
@@ -444,7 +457,7 @@ impl Hub {
             .filter_map(|i| {
                 let p = &self.projects[i];
                 Some(Hit {
-                    score: score(q, &[&p.name])?,
+                    rank: own(score(q, &[&p.name])?),
                     icon: IconName::FolderGit2,
                     hex: BLUE,
                     title: p.name.clone(),
@@ -465,7 +478,7 @@ impl Hub {
                 let p = &self.projects[i];
                 p.status.iter().flat_map(|s| &s.branches).filter_map(move |b| {
                     Some(Hit {
-                        score: score(q, &[b])?,
+                        rank: (true, score(q, &[b])?),
                         icon: IconName::GitBranch,
                         hex: VIOLET,
                         title: b.clone(),
@@ -484,7 +497,7 @@ impl Hub {
             .filter_map(|a| {
                 let key = a.issue_key().unwrap_or_default();
                 Some(Hit {
-                    score: score(q, &[&a.title(), &key, a.branch.as_deref().unwrap_or_default()])?,
+                    rank: own_or_branch(q, &[&a.title(), &key], &[a.branch.as_deref().unwrap_or_default()])?,
                     icon: IconName::Bot,
                     hex: crate::agents::state_hex(a.state),
                     title: a.title(),
@@ -500,7 +513,7 @@ impl Hub {
         crate::shortcuts::palette_actions(self.page_id())
             .into_iter()
             .filter_map(|(label, keys, action)| {
-                Some(Hit { score: score(q, &[label])?, icon: IconName::Zap, hex: theme::AMBER, title: label.to_string(), detail: String::new(), keys: Some(keys), target: Target::Action(action) })
+                Some(Hit { rank: own(score(q, &[label])?), icon: IconName::Zap, hex: theme::AMBER, title: label.to_string(), detail: String::new(), keys: Some(keys), target: Target::Action(action) })
             })
             .collect()
     }
@@ -676,7 +689,17 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::exact_key;
+    use super::{exact_key, own_or_branch};
+
+    #[test]
+    fn a_ticket_that_matches_its_own_text_beats_a_branch_name() {
+        let q = "webhooks retrying";
+        let ticket = own_or_branch(q, &["PAY-311", "Retry failed webhook deliveries with exponential backoff"], &[]).unwrap();
+        let pr = own_or_branch(q, &["Webhook delivery backoff", "acme/payments-api", "sam"], &["feature/PAY-311-retry-webhooks"]).unwrap();
+        assert!(pr.0 && ticket < pr, "{ticket:?} {pr:?}");
+        assert!(ticket.1 > pr.1, "the branch name alone scores better: it's shorter");
+        assert_eq!(own_or_branch("payments", &["Webhook delivery backoff", "acme/payments-api"], &["feature/PAY-311-retry-webhooks"]).map(|r| r.0), Some(false));
+    }
 
     #[test]
     fn only_a_whole_key_is_a_key() {

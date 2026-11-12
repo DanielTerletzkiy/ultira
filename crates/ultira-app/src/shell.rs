@@ -537,7 +537,7 @@ impl Render for Hub {
             if std::env::var_os("ULTIRA_AGENT_DIALOG").is_some() && self.agent_dialog.is_none() && !self.projects.is_empty() && self.current_issue().is_some() {
                 self.open_agent_dialog(window, cx);
             }
-            self.screenshot.tick(!self.scanning && !self.projects.is_empty() && !self.issue_loading, window, cx);
+            self.screenshot.tick(!self.scanning && !self.projects.is_empty() && self.issue_loading.is_none(), window, cx);
         }
 
         self.record_page();
@@ -546,6 +546,8 @@ impl Render for Hub {
         let page = match self.view {
             View::Home => self.render_home_page(cx),
             View::Tickets if self.ticket_open && self.current_issue().is_some() => self.render_ticket_page(cx),
+            // Another ticket loads in its place: say so, rather than show the list meanwhile.
+            View::Tickets if self.ticket_open && self.issue_loading.is_some() && self.issue_loading == self.selected_issue => self.render_ticket_loading(cx),
             View::Tickets => self.render_tickets_page(cx),
             View::Projects if self.project_open && self.selected.is_some() => self.render_project_page(cx),
             View::Projects => self.render_projects_page(cx),

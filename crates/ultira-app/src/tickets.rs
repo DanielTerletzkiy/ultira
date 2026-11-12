@@ -143,13 +143,15 @@ impl Hub {
             self.commits.clear();
         }
         self.selected_issue = Some(key.clone());
-        self.issue_loading = true;
+        self.issue_loading = Some(key.clone());
         let wanted = key.clone();
         self.background(
             cx,
             move || (jira.issue(&key), jira.transitions(&key).unwrap_or_default()),
             move |this, (issue, transitions), cx| {
-                this.issue_loading = false;
+                if this.issue_loading.as_deref() == Some(wanted.as_str()) {
+                    this.issue_loading = None;
+                }
                 match issue {
                     Ok(issue) if this.selected_issue.as_deref() == Some(issue.summary.key.as_str()) => {
                         // Keep the pinned context fresh (status changes etc.).
@@ -476,6 +478,27 @@ impl Hub {
                 }))
             })
             .child(div().w(px(80.)).text_right().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(ago(&issue.updated)))
+    }
+
+    /// The page of a ticket that is still loading (opened from a link, the sidebar or Cmd-K):
+    /// its key and title as far as Ultira knows them, never the list it was opened over.
+    pub(crate) fn render_ticket_loading(&self, cx: &mut Context<Self>) -> AnyElement {
+        let key = self.selected_issue.clone().unwrap_or_default();
+        let known = self.context.iter().chain(&self.assigned).chain(&self.issues).find(|i| i.key == key);
+        let title = known.map_or_else(|| key.clone(), |i| i.summary.clone());
+        let header = h_flex()
+            .flex_shrink_0()
+            .pl_5()
+            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_key("All tickets", "Esc").on_click(cx.listener(|this, _, _, cx| {
+                this.ticket_open = false;
+                cx.notify();
+            })))
+            .child(page_header(title, format!("{key} · loading…")).pl_4().flex_1().min_w_0());
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(page_body("ticket-loading").child(ui::card().child(ui::empty(IconName::Ticket, format!("Loading {key}…"), "Asking Jira for the ticket, its comments and its pull requests."))))
+            .into_any_element()
     }
 
     pub(crate) fn render_ticket_page(&self, cx: &mut Context<Self>) -> AnyElement {
