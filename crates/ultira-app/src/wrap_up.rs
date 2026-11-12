@@ -144,6 +144,9 @@ struct Leftovers {
     /// A local branch of that name, and whether nothing was ever committed on it.
     local: Option<bool>,
     place: Place,
+    /// Why the branch outlives the merge: it's the default branch, or open PRs go into it
+    /// (deleting it on origin would decline them).
+    lasting: Option<String>,
 }
 
 /// Where the branch is checked out.
@@ -189,11 +192,10 @@ fn ticket_row(key: &str, lookup: &Lookup<(IssueSummary, Vec<Transition>)>, pick:
         return row(format!("Move {key}"), format!("Jira has no step onward from {now}"), Can::Not);
     };
     let done = pick.to.category == StatusCategory::Done;
-    let why = match open {
-        _ if !done && next_status(&ticket.status, transitions).is_some_and(|t| t.to.category != StatusCategory::Done) => Some("Jira has no step to a done status from there".to_string()),
-        [] => None,
-        [n] => Some(format!("#{n} is still open")),
-        others => Some(format!("{} other pull requests are still open", others.len())),
+    let why = if !done && next_status(&ticket.status, transitions).is_some_and(|t| t.to.category != StatusCategory::Done) {
+        Some("Jira has no step to a done status from there".to_string())
+    } else {
+        still_open(open)
     }
     .or_else(|| (!yours).then(|| ticket.assignee.as_ref().map_or("nobody has it".to_string(), |a| format!("it's {}'s", a.name))));
     let note = match &why {
@@ -201,6 +203,24 @@ fn ticket_row(key: &str, lookup: &Lookup<(IssueSummary, Vec<Transition>)>, pick:
         None => format!("now {now}"),
     };
     row(format!("Move {key} to {}", pick.to.name), note, Can::Do(done && why.is_none()))
+}
+
+/// The ticket's other pull requests still open: its work goes on there.
+fn still_open(open: &[u64]) -> Option<String> {
+    match open {
+        [] => None,
+        [n] => Some(format!("#{n} is still open")),
+        others => Some(format!("{} other pull requests are still open", others.len())),
+    }
+}
+
+/// Unpinning: ticked once no other pull request of the ticket is open.
+fn unpin_row(key: &str, open: &[u64]) -> Row {
+    let note = match still_open(open) {
+        Some(why) => format!("{why} · Jira isn't changed"),
+        None => "unpins it · Jira isn't changed".into(),
+    };
+    Row { step: Step::Unpin, title: format!("Stop working on {key}"), note, can: Can::Do(open.is_empty()) }
 }
 
 /// The worktree, branch and origin steps for what the merged PR left behind. `ticks`: yours so
@@ -227,23 +247,26 @@ fn git_rows(left: &Leftovers, probe: Option<&Probe>, ticks: &HashMap<Step, bool>
             Place::Main { default, .. } => format!("Switch {} to {default} and delete {branch}", left.project),
             _ => format!("Delete the branch {branch}"),
         };
-        let (note, can) = match (&left.place, probe) {
-            (Place::Worktree { .. }, _) if held => ("it stays with its worktree".to_string(), Can::Not),
-            (Place::Main { blocked: Some(why), .. }, _) => (why.clone(), Can::Not),
-            (_, None) => ("checking that all its commits are merged…".into(), Can::Wait),
-            (_, Some(p)) if !p.landed => (format!("it has commits that aren't in #{}", left.number), Can::Not),
+        let (note, can) = match (&left.place, probe, &left.lasting) {
+            (Place::Worktree { .. }, ..) if held => ("it stays with its worktree".to_string(), Can::Not),
+            (Place::Main { blocked: Some(why), .. }, ..) => (why.clone(), Can::Not),
+            (_, None, _) => ("checking that all its commits are merged…".into(), Can::Wait),
+            (_, Some(p), _) if !p.landed => (format!("it has commits that aren't in #{}", left.number), Can::Not),
+            // Merged, but the work going into it isn't done: only if you say so.
+            (.., Some(why)) => (why.clone(), Can::Do(false)),
             _ if empty => (format!("nothing was committed on it in {}", left.project), Can::Do(true)),
             _ => (format!("all its commits are in #{} · Undo brings it back", left.number), Can::Do(true)),
         };
         rows.push(Row { step: Step::Branch, title, note, can });
     }
     let remote = format!("origin/{}", left.branch);
-    rows.push(match probe {
-        None => Row { step: Step::Remote, title: format!("Delete {remote}"), note: "fetching origin…".into(), can: Can::Wait },
-        Some(Probe { unreachable: Some(err), .. }) => Row { step: Step::Remote, title: format!("Delete {remote}"), note: format!("couldn't reach origin: {err}"), can: Can::Not },
-        Some(Probe { remote: None, .. }) => Row { step: Step::Remote, title: format!("{remote} is gone"), note: "deleted with the merge or since".into(), can: Can::Done },
-        Some(Probe { remote: Some((_, false)), .. }) => Row { step: Step::Remote, title: format!("Delete {remote}"), note: format!("it has commits that aren't in #{}", left.number), can: Can::Not },
-        Some(Probe { remote: Some((_, true)), .. }) => {
+    rows.push(match (probe, &left.lasting) {
+        (None, _) => Row { step: Step::Remote, title: format!("Delete {remote}"), note: "fetching origin…".into(), can: Can::Wait },
+        (Some(Probe { unreachable: Some(err), .. }), _) => Row { step: Step::Remote, title: format!("Delete {remote}"), note: format!("couldn't reach origin: {err}"), can: Can::Not },
+        (Some(Probe { remote: None, .. }), _) => Row { step: Step::Remote, title: format!("{remote} is gone"), note: "deleted with the merge or since".into(), can: Can::Done },
+        (Some(Probe { remote: Some((_, false)), .. }), _) => Row { step: Step::Remote, title: format!("Delete {remote}"), note: format!("it has commits that aren't in #{}", left.number), can: Can::Not },
+        (Some(_), Some(why)) => Row { step: Step::Remote, title: format!("Delete {remote}"), note: why.clone(), can: Can::Not },
+        (Some(Probe { remote: Some((_, true)), .. }), None) => {
             let whose = if left.yours { "all its commits are in".to_string() } else { "it isn't your branch, though all its commits are in".to_string() };
             Row { step: Step::Remote, title: format!("Delete {remote}"), note: format!("{} kept it after the merge · {whose} #{}", left.provider, left.number), can: Can::Do(left.yours) }
         }
@@ -425,31 +448,33 @@ impl Hub {
     }
 
     /// A sheet that just opened takes focus, and once everything is looked up its first step that
-    /// can run does.
+    /// can run does. Once it ran, its steps are gone: the sheet itself keeps the keys, so Enter
+    /// closes it.
     pub(crate) fn focus_wrap_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sheet) = self.wrap_ups.sheet.as_ref().filter(|s| !s.focused) else { return };
-        let rows = self.wrap_up_rows(sheet);
+        let ran = sheet.ran.is_some();
+        let rows = if ran { Vec::new() } else { self.wrap_up_rows(sheet) };
         let first = rows.iter().find(|r| matches!(r.can, Can::Do(_))).filter(|_| ready(&rows)).and_then(|r| stop(sheet, r.step).cloned());
         // A step you went to meanwhile (keys, a click) keeps the focus.
-        let chosen = sheet.stops.iter().any(|(_, handle)| handle.is_focused(window));
+        let chosen = !ran && sheet.stops.iter().any(|(_, handle)| handle.is_focused(window));
         let container = sheet.focus.clone();
         if !chosen {
             match &first {
                 Some(handle) => window.focus(handle, cx),
-                None if !container.contains_focused(window, cx) => window.focus(&container, cx),
+                None if ran || !container.contains_focused(window, cx) => window.focus(&container, cx),
                 None => {}
             }
         }
         if let Some(sheet) = self.wrap_ups.sheet.as_mut() {
-            sheet.focused = chosen || first.is_some();
+            sheet.focused = ran || chosen || first.is_some();
         }
     }
 
     /// The sheet's steps from what's known now.
     fn wrap_up_rows(&self, sheet: &Sheet) -> Vec<Row> {
         let mut rows = Vec::new();
+        let open: Vec<u64> = sheet.key.iter().flat_map(|key| self.prs_for_ticket(key).pull_requests).filter(|p| p.state.is_open() && !p.same_as(&sheet.pr)).map(|p| p.number).collect();
         if let (Some(key), Some(lookup)) = (&sheet.key, &sheet.ticket) {
-            let open: Vec<u64> = self.prs_for_ticket(key).pull_requests.iter().filter(|p| p.state.is_open() && !p.same_as(&sheet.pr)).map(|p| p.number).collect();
             let pick = match lookup {
                 Lookup::Got((_, transitions)) => transitions.iter().find(|t| sheet.pick.as_ref() == Some(&t.id)),
                 _ => None,
@@ -464,7 +489,7 @@ impl Hub {
             rows.extend(git_rows(&left, sheet.probe.as_ref(), &sheet.ticked));
         }
         if let Some(key) = sheet.key.as_ref().filter(|k| self.context.as_ref().is_some_and(|c| &c.key == *k)) {
-            rows.push(Row { step: Step::Unpin, title: format!("Stop working on {key}"), note: "unpins it · Jira isn't changed".into(), can: Can::Do(true) });
+            rows.push(unpin_row(key, &open));
         }
         rows
     }
@@ -497,7 +522,20 @@ impl Hub {
                 Place::Worktree { path: wt.path.clone(), missing: wt.missing, dirty: wt.dirty_files, agent }
             }
         };
-        Some(Leftovers { project: project.name.clone(), branch, number: sheet.pr.number, provider: sheet.pr.provider.label(), yours: self.authored_by_you(&sheet.pr), local, place })
+        let mut into: Vec<u64> = self
+            .known_prs()
+            .filter(|p| p.state.is_open() && p.target_branch.as_ref() == Some(&branch) && !p.same_as(&sheet.pr) && self.pr_in_project(p, index))
+            .map(|p| p.number)
+            .collect();
+        into.sort_unstable();
+        into.dedup();
+        let lasting = match into.as_slice() {
+            _ if status.default_branch.as_ref() == Some(&branch) => Some(format!("it's {}'s default branch", project.name)),
+            [] => None,
+            [n] => Some(format!("#{n} goes into it")),
+            more => Some(format!("{} open pull requests go into it", more.len())),
+        };
+        Some(Leftovers { project: project.name.clone(), branch, number: sheet.pr.number, provider: sheet.pr.provider.label(), yours: self.authored_by_you(&sheet.pr), local, place, lasting })
     }
 
     /// Space or a click: ticks or unticks a step that can run.
@@ -533,7 +571,16 @@ impl Hub {
         self.pick_wrap_up_status(next, cx);
     }
 
-    /// Arrow keys, j/k and Space in the sheet (Tab moves between the steps on its own).
+    /// Space on a step ticks or unticks it, before the step itself sees the key: GPUI clicks a
+    /// focused element on Space's key-up, which would undo the tick. A button keeps its Space.
+    fn wrap_up_space(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(sheet) = self.wrap_ups.sheet.as_ref().filter(|s| s.ran.is_none()) else { return };
+        let Some(step) = sheet.stops.iter().find(|(_, handle)| handle.is_focused(window)).map(|(step, _)| *step) else { return };
+        self.toggle_wrap_up_step(step, cx);
+        cx.stop_propagation();
+    }
+
+    /// Arrow keys and j/k in the sheet (Tab moves between the steps on its own).
     fn wrap_up_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(sheet) = self.wrap_ups.sheet.as_ref().filter(|s| s.ran.is_none()) else { return };
         let steps: Vec<Step> = self.wrap_up_rows(sheet).into_iter().filter(|r| matches!(r.can, Can::Do(_))).map(|r| r.step).collect();
@@ -545,12 +592,6 @@ impl Hub {
         let target = match key {
             "down" | "j" => go(1),
             "up" | "k" => go(-1),
-            "space" => {
-                if let Some(step) = focused.map(|i| steps[i]) {
-                    self.toggle_wrap_up_step(step, cx);
-                }
-                return;
-            }
             "left" | "h" | "right" | "l" if focused.map(|i| steps[i]) == Some(Step::Ticket) => {
                 self.cycle_wrap_up_status(if matches!(key, "left" | "h") { -1 } else { 1 }, cx);
                 return;
@@ -600,6 +641,7 @@ impl Hub {
         if let Some(sheet) = self.wrap_ups.sheet.as_mut() {
             sheet.outcomes = chosen.iter().map(|r| (r.step, Outcome::Running)).collect();
             sheet.ran = Some(chosen.into_iter().map(|r| (r.step, r.title)).collect());
+            sheet.focused = false;
         }
         if let Some((ticket, to)) = ticket {
             self.wrap_up_ticket(id, ticket, to, cx);
@@ -631,8 +673,8 @@ impl Hub {
         self.background(cx, work, move |this, result, cx| {
             let outcome = match result {
                 Ok((back, fresh)) => {
-                    if let Some(fresh) = fresh.filter(|_| this.context.as_ref().is_some_and(|c| c.key == key)) {
-                        this.context = Some(fresh);
+                    if let Some(fresh) = fresh {
+                        this.moved_ticket(Some(id), fresh);
                     }
                     match back {
                         Some(back) => Outcome::Done(format!("Moved {key} to {}", to.to.name), Some(Box::new(Undo::Ticket { key: key.clone(), back }))),
@@ -644,6 +686,19 @@ impl Hub {
             this.settle_wrap_up(Some(id), Step::Ticket, outcome, cx);
             this.reread_moved_ticket(&key, cx);
         });
+    }
+
+    /// The ticket as Jira has it after a move: the pinned copy, or the copy Undo pins again in
+    /// sheet `id`, so neither shows the status it left.
+    fn moved_ticket(&mut self, id: Option<u64>, fresh: IssueSummary) {
+        if self.context.as_ref().is_some_and(|c| c.key == fresh.key) {
+            self.context = Some(fresh);
+        } else if let Some(Outcome::Done(_, Some(undo))) = self.wrap_ups.sheet.as_mut().filter(|s| Some(s.id) == id).and_then(|s| s.outcomes.get_mut(&Step::Unpin))
+            && let Undo::Pin(pinned) = undo.as_mut()
+            && pinned.key == fresh.key
+        {
+            *pinned = fresh;
+        }
     }
 
     /// Re-reads a ticket that changed status: its page, if open, and the lists.
@@ -715,9 +770,14 @@ impl Hub {
                     return;
                 };
                 let (k, t) = (key.clone(), back.id.clone());
-                self.background(cx, move || jira.transition(&k, &t), move |this, result, cx| {
+                self.background(cx, move || jira.transition(&k, &t).map(|()| jira.issue(&k).ok().map(|i| i.summary)), move |this, result, cx| {
                     let outcome = match result {
-                        Ok(()) => Outcome::Done(format!("Moved {key} back to {}", back.to.name), None),
+                        Ok(fresh) => {
+                            if let Some(fresh) = fresh {
+                                this.moved_ticket(id, fresh);
+                            }
+                            Outcome::Done(format!("Moved {key} back to {}", back.to.name), None)
+                        }
                         Err(err) => Outcome::Failed(format!("Couldn't move {key} back to {}: {err:#}", back.to.name)),
                     };
                     this.settle_wrap_up(id, step, outcome, cx);
@@ -800,6 +860,11 @@ impl Hub {
                         .id("wrap-up")
                         .key_context(crate::confirm::CONTEXT)
                         .on_action(cx.listener(|this, _: &ConfirmDialog, _, cx| this.confirm_wrap_up(cx)))
+                        .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "space" {
+                                this.wrap_up_space(window, cx);
+                            }
+                        }))
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.wrap_up_key(&event.keystroke.key, window, cx)))
                         .w(px(600.))
                         .max_h(relative(0.94))
@@ -969,7 +1034,8 @@ impl Cleanup {
         }
         if let Some(expected) = &self.remote {
             out.push((Step::Remote, match ultira_git::delete_remote_branch(&self.repo, branch, expected) {
-                Ok(()) => Outcome::Done(format!("Deleted origin/{branch}"), None),
+                Ok(true) => Outcome::Done(format!("Deleted origin/{branch}"), None),
+                Ok(false) => Outcome::Done(format!("origin/{branch} was deleted already"), None),
                 Err(err) => Outcome::Failed(format!("Kept origin/{branch}: {err:#}")),
             }));
         }
@@ -994,7 +1060,7 @@ mod tests {
 
     use ultira_atlassian::{IssueSummary, Status, StatusCategory, Transition, User};
 
-    use super::{Can, Leftovers, Lookup, Place, Probe, Row, Step, git_rows, next_status, ticket_row};
+    use super::{Can, Leftovers, Lookup, Place, Probe, Row, Step, git_rows, next_status, ticket_row, unpin_row};
 
     fn status(name: &str, category: StatusCategory) -> Status {
         Status { name: name.into(), category }
@@ -1052,8 +1118,15 @@ mod tests {
         assert_eq!(ticket_row("PAY-318", &Lookup::Asking, None, true, &[]).can, Can::Wait);
     }
 
+    #[test]
+    fn the_ticket_stays_pinned_while_another_pull_request_of_it_is_open() {
+        assert_eq!(unpin_row("PAY-318", &[]).can, Can::Do(true));
+        let open = unpin_row("PAY-318", &[217]);
+        assert_eq!((open.can, open.note.as_str()), (Can::Do(false), "#217 is still open · Jira isn't changed"));
+    }
+
     fn leftovers(place: Place, local: Option<bool>) -> Leftovers {
-        Leftovers { project: "payments-api".into(), branch: "PAY-318-refunds".into(), number: 216, provider: "Bitbucket", yours: true, local, place }
+        Leftovers { project: "payments-api".into(), branch: "PAY-318-refunds".into(), number: 216, provider: "Bitbucket", yours: true, local, place, lasting: None }
     }
 
     fn probe(landed: bool, remote: Option<bool>) -> Probe {
@@ -1079,6 +1152,20 @@ mod tests {
         let mut theirs = leftovers(Place::Nowhere, None);
         theirs.yours = false;
         assert_eq!(cans(&git_rows(&theirs, Some(&probe(true, Some(true))), &ticks)), [(Step::Remote, Can::Do(false))], "someone else's branch: only if you tick it");
+    }
+
+    #[test]
+    fn a_branch_other_pull_requests_go_into_outlives_the_merge() {
+        let ticks = HashMap::new();
+        // A release branch merged into main while a hotfix still goes into it.
+        let mut release = leftovers(Place::Nowhere, Some(false));
+        release.lasting = Some("#218 goes into it".into());
+        let rows = git_rows(&release, Some(&probe(true, Some(true))), &ticks);
+        assert_eq!(cans(&rows), [(Step::Branch, Can::Do(false)), (Step::Remote, Can::Not)], "deleting it on origin would decline #218");
+        assert_eq!(rows[1].note, "#218 goes into it");
+        let mut default = leftovers(Place::Nowhere, None);
+        default.lasting = Some("it's payments-api's default branch".into());
+        assert_eq!(cans(&git_rows(&default, Some(&probe(true, Some(true))), &ticks)), [(Step::Remote, Can::Not)]);
     }
 
     #[test]

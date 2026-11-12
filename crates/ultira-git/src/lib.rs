@@ -864,12 +864,18 @@ pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
 }
 
 /// Deletes `branch` on `origin`, only while it is still at `expected` (where the last fetch saw
-/// it): commits pushed to it since keep it there.
-pub fn delete_remote_branch(repo: &Path, branch: &str, expected: &str) -> Result<()> {
+/// it): commits pushed to it since keep it there. `false`: origin had deleted it meanwhile (a
+/// provider that deletes merged branches a moment after the merge), which the lease refuses too.
+pub fn delete_remote_branch(repo: &Path, branch: &str, expected: &str) -> Result<bool> {
     let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
-    git_within(repo, &["push", "--quiet", &lease, "--delete", "origin", &format!("refs/heads/{branch}")], Duration::from_secs(30)).map_err(|err| {
-        if err.to_string().contains("stale info") { anyhow::anyhow!("commits were pushed to it since Ultira looked") } else { err }
-    })
+    match git_within(repo, &["push", "--quiet", &lease, "--delete", "origin", &format!("refs/heads/{branch}")], Duration::from_secs(30)) {
+        Ok(()) => Ok(true),
+        Err(err) if err.to_string().contains("stale info") => {
+            fetch(repo)?;
+            if remote_tip(repo, branch).is_some() { bail!("commits were pushed to it since Ultira looked") } else { Ok(false) }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Switches the main checkout from `branch` to the default branch, so `branch` can be deleted:
@@ -1627,11 +1633,18 @@ mod tests {
         fetch(&repo).unwrap();
         let now = remote_tip(&repo, "SHOP-2").unwrap();
         assert_ne!(now, seen);
-        delete_remote_branch(&repo, "SHOP-2", &now).unwrap();
+        assert!(delete_remote_branch(&repo, "SHOP-2", &now).unwrap());
         assert!(git(&origin, &["rev-parse", "--verify", "--quiet", "refs/heads/SHOP-2"]).is_err(), "gone on origin");
         fetch(&repo).unwrap();
         assert_eq!(remote_tip(&repo, "SHOP-2"), None);
         assert!(status(&repo).unwrap().branches.contains(&"SHOP-2".to_string()), "the local branch stays");
+
+        // The provider deletes a merged branch a moment after the merge, after Ultira looked.
+        push(&repo, "SHOP-2").unwrap();
+        let seen = remote_tip(&repo, "SHOP-2").unwrap();
+        sh(&origin, &["update-ref", "-d", "refs/heads/SHOP-2"]);
+        assert!(!delete_remote_branch(&repo, "SHOP-2", &seen).unwrap(), "gone already, not pushed to");
+        assert_eq!(remote_tip(&repo, "SHOP-2"), None);
     }
 
     #[test]
