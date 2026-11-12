@@ -60,7 +60,7 @@ pub(crate) trait ModalElement: Sized {
 
 impl ModalElement for Stateful<Div> {
     fn trap(self, id: impl Into<ElementId>, focus: &FocusHandle) -> impl IntoElement {
-        self.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()).focus_trap(id, focus)
+        self.on_any_mouse_down(|_, window, _| window.prevent_default()).focus_trap(id, focus)
     }
 
     fn dialog(self, id: impl Into<ElementId>, focus: &FocusHandle, primary: impl Fn(&mut Hub, &mut Window, &mut Context<Hub>) + 'static, cx: &mut Context<Hub>) -> impl IntoElement {
@@ -93,7 +93,7 @@ impl ModalElement for Stateful<Div> {
         let ring = [(theme::APP, 3.), (theme::accent(), 2.)].map(|(hex, width)| BoxShadow::new(px(0.), px(0.), theme::c(hex)).spread_radius(px(width)).inset());
         self.tab_index(0)
             .key_context(CONTROL)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .focus_visible(move |style| style.shadow(ring.to_vec()))
     }
 }

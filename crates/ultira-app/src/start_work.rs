@@ -122,7 +122,7 @@ impl Hub {
     }
 
     /// The picker's list, `shown` rows long: `row` says what each project would get, `pick`
-    /// selects one. Enter in the filter picks the top match; once that one is picked, Enter goes
+    /// selects one. Enter in the filter picks the top match; once a match is picked, Enter goes
     /// on to the dialog's button.
     pub(crate) fn render_project_picker(
         &self,
@@ -178,8 +178,13 @@ impl Hub {
                 if enter.secondary || query.trim().is_empty() {
                     return;
                 }
-                if let Some(top) = this.ticket_projects(&key, &query).first().copied().filter(|&top| picked != Some(top)) {
-                    cx.stop_propagation();
+                let matches = this.ticket_projects(&key, &query);
+                if picked.is_some_and(|p| matches.contains(&p)) {
+                    return;
+                }
+                // Never on to the button with a pick the filter hides.
+                cx.stop_propagation();
+                if let Some(&top) = matches.first() {
                     pick(this, top, window, cx);
                     cx.notify();
                 }

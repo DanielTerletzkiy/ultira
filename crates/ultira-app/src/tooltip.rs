@@ -196,9 +196,9 @@ fn menu_open(window: &Window) -> bool {
     window.context_stack().iter().any(|context| context.contains("PopupMenu") || context.contains("PopoverContent"))
 }
 
-/// Drawn last by the window's root: forgets triggers that weren't drawn, and closes the tooltip
-/// on a click (its trigger's stays away until the pointer leaves it) or a scroll (until the
-/// pointer moves).
+/// Drawn last by the window's root: forgets triggers that weren't drawn (and a click on one of
+/// them), and closes the tooltip on a click (its trigger's stays away until the pointer leaves
+/// it) or a scroll (until the pointer moves).
 pub(crate) fn listeners() -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -206,6 +206,10 @@ pub(crate) fn listeners() -> impl IntoElement {
             Tips::update(cx, |tips, cx| {
                 let (frame, before) = (tips.frame, tips.under.len());
                 tips.under.retain(|under| under.frame == frame);
+                // A clicked trigger that's gone (it opened another page) never sees the pointer leave.
+                if tips.pressed.as_ref().is_some_and(|pressed| tips.under.iter().all(|under| &under.id != pressed)) {
+                    tips.pressed = None;
+                }
                 if tips.under.len() != before {
                     tips.pick(window, cx);
                 }
