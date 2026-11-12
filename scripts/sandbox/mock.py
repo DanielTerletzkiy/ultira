@@ -1694,6 +1694,18 @@ class Mock:
             source_commit = self.branch_sha(self.world["bitbucket"]["repos"][pr["repo"]]["bare"], pr["source"])
             merge_commit = self.merge_in_remote(pr, who)
             pr.update(state="MERGED", closed_by=who, updated=at, closed=at, merge_commit=merge_commit, source_commit=source_commit or pr.get("source_commit"))
+        elif kind == "pr_decline":
+            pr = self.state["prs"][f"{op['repo']}#{op['id']}"]
+            if pr["state"] != "OPEN":
+                return
+            source_commit = self.branch_sha(self.world["bitbucket"]["repos"][pr["repo"]]["bare"], pr["source"])
+            pr.update(state="DECLINED", closed_by=op.get("by") or pr["author"], reason=op.get("reason") or "", updated=at, closed=at,
+                      source_commit=source_commit or pr.get("source_commit"))
+        elif kind == "pr_reviewers":
+            pr = self.state["prs"][f"{op['repo']}#{op['id']}"]
+            pr["reviewers"] = [r for r in pr["reviewers"] if r["user"] not in op.get("remove", [])]
+            pr["reviewers"] += [{"user": u, "state": None, "at": None} for u in op.get("add", []) if all(r["user"] != u for r in pr["reviewers"])]
+            pr["updated"] = at
         elif kind == "pr_review":
             pr = self.state["prs"][f"{op['repo']}#{op['id']}"]
             reviewer = next((r for r in pr["reviewers"] if r["user"] == op["user"]), None)

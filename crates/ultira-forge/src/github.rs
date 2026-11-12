@@ -74,10 +74,17 @@ impl GitHub {
         })
     }
 
-    /// Adds branches, reviewers' verdicts and check-run results to `pr`.
+    /// Adds branches, reviewers' verdicts and check-run results to `pr`, and brings its state up
+    /// to date.
     pub fn enrich(&self, pr: &mut PullRequest) -> Result<()> {
         let base = format!("{API}/repos/{}/pulls/{}", pr.repo, pr.number);
         let v = http::get(&self.agent, &base, &self.auth)?;
+        if let Some(state) = pull_state(&v) {
+            pr.state = state;
+        }
+        if let Some(updated) = v["updated_at"].as_str() {
+            pr.updated = updated.into();
+        }
         pr.source_branch = v["head"]["ref"].as_str().map(str::to_string);
         pr.target_branch = v["base"]["ref"].as_str().map(str::to_string);
         // A deleted fork leaves `head.repo` null: still not origin's branch.
@@ -192,6 +199,16 @@ impl GitHub {
     }
 }
 
+/// A pull request's state as the pulls API (not the search API) gives it.
+fn pull_state(v: &Value) -> Option<PrState> {
+    Some(match (v["state"].as_str()?, v["draft"].as_bool().unwrap_or(false), v["merged"].as_bool().unwrap_or(false)) {
+        ("open", true, _) => PrState::Draft,
+        ("open", false, _) => PrState::Open,
+        (_, _, true) => PrState::Merged,
+        _ => PrState::Declined,
+    })
+}
+
 fn parse_item(v: &Value) -> Option<PullRequest> {
     let pr = v.get("pull_request")?;
     let state = match (v["state"].as_str()?, v["draft"].as_bool().unwrap_or(false), pr["merged_at"].is_string()) {
@@ -243,5 +260,13 @@ mod tests {
         let prs: Vec<_> = page["items"].as_array().unwrap().iter().filter_map(parse_item).collect();
         assert_eq!(prs.len(), 1);
         assert_eq!((prs[0].repo.as_str(), prs[0].state), ("DanielTerletzkiy/ultira", PrState::Merged));
+    }
+
+    #[test]
+    fn reads_the_state_of_a_single_pull() {
+        let state = |v: Value| pull_state(&v);
+        assert_eq!(state(serde_json::json!({ "state": "closed", "merged": true })), Some(PrState::Merged));
+        assert_eq!(state(serde_json::json!({ "state": "closed", "merged": false })), Some(PrState::Declined));
+        assert_eq!(state(serde_json::json!({ "state": "open", "draft": true })), Some(PrState::Draft));
     }
 }

@@ -66,10 +66,14 @@ impl BitbucketServer {
         format!("/rest/api/latest/projects/{}/repos/{}/pull-requests/{}", encode(project), encode(repo), pr.number)
     }
 
-    /// Adds reviewers' verdicts, open tasks and build status to `pr`.
+    /// Adds reviewers' verdicts, open tasks and build status to `pr`, and brings its state up to date.
     pub fn enrich(&self, pr: &mut PullRequest) -> Result<()> {
         let v = self.get(&Self::pr_path(pr))?;
         if let Some(full) = parse_pr(&v) {
+            pr.state = full.state;
+            if !full.updated.is_empty() {
+                pr.updated = full.updated;
+            }
             pr.reviewers = full.reviewers;
             pr.comments = full.comments.or(pr.comments);
             pr.from_fork = full.from_fork;

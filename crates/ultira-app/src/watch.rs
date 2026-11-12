@@ -12,7 +12,9 @@
 //! - appearances carry the item's update time in their [`Event::key`]; the [`Ledger`]
 //!   remembers keys already notified, across restarts, so the same appearance is never announced
 //!   twice while a genuinely new one (re-assigned later, review re-requested) still is. Detail
-//!   changes need no ledger: they only fire on a transition between two checks.
+//!   changes need no ledger: they only fire on a transition between two checks;
+//! - a PR that leaves the lists (they only hold open PRs) is looked up once more, so whether it
+//!   was merged, declined or just stopped asking for your review is known ([`Snapshot::gone`]).
 //!
 //! What was announced also goes to the [`Activity`] log (Home's Activity card), and [`Reviewed`]
 //! remembers which commit each of your reviews was on.
@@ -50,6 +52,8 @@ pub struct PrSnapshot {
     pub comments: Option<u32>,
     /// Waiting for my review: in the review list and not reviewed by me yet.
     pub review_requested: bool,
+    /// My verdict, `None` when I'm not (or no longer) one of its reviewers.
+    pub my_review: Option<Review>,
     /// One of my own PRs.
     pub mine: bool,
 }
@@ -74,6 +78,7 @@ impl PrSnapshot {
             build: pr.build.map(|b| b.state),
             comments: pr.comments,
             review_requested: in_review_list && !reviewed_by_me,
+            my_review: pr.my_review(me).map(|r| r.review),
             mine: !in_review_list,
         }
     }
@@ -93,10 +98,16 @@ pub struct Snapshot {
     pub assigned: BTreeMap<String, TicketSnapshot>,
     /// PR identity → snapshot.
     pub prs: BTreeMap<String, PrSnapshot>,
+    /// PRs the previous check listed and this one doesn't, as a lookup of each found them (taken
+    /// as review requests: [`diff`] goes by what they were before). One whose lookup failed
+    /// isn't here: what became of it is unknown.
+    pub gone: BTreeMap<String, PrSnapshot>,
+    /// The listed PRs themselves, so the next check can look up those that leave the lists.
+    pub pulls: Vec<PullRequest>,
 }
 
 impl Snapshot {
-    pub fn new(taken: DateTime<Utc>, assigned: &[IssueSummary], mine: &[PullRequest], reviewing: &[PullRequest], me: &[String]) -> Self {
+    pub fn new(taken: DateTime<Utc>, assigned: &[IssueSummary], mine: &[PullRequest], reviewing: &[PullRequest], gone: &[PullRequest], me: &[String]) -> Self {
         let mut prs = BTreeMap::new();
         for pr in mine {
             prs.insert(pr.identity(), PrSnapshot::of(pr, false, me));
@@ -105,9 +116,21 @@ impl Snapshot {
         for pr in reviewing {
             prs.entry(pr.identity()).or_insert_with(|| PrSnapshot::of(pr, true, me));
         }
+        let gone = gone.iter().filter(|pr| !prs.contains_key(&pr.identity())).map(|pr| (pr.identity(), PrSnapshot::of(pr, true, me))).collect();
         let assigned = assigned.iter().map(|i| (i.key.clone(), TicketSnapshot { summary: i.summary.clone(), updated: parse_time(&i.updated) })).collect();
-        Snapshot { taken, assigned, prs }
+        Snapshot { taken, assigned, prs, gone, pulls: mine.iter().chain(reviewing).cloned().collect() }
     }
+}
+
+/// Why a PR left your review queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Left {
+    Merged,
+    Declined,
+    /// Still open, but you're no longer one of its reviewers.
+    Removed,
+    /// You approved it or requested changes: it's off your plate until the author answers.
+    Reviewed(Review),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,12 +143,24 @@ pub enum Event {
     BuildFixed(PrSnapshot),
     Merged(PrSnapshot),
     Declined(PrSnapshot),
+    /// A PR you were asked to review left your queue: closed, your request removed, or your
+    /// review given. `pending`: you hadn't reviewed it.
+    LeftQueue { pr: PrSnapshot, why: Left, pending: bool },
     Comments { pr: PrSnapshot, new: u32 },
     /// Someone @mentioned you in a ticket comment you haven't answered.
     Mentioned { key: String, summary: String, by: String, comment: String, at: Option<DateTime<Utc>> },
 }
 
 impl Event {
+    /// The PR it is about.
+    pub fn pr(&self) -> Option<&PrSnapshot> {
+        match self {
+            Event::ReviewRequested(pr) | Event::BuildFailed(pr) | Event::BuildFixed(pr) | Event::Merged(pr) | Event::Declined(pr) => Some(pr),
+            Event::Approved { pr, .. } | Event::ChangesRequested { pr, .. } | Event::LeftQueue { pr, .. } | Event::Comments { pr, .. } => Some(pr),
+            Event::Assigned { .. } | Event::Mentioned { .. } => None,
+        }
+    }
+
     /// Ledger key for appearances (an item showing up in a list, which can flap when lookups
     /// fail): the item plus its update time, so a later re-assignment or re-request is new
     /// again. Transitions (approvals, builds, merges, comments) have none: they only fire when
@@ -146,8 +181,8 @@ fn fresh(updated: Option<DateTime<Utc>>, since: DateTime<Utc>) -> bool {
     updated.is_some_and(|t| t >= since - SLACK)
 }
 
-/// Events between the previous and the current snapshot. PRs that vanished from both lists
-/// (merged or closed elsewhere) aren't reported: their final state is unknown.
+/// Events between the previous and the current snapshot. PRs that left both lists are reported
+/// as their lookup found them ([`Snapshot::gone`]).
 pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Event> {
     let since = before.taken;
     let mut events = Vec::new();
@@ -165,6 +200,14 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Event> {
         };
         if now.review_requested && !was.review_requested && fresh(now.updated, since) {
             events.push(Event::ReviewRequested(now.clone()));
+        }
+        if let Some(verdict @ (Review::Approved | Review::ChangesRequested)) = now.my_review
+            && was.review_requested
+            && !now.review_requested
+            && !was.mine
+            && now.state.is_open()
+        {
+            events.push(Event::LeftQueue { pr: now.clone(), why: Left::Reviewed(verdict), pending: false });
         }
         if was.reviewers_known && now.reviewers_known {
             let approved: Vec<String> = now.approvers.difference(&was.approvers).cloned().collect();
@@ -185,13 +228,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Event> {
             (Some(BuildState::Failed), Some(BuildState::Passed)) => events.push(Event::BuildFixed(now.clone())),
             _ => {}
         }
-        if now.state != was.state {
-            match now.state {
-                PrState::Merged => events.push(Event::Merged(now.clone())),
-                PrState::Declined => events.push(Event::Declined(now.clone())),
-                _ => {}
-            }
-        }
+        events.extend(closed(was, now, true));
         // Comments on your own PRs only: on others' PRs most new comments are your own replies.
         if let (Some(old), Some(new)) = (was.comments, now.comments)
             && new > old
@@ -200,7 +237,30 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Event> {
             events.push(Event::Comments { pr: now.clone(), new: new - old });
         }
     }
+    for (id, now) in &after.gone {
+        if let Some(was) = before.prs.get(id) {
+            events.extend(closed(was, now, false));
+        }
+    }
     events
+}
+
+/// The PR was merged or declined since the last check: for your own PRs that, for review
+/// requests that they left your queue. A review request that left the lists (`listed` false)
+/// while still open, no longer naming you as a reviewer, was taken off your queue.
+fn closed(was: &PrSnapshot, now: &PrSnapshot, listed: bool) -> Option<Event> {
+    let why = match now.state {
+        PrState::Merged | PrState::Declined if now.state == was.state => return None,
+        PrState::Merged => Left::Merged,
+        PrState::Declined => Left::Declined,
+        PrState::Open | PrState::Draft if !listed && !was.mine && now.my_review.is_none() => Left::Removed,
+        PrState::Open | PrState::Draft => return None,
+    };
+    Some(match why {
+        Left::Merged if was.mine => Event::Merged(now.clone()),
+        Left::Declined if was.mine => Event::Declined(now.clone()),
+        why => Event::LeftQueue { pr: now.clone(), why, pending: was.review_requested && now.review_requested },
+    })
 }
 
 /// Keys of everything already notified, persisted so restarts and flapping lists can't repeat
@@ -239,13 +299,13 @@ impl Ledger {
 }
 
 /// `name` in Ultira's data folder, and what it holds (`null` when missing or unreadable).
-fn load(name: &str) -> (Option<PathBuf>, Value) {
+pub(crate) fn load(name: &str) -> (Option<PathBuf>, Value) {
     let path = dirs::data_dir().map(|d| d.join("ultira").join(name));
     let value = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
     (path, value)
 }
 
-fn save(path: Option<&PathBuf>, value: &Value) {
+pub(crate) fn save(path: Option<&PathBuf>, value: &Value) {
     let Some(path) = path else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -425,6 +485,7 @@ mod tests {
             build: Some(BuildState::Running),
             comments: Some(comments),
             review_requested: false,
+            my_review: None,
             mine: true,
         }
     }
@@ -434,7 +495,14 @@ mod tests {
             taken,
             assigned: assigned.iter().map(|(k, ago)| (k.to_string(), TicketSnapshot { summary: format!("{k} summary"), updated: Some(t(*ago)) })).collect(),
             prs: prs.into_iter().map(|p| (p.id.clone(), p)).collect(),
+            gone: BTreeMap::new(),
+            pulls: Vec::new(),
         }
+    }
+
+    /// A review request (not yet reviewed by me) as the review list has it.
+    fn request() -> PrSnapshot {
+        PrSnapshot { review_requested: true, my_review: Some(Review::Pending), mine: false, ..pr(0) }
     }
 
     #[test]
@@ -558,11 +626,41 @@ mod tests {
         };
         let mut approved = base.clone();
         approved.reviewers[0].review = Review::Approved;
-        let before = Snapshot::new(t(3), &[], &[], &[base], &me);
-        let after = Snapshot::new(t(0), &[], &[], &[approved], &me);
+        let before = Snapshot::new(t(3), &[], &[], &[base], &[], &me);
+        let after = Snapshot::new(t(0), &[], &[], &[approved], &[], &me);
         assert!(before.prs.values().all(|p| p.review_requested));
         assert!(after.prs.values().all(|p| !p.review_requested), "already reviewed by me");
-        assert!(diff(&before, &after).is_empty(), "my own approval isn't announced");
+        // Only that it left your queue, which the Activity log notes quietly.
+        let events = diff(&before, &after);
+        assert!(matches!(events.as_slice(), [Event::LeftQueue { why: Left::Reviewed(Review::Approved), pending: false, .. }]), "{events:?}");
+    }
+
+    #[test]
+    fn a_review_request_that_left_the_lists_says_why() {
+        let before = snap(t(3), vec![request()], &[]);
+        let gone = |state: PrState, my_review: Option<Review>| {
+            let mut after = snap(t(0), vec![], &[]);
+            let now = PrSnapshot { state, my_review, ..request() };
+            after.gone.insert(now.id.clone(), now);
+            diff(&before, &after)
+        };
+        let why = |events: Vec<Event>| match events.as_slice() {
+            [Event::LeftQueue { why, pending, .. }] => Some((*why, *pending)),
+            _ => None,
+        };
+        assert_eq!(why(gone(PrState::Merged, Some(Review::Pending))), Some((Left::Merged, true)), "merged without your review");
+        assert_eq!(why(gone(PrState::Declined, Some(Review::Pending))), Some((Left::Declined, true)));
+        assert_eq!(why(gone(PrState::Open, None)), Some((Left::Removed, true)));
+        assert_eq!(gone(PrState::Open, Some(Review::Pending)), [], "still asks you: it only fell out of a list");
+        assert!(diff(&before, &snap(t(0), vec![], &[])).is_empty(), "a failed lookup says nothing");
+    }
+
+    #[test]
+    fn your_own_pr_that_left_the_list_was_merged() {
+        let before = snap(t(3), vec![pr(0)], &[]);
+        let mut after = snap(t(0), vec![], &[]);
+        after.gone.insert(pr(0).id, PrSnapshot { state: PrState::Merged, ..pr(0) });
+        assert!(matches!(diff(&before, &after).as_slice(), [Event::Merged(_)]));
     }
 
     #[test]
