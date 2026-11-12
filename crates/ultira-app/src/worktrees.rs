@@ -4,7 +4,7 @@
 //! rules: a worktree with changes, ignored files you'd lose or an agent at work stays, and a
 //! branch goes only once it's merged.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -21,13 +21,6 @@ use crate::hub::{Hub, View};
 use crate::theme::{self, AMBER, GREEN, TEXT_FAINT, TEXT_MUTED, c};
 use crate::toast::ToastKind;
 use crate::ui::{self, TooltipText};
-
-/// What the Worktrees view remembers while it's open.
-#[derive(Default)]
-pub(crate) struct WorktreesView {
-    /// Sessions without a folder you unticked: the cleanup leaves them running.
-    spared: HashSet<String>,
-}
 
 /// A worktree the cleanup removes, by paths: a rescan renumbers the projects meanwhile.
 struct Job {
@@ -52,7 +45,7 @@ struct Tally {
 impl Hub {
     /// The Agents page, showing every worktree.
     pub(crate) fn show_worktrees(&mut self, cx: &mut Context<Self>) {
-        self.agents_page.worktrees.get_or_insert_default();
+        self.agents_page.worktrees = true;
         self.go_to(View::Agents, cx);
     }
 
@@ -79,11 +72,11 @@ impl Hub {
         self.agent_tracking.orphans.iter().filter(|a| a.pid.is_some_and(ultira_agents::alive)).collect()
     }
 
-    /// What the cleanup takes: the ticked finished worktrees and sessions without a folder.
+    /// What the cleanup takes: the ticked finished worktrees and sessions without a folder, but
+    /// not one still at work or waiting for you.
     fn cleanup_plan(&self) -> (Vec<(usize, &Worktree)>, Vec<&Agent>) {
         let worktrees = self.listed_worktrees().filter(|(i, w)| self.cleanable(*i, w) && !self.cleanup.kept.contains(&w.path)).collect();
-        let spared = self.agents_page.worktrees.as_ref().map(|v| &v.spared);
-        let orphans = self.orphans().into_iter().filter(|a| spared.is_none_or(|s| !s.contains(&a.session_id))).collect();
+        let orphans = self.orphans().into_iter().filter(|a| !busy(a) && !self.cleanup.spared.contains(&a.session_id)).collect();
         (worktrees, orphans)
     }
 
@@ -383,31 +376,28 @@ impl Hub {
             .into_any_element()
     }
 
-    /// A session whose folder is gone: what it was, tick it in or out, or end it now.
+    /// A session whose folder is gone: what it was and how it stands, tick it in or out (not
+    /// while it works or waits for you), or end it now.
     fn render_orphan_row(&self, agent: &Agent, cx: &mut Context<Self>) -> AnyElement {
         let id = agent.session_id.clone();
-        let spared = self.agents_page.worktrees.as_ref().is_some_and(|v| v.spared.contains(&id));
+        let spared = self.cleanup.spared.contains(&id);
         let target = agent.clone();
         let about = [Some(agent.tool.name().to_string()), crate::insight::run_time(agent).map(|d| format!("open {}", crate::insight::duration(d))), agent.usage.map(|u| format!("{} tokens", crate::insight::tokens(u.total())))];
         ui::table_row(SharedString::from(format!("wtv-orphan-{id}")), false)
             .min_h(px(64.))
             .py_2()
             .cursor_default()
-            .child(
-                div()
-                    .id(SharedString::from(format!("wtv-orphan-tick-{id}")))
-                    .flex_shrink_0()
-                    .cursor_pointer()
+            .child(div().id(SharedString::from(format!("wtv-orphan-tick-{id}"))).flex_shrink_0().size(px(18.)).when(!busy(agent), |el| {
+                el.cursor_pointer()
                     .child(ui::checkbox(!spared))
-                    .tooltip_text(if spared { "Left running; tick to end it with the cleanup" } else { "Ends with the cleanup; untick to leave it running" })
+                    .tooltip_text(if spared { "Left running: left out of the cleanup and not suggested until Ultira restarts" } else { "Ends with the cleanup; untick to leave it running" })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let view = this.agents_page.worktrees.get_or_insert_default();
-                        if !view.spared.remove(&id) {
-                            view.spared.insert(id.clone());
+                        if !this.cleanup.spared.remove(&id) {
+                            this.cleanup.spared.insert(id.clone());
                         }
                         cx.notify();
-                    })),
-            )
+                    }))
+            }))
             .child(ui::icon_tile(IconName::Bot, TEXT_FAINT, 32.))
             .child(
                 v_flex()
@@ -417,7 +407,7 @@ impl Hub {
                     .child(ui::truncated(format!("{} · folder gone", crate::projects::short_home(&agent.cwd))).text_size(px(13.)).text_color(c(TEXT_FAINT)))
                     .child(ui::truncated(about.into_iter().flatten().collect::<Vec<_>>().join(" · ")).text_size(px(13.)).text_color(c(TEXT_MUTED))),
             )
-            .child(ui::dot_pill("still running", AMBER))
+            .child(ui::dot_pill(agent.state.label(), crate::agents::state_hex(agent.state)))
             .child(
                 ui::outline_button(SharedString::from(format!("wtv-end-{}", agent.session_id)), Some(IconName::CircleStop), "End session")
                     .h(px(28.))
@@ -431,7 +421,7 @@ impl Hub {
     /// The Agents page's way to the Worktrees view, with a dot while there's something to clean up.
     pub(crate) fn render_worktrees_nav(&self, cx: &mut Context<Self>) -> AnyElement {
         let (planned, ending) = self.cleanup_plan();
-        ui::nav_item("agent-filter-worktrees", IconName::GitFork, "Worktrees", Some(self.listed_worktrees().count()), self.agents_page.worktrees.is_some())
+        ui::nav_item("agent-filter-worktrees", IconName::GitFork, "Worktrees", Some(self.listed_worktrees().count()), self.agents_page.worktrees)
             .when(!planned.is_empty() || !ending.is_empty(), |el| el.child(ui::dot(GREEN, 7.)))
             .on_click(cx.listener(|this, _, _, cx| this.show_worktrees(cx)))
             .into_any_element()
@@ -452,7 +442,7 @@ impl Hub {
         };
         let mut more = Vec::new();
         if inside > 0 {
-            more.push(format!("{} inside ends with it", ui::count(inside, "idle session")));
+            more.push(if inside == 1 { "1 idle session inside ends too".to_string() } else { format!("{inside} idle sessions inside end too") });
         }
         if !planned.is_empty() && !orphans.is_empty() {
             more.push(format!("{} without a folder", ui::count(orphans.len(), "session")));
@@ -497,6 +487,12 @@ impl Tally {
             }
         }
     }
+}
+
+/// Working or waiting for you: the cleanup leaves such a session running, as it leaves the
+/// worktree of one.
+fn busy(agent: &Agent) -> bool {
+    matches!(agent.state, State::Working | State::NeedsInput)
 }
 
 /// "removed 3 worktrees, deleted 1 merged branch and ended 2 Claude sessions", capitalised.

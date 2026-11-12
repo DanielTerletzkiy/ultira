@@ -253,6 +253,22 @@ pub fn alive(pid: u32) -> bool {
     }
 }
 
+/// When a process started, to the second (unix: from `ps`).
+pub(crate) fn started(pid: u32) -> Option<SystemTime> {
+    let out = std::process::Command::new("/bin/ps").args(["-o", "etime=", "-p", &pid.to_string()]).output().ok()?;
+    SystemTime::now().checked_sub(elapsed(String::from_utf8_lossy(&out.stdout).trim())?)
+}
+
+/// `ps`'s elapsed time: `[[dd-]hh:]mm:ss`.
+fn elapsed(etime: &str) -> Option<Duration> {
+    let (days, clock) = match etime.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, etime),
+    };
+    let secs = clock.split(':').try_fold(0, |secs: u64, part| Some(secs * 60 + part.parse::<u64>().ok()?))?;
+    Some(Duration::from_secs(days * 86_400 + secs))
+}
+
 /// Asks a process to quit (unix: SIGTERM), unless it is an app's own executable: quitting that
 /// would take the app's other sessions with it.
 pub(crate) fn terminate(pid: u32) -> Result<(), String> {
@@ -362,5 +378,14 @@ mod tests {
     #[test]
     fn this_process_is_alive() {
         assert!(alive(std::process::id()));
+    }
+
+    #[test]
+    fn elapsed_times_read_like_ps_writes_them() {
+        let secs = |etime| elapsed(etime).map(|d| d.as_secs());
+        assert_eq!([secs("00:07"), secs("05:07"), secs("01:02:03"), secs("2-01:02:03")], [Some(7), Some(307), Some(3723), Some(2 * 86_400 + 3723)]);
+        assert_eq!([secs(""), secs("1-"), secs("x:01")], [None, None, None]);
+        let me = started(std::process::id()).unwrap();
+        assert!(me <= SystemTime::now());
     }
 }

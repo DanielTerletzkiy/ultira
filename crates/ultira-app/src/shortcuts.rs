@@ -155,7 +155,7 @@ impl Hub {
             View::PullRequests => "pulls",
             View::Projects if self.project_open && self.selected.is_some() => "project",
             View::Projects => "projects",
-            View::Agents if self.agents_page.worktrees.is_some() => "worktrees",
+            View::Agents if self.agents_page.worktrees => "worktrees",
             View::Agents => "agents",
             View::Settings => "settings",
         }
@@ -372,14 +372,14 @@ impl Hub {
             self.project_open = false;
         } else if let Some(input) = self.list_search().filter(|i| !i.read(cx).value().is_empty()).cloned() {
             self.clear_search(&input, window, cx);
+        } else if self.view == View::Agents && self.agents_page.worktrees {
+            self.agents_page.worktrees = false;
+        } else if self.view == View::Agents && self.agents_page_peek() {
+            self.agents_page.peek = None;
         } else if self.view == View::Projects && self.project_filter != ProjectFilter::All {
             self.set_project_filter(ProjectFilter::All, cx);
         } else if self.view == View::PullRequests && self.pr_filter != PrFilter::All {
             self.pr_filter = PrFilter::All;
-        } else if self.view == View::Agents && self.agents_page.worktrees.is_some() {
-            self.agents_page.worktrees = None;
-        } else if self.view == View::Agents && self.agents_page.peek.is_some() {
-            self.agents_page.peek = None;
         } else if self.view == View::Agents && self.agents_page.filter != AgentFilter::All {
             self.agents_page.filter = AgentFilter::All;
         }

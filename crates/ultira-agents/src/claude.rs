@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -99,6 +100,10 @@ impl ClaudeCode {
     }
 }
 
+/// How much earlier than its process's start a session file may seem written: `ps` gives the
+/// start to the second.
+const STARTED_SLACK: Duration = Duration::from_secs(2);
+
 impl Source for ClaudeCode {
     fn tool(&self) -> Tool {
         Tool::Claude
@@ -130,11 +135,17 @@ impl Source for ClaudeCode {
     fn end(&self, agent: &Agent) -> Result<(), String> {
         let pid = agent.pid.filter(|p| alive(*p)).ok_or("it has ended already")?;
         // The number must still be this session's: an ended process's pid can be reused.
-        let file = std::fs::read(self.home.join("sessions").join(format!("{pid}.json"))).map_err(|_| "it has ended already")?;
+        let path = self.home.join("sessions").join(format!("{pid}.json"));
+        let file = std::fs::read(&path).map_err(|_| "it has ended already")?;
         let v: Value = serde_json::from_slice(&file).map_err(|e| e.to_string())?;
         let same = v["sessionId"].as_str() == Some(agent.session_id.as_str()) || v["cwd"].as_str().is_some_and(|cwd| Path::new(cwd) == agent.cwd);
         if !same {
             return Err("its process runs another session now".into());
+        }
+        // A session that crashed leaves its file behind, and a later process may get its pid: a
+        // file written before the process started isn't that process's.
+        if modified(&path).zip(crate::started(pid)).is_some_and(|(written, started)| written + STARTED_SLACK < started) {
+            return Err("its process number belongs to another program now".into());
         }
         crate::terminate(pid)
     }
@@ -335,6 +346,28 @@ mod tests {
         assert!(alive(pid));
         claude.end(&mine).unwrap();
         assert!(!sleeper.wait().unwrap().success());
+    }
+
+    #[test]
+    fn leaves_alone_a_process_that_got_a_crashed_sessions_pid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = other.id();
+        let file = sessions.join(format!("{pid}.json"));
+        write(&sessions, &format!("{pid}.json"), serde_json::json!({ "pid": pid, "sessionId": "abc", "cwd": tmp.path(), "status": "idle" }));
+        // Left an hour before this process started, by a session that crashed.
+        let then = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(then).unwrap();
+        let claude = ClaudeCode::at(tmp.path());
+        let agent = claude.agents().pop().unwrap();
+        assert!(claude.end(&agent).is_err());
+        // A signal would have ended it by now (a killed child still counts as alive until reaped).
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(other.try_wait().unwrap().is_none());
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
     #[test]

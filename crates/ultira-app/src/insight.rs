@@ -69,7 +69,8 @@ impl Hub {
             h_flex()
                 .gap_3()
                 .text_size(px(13.))
-                .child(div().w(px(64.)).flex_shrink_0().text_color(c(TEXT_FAINT)).child(at.map(crate::tickets::ago_time).unwrap_or_default()))
+                // Wide enough for a date ("02 Nov 2026"), which a step older than a week shows.
+                .child(div().w(px(84.)).flex_shrink_0().truncate().text_color(c(TEXT_FAINT)).child(at.map(crate::tickets::ago_time).unwrap_or_default()))
                 .child(ui::truncated(who).w(px(92.)).flex_shrink_0().font_medium().text_color(c(TEXT_FAINT)))
                 .child(ui::truncated(text.to_string()).flex_1().text_color(c(hex)))
         };
@@ -93,6 +94,12 @@ impl Hub {
         )
     }
 
+    /// Whether the Agents page shows a peek, for Esc to fold: one unfolded on another page, or
+    /// under a row the filters hide, isn't there to see.
+    pub(crate) fn agents_page_peek(&self) -> bool {
+        self.agents_page.peek.as_ref().is_some_and(|(place, id)| *place == "agents-page" && self.listed_agents().iter().any(|a| a.session_id == *id))
+    }
+
     /// Space on the Agents page: the peek of the row under the cursor.
     pub(crate) fn peek_at_cursor(&mut self, cx: &mut Context<Self>) {
         let id = self.agents_page.cursor.clone();
@@ -100,6 +107,12 @@ impl Hub {
             self.toggle_agent_peek("agents-page", &agent, cx);
         }
     }
+}
+
+/// Whether an agent list has room for the stats and the peek button next to the state: Home's
+/// card and a ticket's side column don't, the agent's own title and place would be cut away.
+pub(crate) fn roomy(place: &str) -> bool {
+    !matches!(place, "home-agent" | "ticket-agent")
 }
 
 /// How long the session has run: since it started, until now or, once it ended, its last sign

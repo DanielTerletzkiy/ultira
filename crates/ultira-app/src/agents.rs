@@ -133,7 +133,7 @@ pub(crate) struct AgentsPage {
     /// The row (where it's listed, session id) whose recent activity is unfolded.
     pub(crate) peek: Option<(&'static str, String)>,
     /// The page shows every worktree instead of the agents.
-    pub(crate) worktrees: Option<crate::worktrees::WorktreesView>,
+    pub(crate) worktrees: bool,
 }
 
 /// What an agent's checkout holds that isn't on the server.
@@ -462,7 +462,7 @@ impl Hub {
         if agent.state == State::Done {
             self.agents_page.filter = AgentFilter::All;
             self.agents_page.project = None;
-            self.agents_page.worktrees = None;
+            self.agents_page.worktrees = false;
             self.agents_page.cursor = Some(agent.session_id.clone());
             self.go_to(View::Agents, cx);
             if !self.agents_page.changes.as_ref().is_some_and(|(id, _)| *id == agent.session_id) {
@@ -608,8 +608,7 @@ impl Hub {
                     )
                     .when_some(said, |el, (text, hex)| el.child(ui::truncated(text).text_size(px(13.)).text_color(c(hex)))),
             )
-            // Home's card is too narrow for more than the state.
-            .when(place != "home-agent", |el| el.child(self.render_agent_stats(place, agent)))
+            .when(crate::insight::roomy(place), |el| el.child(self.render_agent_stats(place, agent)))
             .child(
                 v_flex()
                     .flex_shrink_0()
@@ -618,7 +617,7 @@ impl Hub {
                     .child(ui::dot_pill(agent.state.label(), hex))
                     .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(since)),
             )
-            .when(place != "home-agent", |el| el.child(self.render_peek_button(place, agent, cx)))
+            .when(crate::insight::roomy(place), |el| el.child(self.render_peek_button(place, agent, cx)))
             .child(self.agent_menu(place, agent, cx));
         v_flex()
             .flex_shrink_0()
@@ -768,7 +767,7 @@ impl Hub {
     pub(crate) fn show_agents(&mut self, filter: AgentFilter, cx: &mut Context<Self>) {
         self.agents_page.filter = filter;
         self.agents_page.project = None;
-        self.agents_page.worktrees = None;
+        self.agents_page.worktrees = false;
         self.go_to(View::Agents, cx);
     }
 
@@ -783,7 +782,7 @@ impl Hub {
 
     /// Agents (⌘5): every session with what it asks or said last and what it left behind.
     pub(crate) fn render_agents_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.agents_page.worktrees.is_some() {
+        if self.agents_page.worktrees {
             return self.render_worktrees_page(cx);
         }
         let all: Vec<&Agent> = self.shown_agents().collect();
@@ -822,7 +821,7 @@ impl Hub {
     /// The Agents page's sidebar: by state, then by project.
     pub(crate) fn render_agent_filters(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let all: Vec<&Agent> = self.shown_agents().collect();
-        let agents_shown = self.agents_page.worktrees.is_none();
+        let agents_shown = !self.agents_page.worktrees;
         let mut out = vec![ui::section_label("Show").into_any_element()];
         for filter in AgentFilter::ALL {
             let n = all.iter().filter(|a| filter.matches(a)).count();
@@ -830,7 +829,7 @@ impl Hub {
                 ui::nav_item(SharedString::from(format!("agent-filter-{filter:?}")), filter.icon(), filter.label(), Some(n), agents_shown && self.agents_page.filter == filter)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.agents_page.filter = filter;
-                        this.agents_page.worktrees = None;
+                        this.agents_page.worktrees = false;
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -854,7 +853,7 @@ impl Hub {
                 ui::nav_item(SharedString::from(format!("agent-project-{i}")), IconName::FolderGit2, self.projects[i].name.clone(), Some(n), active)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.agents_page.project = if active { None } else { Some(path.clone()) };
-                        this.agents_page.worktrees = None;
+                        this.agents_page.worktrees = false;
                         cx.notify();
                     }))
                     .into_any_element(),

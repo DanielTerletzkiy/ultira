@@ -43,6 +43,8 @@ pub(crate) struct Armed {
 pub(crate) struct Cleanup {
     /// Worktrees you chose to keep; not suggested again until Ultira restarts.
     pub kept: HashSet<PathBuf>,
+    /// Sessions without a folder you chose to leave running, by id; likewise.
+    pub spared: HashSet<String>,
 }
 
 /// Why a worktree is (or isn't) ready to go.
