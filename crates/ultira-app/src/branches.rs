@@ -50,10 +50,14 @@ impl Row<'_> {
 }
 
 /// The branches a project page lists: the current one, then the default one, then the most
-/// recently committed.
-pub(crate) fn listed_branches(status: &RepoStatus) -> Vec<&str> {
+/// recently committed. One older under the cursor (picked in Cmd-K) takes the last row, so what
+/// Enter switches to shows.
+pub(crate) fn listed_branches<'a>(status: &'a RepoStatus, cursor: Option<&str>) -> Vec<&'a str> {
     let mut branches: Vec<&str> = status.branches.iter().map(String::as_str).collect();
     branches.sort_by_key(|b| (status.branch.as_deref() != Some(b), status.default_branch.as_deref() != Some(b)));
+    if let Some(at) = cursor.and_then(|c| branches.iter().position(|b| *b == c)).filter(|at| *at >= MAX_BRANCHES) {
+        branches.swap(MAX_BRANCHES - 1, at);
+    }
     branches.truncate(MAX_BRANCHES);
     branches
 }
@@ -70,7 +74,7 @@ fn put_back<T>(rows: &mut Vec<T>, mut deleted: Vec<(usize, T)>) {
 impl Hub {
     /// The listed branches with the ones deleted from the page back in the rows they had.
     fn branch_rows<'a>(&'a self, index: usize, status: &'a RepoStatus) -> Vec<Row<'a>> {
-        let mut rows: Vec<Row> = listed_branches(status).into_iter().map(Row::Branch).collect();
+        let mut rows: Vec<Row> = listed_branches(status, self.branch_cursor.as_deref()).into_iter().map(Row::Branch).collect();
         let repo = &self.projects[index].path;
         put_back(&mut rows, self.deleted_branches.iter().filter(|d| d.repo == *repo && !status.branches.contains(&d.branch.name)).map(|d| (d.row, Row::Deleted(d))).collect());
         rows
@@ -377,7 +381,7 @@ impl Hub {
     /// j/k on a project page: through its branches as listed.
     pub(crate) fn move_branch_cursor(&mut self, by: isize) {
         let Some(status) = self.selected_project().and_then(|p| p.status.as_ref()) else { return };
-        let branches = listed_branches(status);
+        let branches = listed_branches(status, self.branch_cursor.as_deref());
         if branches.is_empty() {
             return;
         }
@@ -400,7 +404,18 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::put_back;
+    use super::{MAX_BRANCHES, listed_branches, put_back};
+
+    #[test]
+    fn an_older_branch_under_the_cursor_is_listed() {
+        let branches: Vec<String> = (0..MAX_BRANCHES + 5).map(|n| format!("b{n}")).collect();
+        let status = ultira_git::RepoStatus { branches, ..Default::default() };
+        let old = format!("b{}", MAX_BRANCHES + 2);
+        assert!(!listed_branches(&status, None).contains(&old.as_str()));
+        let listed = listed_branches(&status, Some(&old));
+        assert_eq!((listed.len(), listed.last().copied()), (MAX_BRANCHES, Some(old.as_str())));
+        assert_eq!(listed_branches(&status, Some("b3")), listed_branches(&status, None), "a listed one stays where it is");
+    }
 
     #[test]
     fn deleted_branches_keep_their_rows() {

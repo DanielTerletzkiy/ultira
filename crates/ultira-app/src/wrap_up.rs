@@ -538,18 +538,22 @@ impl Hub {
                 Place::Worktree { path: wt.path.clone(), missing: wt.missing, dirty: wt.dirty_files, agent }
             }
         };
-        let mut into: Vec<u64> = self
-            .known_prs()
-            .filter(|p| p.state.is_open() && p.target_branch.as_ref() == Some(&branch) && !p.same_as(&sheet.pr) && self.pr_in_project(p, index))
-            .map(|p| p.number)
-            .collect();
-        into.sort_unstable();
-        into.dedup();
-        let lasting = match into.as_slice() {
+        // Deleting origin's branch would decline the PRs going into it, and those coming from it.
+        let open_prs = |going: fn(&PullRequest, &str) -> bool| {
+            let mut numbers: Vec<u64> = self.known_prs().filter(|p| p.state.is_open() && going(p, &branch) && !p.same_as(&sheet.pr) && self.pr_in_project(p, index)).map(|p| p.number).collect();
+            numbers.sort_unstable();
+            numbers.dedup();
+            numbers
+        };
+        let into = open_prs(|p, branch| p.target_branch.as_deref() == Some(branch));
+        let from = open_prs(|p, branch| p.source_branch.as_deref() == Some(branch) && !p.from_fork);
+        let lasting = match (into.as_slice(), from.as_slice()) {
             _ if status.default_branch.as_ref() == Some(&branch) => Some(format!("it's {}'s default branch", project.name)),
-            [] => None,
-            [n] => Some(format!("#{n} goes into it")),
-            more => Some(format!("{} open pull requests go into it", more.len())),
+            ([n], _) => Some(format!("#{n} goes into it")),
+            ([_, ..], _) => Some(format!("{} open pull requests go into it", into.len())),
+            ([], [n]) => Some(format!("#{n} still comes from it")),
+            ([], [_, ..]) => Some(format!("{} open pull requests still come from it", from.len())),
+            ([], []) => None,
         };
         Some(Leftovers { project: project.name.clone(), branch, number: sheet.pr.number, provider: sheet.pr.provider.label(), yours: self.authored_by_you(&sheet.pr), local, behind, place, lasting })
     }

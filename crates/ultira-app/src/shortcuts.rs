@@ -14,6 +14,7 @@ use ultira_atlassian::IssueSummary;
 use crate::hub::{Hub, ProjectFilter, View};
 use crate::agents::AgentFilter;
 use crate::modal::ModalElement;
+use crate::nav::{Back, Forward};
 use crate::pulls::{PrFilter, PrTab};
 use crate::theme::{BORDER, CARD, TEXT_FAINT, TEXT_MUTED, c};
 use crate::ui;
@@ -111,6 +112,8 @@ fn table() -> Vec<Shortcut> {
         s!("cmd-,", "⌘,", GoSettings, Scope::Always, "Open Settings"),
         s!("cmd-k", "⌘K", SearchEverything, Scope::Always, "Search everything or run a command (type > for commands only)"),
         s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
+        s!("cmd-[", "⌘[", Back, Scope::Always, "Back to the page before"),
+        s!("cmd-]", "⌘]", Forward, Scope::Always, "Forward again"),
         s!("escape", "Esc", Dismiss, Scope::Always, "Clear the search or filter · leave the field · close · back to the list"),
         // macOS delivers the produced character (Shift+/ on US, Shift+ß on German) as `?`.
         s!("?", "?", ToggleShortcuts, Scope::Anywhere, "Show these shortcuts"),
@@ -207,6 +210,9 @@ impl Hub {
             return;
         }
         self.focused_page = page;
+        // The page you left drew these: unseen, Esc would close them before anything you see.
+        self.close_answer_box(cx);
+        self.confirm_remove = None;
         // A page that changes under the palette (a ticket finished loading) leaves you typing
         // there; Esc then gives focus to the page, the field you came from may be gone. Under a
         // dialog, the page gets focus when the dialog closes.

@@ -259,7 +259,8 @@ impl Hub {
         }
 
         if !blocked.is_empty() {
-            out.push(needs_header("needs-blocked-header", "Your PRs blocked", blocked.len().to_string()).into_any_element());
+            // All of them, as Home and the PR page count them; the rows leave out those under an agent.
+            out.push(needs_header("needs-blocked-header", "Your PRs blocked", self.blocked_mine().len().to_string()).into_any_element());
         }
         let me = self.me_names();
         for pr in blocked.into_iter().take(3) {

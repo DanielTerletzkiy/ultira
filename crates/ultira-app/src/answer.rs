@@ -140,12 +140,13 @@ impl Hub {
         cx.notify();
     }
 
-    /// The permission request a session's row shows: the oldest whose call the transcript still
-    /// shows open (one answered in the session a moment ago may not be let go yet).
+    /// The permission request a session's row shows: the newest whose call the transcript still
+    /// shows open, else the newest. A session shows one prompt at a time, the latest; one
+    /// answered in the session a moment ago may not be let go yet.
     pub(crate) fn current_ask(&self, session_id: &str) -> Option<&Ask> {
         let open = self.agents.iter().find(|a| a.session_id == session_id).map_or(&[][..], |a| a.open_calls.as_slice());
         let mut asks = self.answering.asks.iter().filter(|a| a.session_id == session_id);
-        asks.clone().find(|a| open.contains(&a.key)).or_else(|| asks.next())
+        asks.clone().rfind(|a| open.contains(&a.key)).or_else(|| asks.next_back())
     }
 
     /// A permission prompt put to Ultira by Claude Code's hook: on the agent's row until answered
@@ -159,6 +160,11 @@ impl Hub {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
         self.answering.last_id = (self.answering.last_id + 1).max(now);
         let key = ultira_agents::call_key(tool, &input);
+        // The same call asked again was answered in the session: the transcript can't tell the
+        // two apart, so the earlier one would pass for open.
+        let (asked_again, asks): (Vec<Ask>, Vec<Ask>) = std::mem::take(&mut self.answering.asks).into_iter().partition(|a| a.session_id == session_id && a.key == key);
+        self.answering.asks = asks;
+        self.let_go(asked_again, cx);
         // Allow once and Deny come up in the palette above what the highlight is on.
         let highlighted = self.palette_highlight(cx);
         self.answering.asks.push(Ask { id: self.answering.last_id, session_id: session_id.into(), tool: tool.into(), input, key, at: Instant::now(), reply });
@@ -195,6 +201,11 @@ impl Hub {
         let agents = &self.agents;
         let (open, released): (Vec<Ask>, Vec<Ask>) = std::mem::take(&mut self.answering.asks).into_iter().partition(|ask| still_open(ask, agents.iter().find(|a| a.session_id == ask.session_id)));
         self.answering.asks = open;
+        self.let_go(released, cx);
+    }
+
+    /// Drops requests no longer held: their hooks end without an answer.
+    fn let_go(&mut self, released: Vec<Ask>, cx: &mut App) {
         for ask in released {
             crate::sandbox::dismiss_notification(cx, &ask.link().tag());
         }
@@ -337,8 +348,11 @@ impl Hub {
     }
 
     /// Opens the reply box a notification asked for (see [`Answering::reply_asked`]); after the
-    /// page took focus, so the box keeps it.
+    /// page took focus, so the box keeps it, and once no overlay has the keyboard.
     pub(crate) fn open_asked_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         let Some(id) = self.answering.reply_asked.take() else { return };
         if let Some(agent) = self.agents.iter().find(|a| a.session_id == id).cloned() {
             self.open_answer_box(&agent, Purpose::Reply, window, cx);
@@ -656,13 +670,13 @@ fn ask_note(agent: &Agent, ask: &Ask, place: String) -> SystemNotification {
 
 /// Whether the prompt behind `ask` is still up: its session waits on a permission and the call is
 /// still without a result (when the transcript shows calls at all). A fresh request may not show
-/// in the session's files yet; one older than the hook's timeout has no hook left to answer.
+/// in the session's files yet; one older than the hook's wait has no hook left to answer.
 fn still_open(ask: &Ask, agent: Option<&Agent>) -> bool {
     let age = ask.at.elapsed();
     if age < SETTLING {
         return true;
     }
-    age < ultira_mcp::hook::TIMEOUT && agent.is_some_and(|a| a.state == State::NeedsInput && (a.open_calls.is_empty() || a.open_calls.contains(&ask.key)))
+    age < ultira_mcp::hook::WAIT && agent.is_some_and(|a| a.state == State::NeedsInput && (a.open_calls.is_empty() || a.open_calls.contains(&ask.key)))
 }
 
 /// What a request asks, in two lines: the tool with its own description, and exactly what it

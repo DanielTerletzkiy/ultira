@@ -231,6 +231,9 @@ impl Hub {
         palette.lookups.insert(key.clone(), Lookup::Running);
         let k = key.clone();
         self.background(cx, move || jira.issue(&k).map(|issue| issue.summary), move |this, result, _| {
+            if let Err(err) = &result {
+                this.jira_refused(err);
+            }
             if let Some(palette) = this.palette.as_mut() {
                 palette.lookups.insert(key, Lookup::of(result));
             }

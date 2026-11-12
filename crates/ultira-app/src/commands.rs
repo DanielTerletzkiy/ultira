@@ -281,6 +281,8 @@ impl Hub {
     pub(crate) fn global_commands(&self) -> Vec<Command> {
         let mut commands: Vec<Command> = crate::shortcuts::palette_actions(self.page_id())
             .into_iter()
+            // Without a ticket there is no Ticket tab to go to: the key does nothing then.
+            .filter(|(_, _, action)| self.pr_ticket().is_some() || !action.as_any().is::<crate::shortcuts::TabTicket>())
             .map(|(label, keys, action)| Command::new(IconName::Zap, label, move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)).keys(Some(keys)))
             .collect();
         commands.push(Command::new(IconName::FolderGit2, "Go to Agents › Worktrees", |this, _, cx| this.show_worktrees(cx)));

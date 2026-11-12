@@ -405,9 +405,10 @@ impl Hub {
         self.reviewing.pull_requests.iter().any(|p| p.identity() == pr.identity()).then(|| self.queue_of(pr))
     }
 
-    /// The review requests by queue (Needs you first), most recently updated first within each.
+    /// The open review requests by queue (Needs you first), most recently updated first within
+    /// each: one declined from Ultira leaves at once, not at the next check.
     pub(crate) fn review_queue(&self) -> Vec<(Queue, &PullRequest)> {
-        let mut prs: Vec<(Queue, &PullRequest)> = self.reviewing.pull_requests.iter().map(|pr| (self.queue_of(pr), pr)).collect();
+        let mut prs: Vec<(Queue, &PullRequest)> = self.reviewing.pull_requests.iter().filter(|pr| pr.state.is_open()).map(|pr| (self.queue_of(pr), pr)).collect();
         prs.sort_by(|(qa, a), (qb, b)| qa.cmp(qb).then_with(|| b.updated.cmp(&a.updated)));
         prs
     }
@@ -453,9 +454,10 @@ impl Hub {
         crate::tickets::priority_rank(priority.as_deref())
     }
 
-    /// An overview list's size for a label, "—" while it isn't known.
+    /// An overview list's open PRs for a label, "—" while it isn't known. One closed from
+    /// Ultira stays listed until the next check.
     pub(crate) fn overview_count(&self, found: &Found) -> String {
-        if self.overview_known(found) { found.pull_requests.len().to_string() } else { "—".into() }
+        if self.overview_known(found) { found.pull_requests.iter().filter(|pr| pr.state.is_open()).count().to_string() } else { "—".into() }
     }
 
     /// Notes which providers just answered the review requests in full. `scanned_cloud`: whether

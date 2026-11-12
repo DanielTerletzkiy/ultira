@@ -1,4 +1,5 @@
-//! Back/forward history, like a browser: the mouse's side buttons and ⌘[ / ⌘].
+//! Back/forward history, like a browser: the mouse's side buttons and ⌘[ / ⌘] (bound with the
+//! other shortcuts).
 //! Pages are recorded as they are shown, so every way of getting somewhere (rail, sidebar,
 //! tables, notifications) is covered without each of them knowing about history.
 
@@ -11,13 +12,6 @@ use crate::hub::{Hub, View};
 actions!(ultira, [Back, Forward]);
 
 const MAX_PAGES: usize = 100;
-
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-[", Back, None),
-        KeyBinding::new("cmd-]", Forward, None),
-    ]);
-}
 
 /// What is on screen: a view, plus the ticket or project page open in it.
 #[derive(Debug, Clone, PartialEq, Eq)]

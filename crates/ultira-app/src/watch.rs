@@ -387,13 +387,9 @@ impl Reviewed {
         let mut changed = false;
         for pr in prs {
             let (Some(head), Some(mine)) = (&pr.head, pr.my_review(me)) else { continue };
-            let verdict = match mine.review {
-                Review::Approved => "approved",
-                Review::ChangesRequested => "changes",
-                Review::Pending => {
-                    changed |= self.verdicts.remove(&pr.identity()).is_some();
-                    continue;
-                }
+            let Some(verdict) = verdict(mine.review) else {
+                changed |= self.verdicts.remove(&pr.identity()).is_some();
+                continue;
             };
             if self.verdicts.get(&pr.identity()).is_none_or(|(was, ..)| was != verdict) {
                 self.verdicts.insert(pr.identity(), (verdict.to_string(), head.clone(), now.timestamp()));
@@ -401,15 +397,40 @@ impl Reviewed {
             }
         }
         if changed {
-            let cutoff = (now - Duration::days(LEDGER_DAYS)).timestamp();
-            self.verdicts.retain(|_, (.., at)| *at >= cutoff);
-            save(self.path.as_ref(), &json!(self.verdicts));
+            self.save(now);
         }
+    }
+
+    /// Notes `review`, which you just gave on `pr`'s head from Ultira (`Pending`: took back),
+    /// even when it says what your last one did: taken back and given again between two checks,
+    /// it is still on the new head.
+    pub fn gave(&mut self, pr: &PullRequest, review: Review, now: DateTime<Utc>) {
+        match (verdict(review), &pr.head) {
+            (Some(verdict), Some(head)) => self.verdicts.insert(pr.identity(), (verdict.to_string(), head.clone(), now.timestamp())),
+            (Some(_), None) => return,
+            (None, _) => self.verdicts.remove(&pr.identity()),
+        };
+        self.save(now);
+    }
+
+    fn save(&mut self, now: DateTime<Utc>) {
+        let cutoff = (now - Duration::days(LEDGER_DAYS)).timestamp();
+        self.verdicts.retain(|_, (.., at)| *at >= cutoff);
+        save(self.path.as_ref(), &json!(self.verdicts));
     }
 
     /// The commit your standing verdict on `pr` was on.
     pub fn commit(&self, pr: &PullRequest) -> Option<&str> {
         self.verdicts.get(&pr.identity()).map(|(_, commit, _)| commit.as_str())
+    }
+}
+
+/// How [`Reviewed`] stores a verdict; none for `Pending`.
+fn verdict(review: Review) -> Option<&'static str> {
+    match review {
+        Review::Approved => Some("approved"),
+        Review::ChangesRequested => Some("changes"),
+        Review::Pending => None,
     }
 }
 
@@ -812,6 +833,14 @@ mod tests {
         pr.reviewers[0].review = Review::Pending;
         reviewed.observe([&pr].into_iter(), &me, t(0));
         assert_eq!(reviewed.commit(&pr), None);
+
+        pr.reviewers[0].review = Review::Approved;
+        reviewed.observe([&pr].into_iter(), &me, t(0));
+        pr.head = Some("ccc333".into());
+        reviewed.gave(&pr, Review::Approved, t(0));
+        assert_eq!(reviewed.commit(&pr), Some("ccc333"), "approved again from Ultira, unseen in between");
+        reviewed.gave(&pr, Review::Pending, t(0));
+        assert_eq!(reviewed.commit(&pr), None, "taken back");
     }
 
     #[test]

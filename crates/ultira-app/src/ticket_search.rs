@@ -64,6 +64,9 @@ impl Hub {
         palette.text.asked = Some(query.clone());
         let q = query.clone();
         self.background(cx, move || jira.search_text(&q, MAX_HITS), move |this, result, cx| {
+            if let Err(err) = &result {
+                this.jira_refused(err);
+            }
             let highlighted = this.palette_highlight(cx);
             if let Some(palette) = this.palette.as_mut() {
                 // A failed search just finds nothing more: the loaded lists still answer.

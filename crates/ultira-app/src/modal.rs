@@ -139,8 +139,9 @@ impl Hub {
         self.top_modal().is_some()
     }
 
-    /// On every render: keeps the keyboard in the topmost overlay, which takes focus when it
-    /// opens and back when what had focus inside it went away, and says whether one is open.
+    /// On every render: keeps the keyboard in the topmost overlay, whose first field takes focus
+    /// when it opens and back when focus left it (to a field behind it, or one that went away),
+    /// and says whether one is open.
     /// When the last one closes, the page gets focus back, unless closing it put focus somewhere
     /// on purpose (the launcher).
     pub(crate) fn hold_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -152,11 +153,9 @@ impl Hub {
             }
             return false;
         };
-        if self.held.as_ref() != Some(&top.panel) {
+        if self.held.as_ref() != Some(&top.panel) || !top.panel.contains_focused(window, cx) {
             window.focus(top.first.as_ref().unwrap_or(&top.panel), cx);
             self.held = Some(top.panel);
-        } else if !top.panel.contains_focused(window, cx) {
-            window.focus(&top.panel, cx);
         }
         true
     }

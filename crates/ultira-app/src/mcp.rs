@@ -5,8 +5,10 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use serde_json::Value;
@@ -488,12 +490,13 @@ fn serve(stream: std::os::unix::net::UnixStream, tx: Sender<McpCall>) {
             Ok(request) => {
                 let (reply, answer): (Reply, Receiver<Result<String, String>>) = mpsc::channel();
                 let call = McpCall { tool: request["tool"].as_str().unwrap_or_default().to_string(), args: request["args"].clone(), reply };
-                // A permission prompt waits for you; it ends sooner when let go (answered elsewhere).
-                let wait = if call.tool == ultira_mcp::hook::PERMISSION_REQUEST { ultira_mcp::hook::TIMEOUT } else { ANSWER_TIMEOUT };
+                // A permission prompt waits for you; it ends sooner when let go (answered elsewhere)
+                // or when its hook goes away.
+                let (wait, gone) = if call.tool == ultira_mcp::hook::PERMISSION_REQUEST { (ultira_mcp::hook::TIMEOUT, Some(hang_up(&writer))) } else { (ANSWER_TIMEOUT, None) };
                 if tx.send(call).is_err() {
                     return;
                 }
-                answer.recv_timeout(wait).unwrap_or_else(|_| Err("Ultira didn't answer in time.".into()))
+                await_answer(&answer, wait, gone.as_deref())
             }
             Err(e) => Err(format!("bad request: {e}")),
         };
@@ -503,9 +506,60 @@ fn serve(stream: std::os::unix::net::UnixStream, tx: Sender<McpCall>) {
     }
 }
 
+/// Set once the client hangs up: a hook that gave up, or that Claude Code let go when the
+/// prompt was answered in the terminal. A hook sends nothing after its request, so the read only
+/// ever ends with the connection.
+#[cfg(unix)]
+fn hang_up(stream: &std::os::unix::net::UnixStream) -> Arc<AtomicBool> {
+    use std::io::Read;
+    let gone = Arc::new(AtomicBool::new(false));
+    if let Ok(mut peer) = stream.try_clone() {
+        let flag = gone.clone();
+        std::thread::spawn(move || {
+            let _ = peer.read(&mut [0]);
+            flag.store(true, Ordering::Relaxed);
+        });
+    }
+    gone
+}
+
+/// The app's answer, for up to `wait`. Once the client is `gone` nobody waits for it: dropping
+/// the receiver tells whoever answers in Ultira so, instead of claiming it went through.
+#[cfg(unix)]
+fn await_answer(answer: &Receiver<Result<String, String>>, wait: Duration, gone: Option<&AtomicBool>) -> Result<String, String> {
+    let until = Instant::now() + wait;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match answer.recv_timeout(left.min(Duration::from_secs(1))) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Timeout) if !left.is_zero() && !gone.is_some_and(|g| g.load(Ordering::Relaxed)) => {}
+            Err(_) => return Err("Ultira didn't answer in time.".into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Registration, parse_registration};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_ends_when_let_go_or_hung_up() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let hour = Duration::from_secs(3600);
+        let (reply, answer) = mpsc::channel();
+        reply.send(Ok("allow".to_string())).unwrap();
+        assert_eq!(super::await_answer(&answer, hour, None), Ok("allow".into()));
+        drop(reply);
+        let at = Instant::now();
+        assert!(super::await_answer(&answer, hour, None).is_err(), "let go: nothing will answer");
+        let (_reply, answer) = mpsc::channel::<Result<String, String>>();
+        assert!(super::await_answer(&answer, hour, Some(&AtomicBool::new(true))).is_err(), "the hook went away");
+        assert!(at.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn registration_is_read_from_claude_codes_user_config() {

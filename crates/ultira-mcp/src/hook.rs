@@ -20,7 +20,7 @@ pub const PERMISSION_REQUEST: &str = "permission_request";
 pub const TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// The hook stops waiting a little before Claude Code would kill it.
-const WAIT: Duration = Duration::from_secs(3570);
+pub const WAIT: Duration = Duration::from_secs(3570);
 
 /// An answer given in Ultira.
 #[derive(Debug, Clone, PartialEq, Eq)]

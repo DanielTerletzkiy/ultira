@@ -101,16 +101,6 @@ impl Act {
             _ => None,
         }
     }
-
-    /// The provider counts what it posts among the PR's comments (GitHub doesn't count what a
-    /// review says).
-    fn counted(&self, provider: Provider) -> bool {
-        match self {
-            Act::Comment(_) | Act::RequestChanges(_) => provider != Provider::GitHub,
-            Act::Reply(to, _) => provider != Provider::GitHub || to.thread.is_some(),
-            _ => false,
-        }
-    }
 }
 
 /// "Decline", or GitHub's "Close".
@@ -224,15 +214,22 @@ impl Hub {
             match result {
                 Ok(()) => {
                     this.toast_about(pr.repo.clone(), ToastKind::Done, act.done(&pr), None);
+                    match &act {
+                        Act::Approve => this.reviewed.gave(&pr, Review::Approved, chrono::Utc::now()),
+                        Act::RequestChanges(_) => this.reviewed.gave(&pr, Review::ChangesRequested, chrono::Utc::now()),
+                        Act::Withdraw(_) => this.reviewed.gave(&pr, Review::Pending, chrono::Utc::now()),
+                        _ => {}
+                    }
                     if matches!(act, Act::Decline) {
                         this.closed_here.insert(pr.identity());
                     }
                     if let Some(comment) = sent {
-                        this.posted(&pr, comment, act.counted(pr.provider));
+                        this.posted(&pr, comment);
                     }
                 }
                 // The request stands; only its reason has to go again, as a comment.
                 Err((why, true)) => {
+                    this.reviewed.gave(&pr, Review::ChangesRequested, chrono::Utc::now());
                     let text = act.text().map(|(text, _)| text.to_string()).unwrap_or_default();
                     this.toast_about(pr.repo.clone(), ToastKind::Failed, format!("Requested changes on #{}, but the reason didn't post: {why}", pr.number), None);
                     this.write_again(&pr, Compose::Comment, text, format!("The reason didn't post: {why}. Send it as a comment."), cx);
@@ -286,18 +283,16 @@ impl Hub {
         self.review.busy.iter().any(|r| r.pr == id)
     }
 
-    /// A comment of yours the provider took: listed until the next fetch has it, and, where
-    /// the provider counts it (`counted`), counted, and not announced as new.
-    fn posted(&mut self, pr: &PullRequest, comment: Comment, counted: bool) {
+    /// A comment of yours the provider took: listed until the next fetch has it, counted, and
+    /// not announced as new. Every provider counts it, GitHub a review's text too.
+    fn posted(&mut self, pr: &PullRequest, comment: Comment) {
         let id = pr.identity();
         if let Some(comments) = self.pr_comments.get_mut(&id) {
             comments.add_posted(comment);
         }
-        if counted {
-            self.edit_pr(&id, |pr| pr.comments = pr.comments.map(|n| n + 1));
-            if let Some(seen) = self.watch.as_mut().and_then(|w| w.prs.get_mut(&id)) {
-                seen.comments = seen.comments.map(|n| n + 1);
-            }
+        self.edit_pr(&id, |pr| pr.comments = pr.comments.map(|n| n + 1));
+        if let Some(seen) = self.watch.as_mut().and_then(|w| w.prs.get_mut(&id)) {
+            seen.comments = seen.comments.map(|n| n + 1);
         }
     }
 
@@ -557,7 +552,7 @@ impl Hub {
     /// window) and gives it focus once; focus left in one that went away returns to the page, so
     /// its keys work again.
     pub(crate) fn settle_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.composer_shown();
+        let (shown, overlay) = (self.composer_shown(), self.overlay_open());
         let Some(open) = self.review.composer.as_mut().filter(|_| shown) else {
             if std::mem::take(&mut self.review.had_focus) {
                 window.focus(&self.focus, cx);
@@ -584,7 +579,8 @@ impl Hub {
                 open.text.insert(text).clone()
             }
         };
-        if !std::mem::replace(&mut open.focused, true) {
+        // Not behind an overlay, which has the keyboard: once it closes.
+        if !overlay && !std::mem::replace(&mut open.focused, true) {
             text.update(cx, |text, cx| text.focus(window, cx));
         }
         self.review.had_focus = text.read(cx).focus_handle(cx).is_focused(window);
@@ -835,13 +831,9 @@ mod tests {
     }
 
     #[test]
-    fn only_counted_comments_are_counted() {
-        let thread = |thread| Comment { author: "kim".into(), text: String::new(), created: String::new(), thread, file: None, verdict: None };
-        assert!(Act::Comment("x".into()).counted(Provider::BitbucketCloud));
-        assert!(!Act::Comment("x".into()).counted(Provider::GitHub), "a review's text isn't a comment to GitHub");
-        assert!(Act::Reply(thread(Some(10)), "x".into()).counted(Provider::GitHub), "a reply on the diff is");
-        assert!(!Act::Reply(thread(None), "x".into()).counted(Provider::GitHub));
-        assert!(!Act::Withdraw(Review::Approved).counted(Provider::BitbucketCloud));
-        assert!(matches!(Act::Reply(thread(None), "x".into()).text(), Some(("x", Compose::Reply(_)))));
+    fn a_reply_that_didnt_post_is_written_again_as_a_reply() {
+        let to = Comment { author: "kim".into(), text: String::new(), created: String::new(), thread: None, file: None, verdict: None };
+        assert!(matches!(Act::Reply(to, "x".into()).text(), Some(("x", Compose::Reply(_)))));
+        assert!(Act::Withdraw(Review::Approved).text().is_none());
     }
 }

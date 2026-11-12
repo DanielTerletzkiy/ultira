@@ -9,7 +9,7 @@ use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, Pr
 const API: &str = "https://api.github.com";
 /// The most a list request may ask GitHub for.
 const PAGE: u64 = 100;
-/// Pages of a PR's reviews the preview reads at most.
+/// Pages of a PR's reviews Ultira reads at most.
 const REVIEW_PAGES: u64 = 10;
 
 pub struct GitHub {
@@ -103,31 +103,14 @@ impl GitHub {
         pr.target_branch = v["base"]["ref"].as_str().map(str::to_string);
         // A deleted fork leaves `head.repo` null: still not origin's branch.
         pr.from_fork = v["head"]["repo"]["full_name"].as_str() != v["base"]["repo"]["full_name"].as_str();
-        let reviews = http::get(&self.agent, &format!("{base}/reviews?per_page=100"), &self.auth)?;
+        let reviews = self.reviews(pr)?;
         // What reviews said is in the conversation the preview lists, so it counts as comments.
-        let said = conversation(&[], std::slice::from_ref(&reviews), &Value::Null).len() as u64;
+        let said = conversation(&[], &reviews, &Value::Null).len() as u64;
         let comments = v["comments"].as_u64().unwrap_or(0) + v["review_comments"].as_u64().unwrap_or(0) + said;
         pr.comments = Some(comments as u32);
 
         // Latest verdict per reviewer, plus requested reviewers who haven't answered yet.
-        let mut verdicts: Vec<Reviewer> = Vec::new();
-        for r in reviews.as_array().into_iter().flatten() {
-            let (Some(name), Some(state)) = (r["user"]["login"].as_str(), r["state"].as_str()) else { continue };
-            let avatar = r["user"]["avatar_url"].as_str().map(str::to_string);
-            let review = match state {
-                "APPROVED" => Review::Approved,
-                "CHANGES_REQUESTED" => Review::ChangesRequested,
-                // A dismissed verdict leaves none, not the one before it.
-                "DISMISSED" => {
-                    verdicts.retain(|v| v.name != name);
-                    continue;
-                }
-                _ => continue,
-            };
-            let commit = r["commit_id"].as_str().map(str::to_string);
-            verdicts.retain(|v| v.name != name);
-            verdicts.push(Reviewer { name: name.into(), review, avatar, commit });
-        }
+        let mut verdicts = verdicts(&reviews);
         for r in v["requested_reviewers"].as_array().into_iter().flatten() {
             if let Some(name) = r["login"].as_str()
                 && !verdicts.iter().any(|v| v.name == name)
@@ -177,7 +160,14 @@ impl GitHub {
                 pages.push(page(last)?);
             }
         }
-        // Nothing counts the reviews to jump to their last page by: read on while pages come full.
+        let reviews = self.reviews(pr)?;
+        let diff = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/comments?sort=created&direction=desc&per_page=20", pr.repo, pr.number), &self.auth)?;
+        Ok(conversation(&pages, &reviews, &diff))
+    }
+
+    /// The PR's reviews, page by page, oldest first: the latest verdicts are on the last pages.
+    /// Nothing counts them to jump there by, so this reads on while pages come full.
+    fn reviews(&self, pr: &PullRequest) -> Result<Vec<Value>> {
         let mut reviews = Vec::new();
         for n in 1..=REVIEW_PAGES {
             let page = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/reviews?per_page={PAGE}&page={n}", pr.repo, pr.number), &self.auth)?;
@@ -187,8 +177,7 @@ impl GitHub {
                 break;
             }
         }
-        let diff = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/comments?sort=created&direction=desc&per_page=20", pr.repo, pr.number), &self.auth)?;
-        Ok(conversation(&pages, &reviews, &diff))
+        Ok(reviews)
     }
 
     pub fn approve(&self, pr: &PullRequest) -> Result<()> {
@@ -259,7 +248,7 @@ impl GitHub {
     /// with write access to the repository may do.
     pub fn dismiss(&self, pr: &PullRequest, was: Review) -> Result<()> {
         let me = self.me()?;
-        let reviews = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/reviews?per_page={PAGE}", pr.repo, pr.number), &self.auth)?;
+        let reviews = self.reviews(pr)?;
         let review = standing_review(&reviews, &me, was).context("GitHub has no verdict of yours on it to take back")?;
         self.send(dismiss_call(pr, review)).map(drop)
     }
@@ -307,12 +296,35 @@ fn ready_call(node_id: &str) -> Call {
 
 /// Your review that gave `was`, while it is still your verdict: a later approval, change request
 /// or dismissal replaces it, a comment doesn't.
-fn standing_review(reviews: &Value, me: &str, was: Review) -> Option<u64> {
+fn standing_review(reviews: &[Value], me: &str, was: Review) -> Option<u64> {
     let state = if was == Review::Approved { "APPROVED" } else { "CHANGES_REQUESTED" };
-    let latest = reviews.as_array()?.iter().rfind(|r| {
+    let latest = reviews.iter().flat_map(|page| page.as_array().into_iter().flatten()).rfind(|r| {
         r["user"]["login"].as_str().is_some_and(|login| login.eq_ignore_ascii_case(me)) && matches!(r["state"].as_str(), Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"))
     })?;
     if latest["state"].as_str() == Some(state) { latest["id"].as_u64() } else { None }
+}
+
+/// Each reviewer's latest verdict across the pages of reviews, oldest first.
+fn verdicts(reviews: &[Value]) -> Vec<Reviewer> {
+    let mut verdicts: Vec<Reviewer> = Vec::new();
+    for r in reviews.iter().flat_map(|page| page.as_array().into_iter().flatten()) {
+        let (Some(name), Some(state)) = (r["user"]["login"].as_str(), r["state"].as_str()) else { continue };
+        let avatar = r["user"]["avatar_url"].as_str().map(str::to_string);
+        let review = match state {
+            "APPROVED" => Review::Approved,
+            "CHANGES_REQUESTED" => Review::ChangesRequested,
+            // A dismissed verdict leaves none, not the one before it.
+            "DISMISSED" => {
+                verdicts.retain(|v| v.name != name);
+                continue;
+            }
+            _ => continue,
+        };
+        let commit = r["commit_id"].as_str().map(str::to_string);
+        verdicts.retain(|v| v.name != name);
+        verdicts.push(Reviewer { name: name.into(), review, avatar, commit });
+    }
+    verdicts
 }
 
 /// The first method the repository allows. The flags are only there for those who may push to
@@ -486,11 +498,25 @@ mod tests {
     #[test]
     fn only_a_standing_verdict_can_be_taken_back() {
         let review = |id: u64, who: &str, state: &str| serde_json::json!({ "id": id, "user": { "login": who }, "state": state });
-        let reviews = serde_json::json!([review(1, "Me", "CHANGES_REQUESTED"), review(2, "me", "APPROVED"), review(3, "me", "COMMENTED"), review(4, "kim", "APPROVED")]);
+        let reviews = [serde_json::json!([review(1, "Me", "CHANGES_REQUESTED"), review(2, "me", "APPROVED"), review(3, "me", "COMMENTED"), review(4, "kim", "APPROVED")])];
         assert_eq!(standing_review(&reviews, "me", Review::Approved), Some(2), "a comment after it leaves the approval standing");
         assert_eq!(standing_review(&reviews, "me", Review::ChangesRequested), None, "the approval replaced it");
-        let dismissed = serde_json::json!([review(1, "me", "APPROVED"), review(2, "me", "DISMISSED")]);
+        let dismissed = [serde_json::json!([review(1, "me", "APPROVED"), review(2, "me", "DISMISSED")])];
         assert_eq!(standing_review(&dismissed, "me", Review::Approved), None, "a dismissal leaves no verdict");
+        let paged = [serde_json::json!([review(1, "me", "APPROVED")]), serde_json::json!([review(2, "me", "CHANGES_REQUESTED")])];
+        assert_eq!(standing_review(&paged, "me", Review::Approved), None, "the change request on the next page replaced it");
+        assert_eq!(standing_review(&paged, "me", Review::ChangesRequested), Some(2));
+    }
+
+    #[test]
+    fn the_latest_verdict_may_be_on_a_later_page() {
+        let review = |who: &str, state: &str| serde_json::json!({ "user": { "login": who }, "state": state });
+        let pages = [
+            serde_json::json!([review("kim", "APPROVED"), review("sam", "CHANGES_REQUESTED")]),
+            serde_json::json!([review("kim", "CHANGES_REQUESTED"), review("sam", "DISMISSED"), review("kim", "COMMENTED")]),
+        ];
+        let verdicts: Vec<(String, Review)> = verdicts(&pages).into_iter().map(|r| (r.name, r.review)).collect();
+        assert_eq!(verdicts, [("kim".to_string(), Review::ChangesRequested)]);
     }
 
     #[test]

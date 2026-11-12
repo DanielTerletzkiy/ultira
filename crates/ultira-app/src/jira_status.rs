@@ -75,6 +75,15 @@ impl Hub {
         self.jira_trouble = Some(JiraTrouble { trouble: Trouble::of(err), detail: format!("{err:#}").into(), retry_at });
     }
 
+    /// Notes a lookup's refusal that makes Jira rest (a rejected login, a rate limit), so the next
+    /// pause in typing doesn't ask again; any other failure is the lookup's own.
+    pub(crate) fn jira_refused(&mut self, err: &anyhow::Error) {
+        let trouble = Trouble::of(err);
+        if trouble.needs_you() || trouble == Trouble::RateLimited {
+            self.jira_failed(err);
+        }
+    }
+
     /// Jira answered with your tickets: what's on screen is current again.
     pub(crate) fn jira_answered(&mut self) {
         self.jira_trouble = None;

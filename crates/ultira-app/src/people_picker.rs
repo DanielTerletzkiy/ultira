@@ -118,6 +118,9 @@ impl Hub {
             if this.people_picker.request != request {
                 return;
             }
+            if let Err(err) = &result {
+                this.jira_refused(err);
+            }
             let picker = &mut this.people_picker;
             picker.loading = false;
             match result {

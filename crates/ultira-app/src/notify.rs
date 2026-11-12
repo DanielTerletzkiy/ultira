@@ -268,9 +268,23 @@ impl Hub {
         }
         self.background(
             cx,
-            move || (jira.issue(&key).ok(), jira.transitions(&key).ok()),
+            move || {
+                let issue = jira.issue(&key);
+                // A refused login isn't tried again at once (see `jira_resting`).
+                let transitions = issue.as_ref().ok().and_then(|_| jira.transitions(&key).ok());
+                (issue, transitions)
+            },
             move |this, (issue, transitions), cx| {
-                let Some(issue) = issue.filter(|i| Some(&i.summary.key) == this.selected_issue.as_ref()) else { return };
+                let issue = match issue {
+                    Ok(issue) => issue,
+                    Err(err) => {
+                        this.jira_refused(&err);
+                        return;
+                    }
+                };
+                if Some(&issue.summary.key) != this.selected_issue.as_ref() {
+                    return;
+                }
                 if this.context.as_ref().is_some_and(|c| c.key == issue.summary.key) {
                     this.context = Some(issue.summary.clone());
                 }
@@ -323,7 +337,8 @@ impl Hub {
             move || {
                 // Unfiltered: a ticket handed to you in a quiet space is still news.
                 let assigned = jira.as_ref().map(|j| j.search_all(IssueQuery::Assigned.jql(), 100));
-                let mentions = jira.as_ref().zip(mentions_of).and_then(|(j, me)| j.mentions(&me, MENTION_DAYS).ok());
+                // After a refusal, not one more failed login (see `jira_resting`).
+                let mentions = jira.as_ref().zip(mentions_of).filter(|_| matches!(assigned, Some(Ok(_)))).and_then(|(j, me)| j.mentions(&me, MENTION_DAYS).ok());
                 let mut mine = forges.find(&Query::Mine, &repos);
                 let mut reviewing = forges.find_with(&Query::Reviewing, &repos, full);
                 if !full {
