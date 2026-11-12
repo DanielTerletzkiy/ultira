@@ -580,10 +580,11 @@ def pull_requests(t):
     P = []
 
     def pr(repo, id, title, author, state, source, created, updated, reviewers=(), description="", draft=False, comments=0, tasks=(), statuses=(),
-           destination=None, closed_by=None, reason="", participants=(), said=()):
-        """said: (who, text) of the first comments, oldest first; the mock makes up the rest of `comments`."""
+           destination=None, closed_by=None, reason="", participants=(), said=(), close_source_branch=True):
+        """said: (who, text) of the first comments, oldest first; the mock makes up the rest of `comments`.
+        close_source_branch: Bitbucket deletes the source branch when the PR merges."""
         P.append({
-            "repo": repo, "id": id, "title": title, "author": author, "state": state, "draft": draft,
+            "repo": repo, "id": id, "title": title, "author": author, "state": state, "draft": draft, "close_source_branch": close_source_branch,
             "source": source, "destination": destination or REPOS[repo]["default"], "created": created, "updated": updated,
             "reviewers": [{"user": u, "state": s, "at": a} for u, s, a in reviewers],
             "participants": list(participants), "description": description, "comment_count": comments,
@@ -650,7 +651,7 @@ def pull_requests(t):
              ("priya", "The integration tests fail on the DST case now, looking into it.")],
        description="`payout_date` in the merchant's timezone, plus a new `payout_date_utc` column.")
     pr("payments-api", 216, "PAY-318 Honour idempotency keys on partial refunds", "sam", "OPEN", "PAY-318-idempotent-partial-refunds", t(3, "11:30"), t(2, "16:45"),
-       reviewers=[("priya", "approved", t(2, "16:45")), ("jonas", None, None)], comments=3,
+       reviewers=[("priya", "approved", t(2, "16:45")), ("jonas", None, None)], comments=3, close_source_branch=False,
        tasks=[("RESOLVED", "Add a migration for the unique index")],
        statuses=[("unit", "Pipeline #1022 · unit tests", "SUCCESSFUL"), ("integration", "Pipeline #1022 · integration tests", "SUCCESSFUL")],
        said=[("priya", "The unique index needs a migration, otherwise prod keeps the duplicates."),

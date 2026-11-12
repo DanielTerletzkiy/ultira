@@ -884,6 +884,17 @@ pub struct DeletedBranch {
 /// gone, so the same merged branch would go or stay depending on what the main checkout is on.
 /// Git itself refuses a branch that is checked out somewhere.
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<DeletedBranch> {
+    delete_landed_branch(repo, branch, None)
+}
+
+/// [`delete_branch`], also when the branch's commits landed through the pull request whose last
+/// commit was `merged_head`: a squash or rebase merge leaves them out of the default branch as
+/// they are. Every commit of the branch must be in that pull request.
+pub fn delete_merged_branch(repo: &Path, branch: &str, merged_head: &str) -> Result<DeletedBranch> {
+    delete_landed_branch(repo, branch, Some(merged_head))
+}
+
+fn delete_landed_branch(repo: &Path, branch: &str, merged_head: Option<&str>) -> Result<DeletedBranch> {
     let default = default_branch(repo);
     if default.as_deref() == Some(branch) {
         bail!("{branch} is the default branch");
@@ -891,9 +902,11 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<DeletedBranch> {
     // Full ref names: a tag called like the branch (or like the default branch) must not
     // stand in for it.
     let tip = git(repo, &["rev-parse", &format!("refs/heads/{branch}")])?.trim().to_string();
-    let mut bases = ["HEAD".to_string()].into_iter().chain(default.iter().flat_map(|d| [format!("refs/heads/{d}"), format!("refs/remotes/origin/{d}")]));
+    let merged = merged_head.filter(|head| is_commit_id(head)).map(str::to_string);
+    let mut bases = ["HEAD".to_string()].into_iter().chain(default.iter().flat_map(|d| [format!("refs/heads/{d}"), format!("refs/remotes/origin/{d}")])).chain(merged);
     if !bases.any(|base| git(repo, &["merge-base", "--is-ancestor", &tip, &base]).is_ok()) {
-        bail!("it has commits that aren't in {}", default.as_deref().unwrap_or("HEAD"));
+        let or_pull_request = if merged_head.is_some() { " or the merged pull request" } else { "" };
+        bail!("it has commits that aren't in {}{or_pull_request}", default.as_deref().unwrap_or("HEAD"));
     }
     let config = |key: &str| git(repo, &["config", "--get", &format!("branch.{branch}.{key}")]).ok().map(|v| v.trim().to_string());
     let upstream = config("remote").zip(config("merge"));
@@ -925,6 +938,62 @@ pub enum Kept {
     /// No commits of its own, like one just created for a ticket or an agent: there was no work
     /// to land.
     Empty,
+}
+
+/// Whether every commit of `rev` is in the default branch, local or `origin`'s, or in
+/// `merged_head` (see [`delete_merged_branch`]): deleting it loses nothing.
+pub fn landed(repo: &Path, rev: &str, merged_head: Option<&str>) -> bool {
+    let Ok(tip) = git(repo, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]) else { return false };
+    let default = default_branch(repo);
+    let merged = merged_head.filter(|head| is_commit_id(head)).map(str::to_string);
+    let mut bases = default.iter().flat_map(|d| [format!("refs/heads/{d}"), format!("refs/remotes/origin/{d}")]).chain(merged);
+    bases.any(|base| git(repo, &["merge-base", "--is-ancestor", tip.trim(), &base]).is_ok())
+}
+
+/// A commit id as providers send it (full or abbreviated), never an option or an expression.
+fn is_commit_id(text: &str) -> bool {
+    (7..=64).contains(&text.len()) && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Where `origin`'s `branch` was at the last fetch, if origin had it then.
+pub fn remote_tip(repo: &Path, branch: &str) -> Option<String> {
+    git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]).ok().map(|sha| sha.trim().to_string())
+}
+
+/// Deletes `branch` on `origin`, only while it is still at `expected` (where the last fetch saw
+/// it): commits pushed to it since keep it there. `false`: origin had deleted it meanwhile (a
+/// provider that deletes merged branches a moment after the merge), which the lease refuses too.
+pub fn delete_remote_branch(repo: &Path, branch: &str, expected: &str) -> Result<bool> {
+    let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+    match git_within(repo, &["push", "--quiet", &lease, "--delete", "origin", &format!("refs/heads/{branch}")], Duration::from_secs(30)) {
+        Ok(()) => Ok(true),
+        Err(err) if err.to_string().contains("stale info") => {
+            fetch(repo)?;
+            if remote_tip(repo, branch).is_some() { bail!("commits were pushed to it since Ultira looked") } else { Ok(false) }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Switches the main checkout from `branch` to the default branch, so `branch` can be deleted:
+/// only while nothing is uncommitted or under way there, so no work comes along or is in the
+/// way. Returns the branch it switched to, `None` when it wasn't on `branch` (any more).
+pub fn leave_branch(repo: &Path, branch: &str) -> Result<Option<String>> {
+    let status = status(repo)?;
+    if status.branch.as_deref() != Some(branch) {
+        return Ok(None);
+    }
+    if let Some(op) = &status.operation {
+        bail!("it's in the middle of {}", op.what);
+    }
+    if status.dirty_files > 0 {
+        bail!("it has {} uncommitted or untracked file(s)", status.dirty_files);
+    }
+    let Some(default) = status.default_branch.filter(|d| d != branch) else { bail!("there is no default branch to switch to") };
+    if !switch(repo, &default, None)? {
+        bail!("ignored files {default} tracks are in the way");
+    }
+    Ok(Some(default))
 }
 
 /// Fetches `origin` and forgets its deleted branches, so behind counts and "gone" branches are
@@ -1667,6 +1736,96 @@ mod tests {
         assert!(status(&repo).unwrap().branch_info["ABC-1"].upstream_gone, "tracks what it tracked");
         let wt = agent_worktree(&repo, "ABC-3", None).unwrap().checkout.path().to_path_buf();
         assert!(delete_branch(&repo, "ABC-3").is_err(), "checked out in {}", wt.display());
+    }
+
+    #[test]
+    fn a_squash_merged_branch_goes_only_with_what_was_merged() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "-u", "origin", "main"]);
+        sh(&repo, &["switch", "-q", "-c", "PAY-1-squashed"]);
+        commit(&repo, "PAY-1 one");
+        commit(&repo, "PAY-1 two");
+        push(&repo, "PAY-1-squashed").unwrap();
+        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        // The provider squashes the branch into one new commit on main.
+        let squash = git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", "HEAD^{tree}", "-p", "main", "-m", "PAY-1 (#7)"]).unwrap();
+        sh(&repo, &["push", "-q", "origin", &format!("{}:refs/heads/main", squash.trim())]);
+        sh(&repo, &["switch", "-q", "main"]);
+        sh(&repo, &["fetch", "-q", "origin"]);
+
+        assert!(!landed(&repo, "refs/heads/PAY-1-squashed", None), "git alone doesn't see a squash");
+        assert!(landed(&repo, "refs/heads/PAY-1-squashed", Some(&head[..12])), "every commit is in the merged pull request");
+        assert!(landed(&repo, "refs/heads/main", None));
+        assert!(!landed(&repo, "refs/heads/nope", Some(&head)));
+        assert!(delete_branch(&repo, "PAY-1-squashed").is_err());
+        assert!(delete_merged_branch(&repo, "PAY-1-squashed", "--all").is_err(), "only a commit id counts");
+
+        sh(&repo, &["switch", "-q", "PAY-1-squashed"]);
+        commit(&repo, "PAY-1 after the merge");
+        sh(&repo, &["switch", "-q", "main"]);
+        assert!(!landed(&repo, "refs/heads/PAY-1-squashed", Some(&head)));
+        let err = delete_merged_branch(&repo, "PAY-1-squashed", &head).unwrap_err().to_string();
+        assert!(err.contains("or the merged pull request"), "{err}");
+        sh(&repo, &["branch", "-f", "PAY-1-squashed", &head]);
+        let deleted = delete_merged_branch(&repo, "PAY-1-squashed", &head).unwrap();
+        assert_eq!(deleted.tip, head);
+        assert!(!status(&repo).unwrap().branches.contains(&"PAY-1-squashed".to_string()));
+    }
+
+    #[test]
+    fn origins_branch_goes_only_while_it_is_where_it_was_seen() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "-u", "origin", "main"]);
+        sh(&repo, &["switch", "-q", "-c", "SHOP-2"]);
+        commit(&repo, "SHOP-2 work");
+        push(&repo, "SHOP-2").unwrap();
+        let seen = remote_tip(&repo, "SHOP-2").unwrap();
+        assert_eq!(remote_tip(&repo, "nope"), None);
+        // A teammate pushes to it after Ultira looked.
+        let other = tmp.path().join("other");
+        sh(tmp.path(), &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        sh(&other, &["switch", "-q", "SHOP-2"]);
+        commit(&other, "SHOP-2 more");
+        sh(&other, &["push", "-q", "origin", "SHOP-2"]);
+
+        let err = delete_remote_branch(&repo, "SHOP-2", &seen).unwrap_err().to_string();
+        assert!(err.contains("pushed to it since"), "{err}");
+        fetch(&repo).unwrap();
+        let now = remote_tip(&repo, "SHOP-2").unwrap();
+        assert_ne!(now, seen);
+        assert!(delete_remote_branch(&repo, "SHOP-2", &now).unwrap());
+        assert!(git(&origin, &["rev-parse", "--verify", "--quiet", "refs/heads/SHOP-2"]).is_err(), "gone on origin");
+        fetch(&repo).unwrap();
+        assert_eq!(remote_tip(&repo, "SHOP-2"), None);
+        assert!(status(&repo).unwrap().branches.contains(&"SHOP-2".to_string()), "the local branch stays");
+
+        // The provider deletes a merged branch a moment after the merge, after Ultira looked.
+        push(&repo, "SHOP-2").unwrap();
+        let seen = remote_tip(&repo, "SHOP-2").unwrap();
+        sh(&origin, &["update-ref", "-d", "refs/heads/SHOP-2"]);
+        assert!(!delete_remote_branch(&repo, "SHOP-2", &seen).unwrap(), "gone already, not pushed to");
+        assert_eq!(remote_tip(&repo, "SHOP-2"), None);
+    }
+
+    #[test]
+    fn leaving_a_branch_switches_only_a_clean_checkout() {
+        let (_tmp, repo) = fixture();
+        sh(&repo, &["switch", "-q", "-c", "ABC-5"]);
+        commit(&repo, "ABC-5 work");
+        std::fs::write(repo.join("notes.md"), "x").unwrap();
+        let err = leave_branch(&repo, "ABC-5").unwrap_err().to_string();
+        assert!(err.contains("1 uncommitted"), "{err}");
+        assert_eq!(head_branch(&repo).as_deref(), Some("ABC-5"), "nothing switched");
+        std::fs::remove_file(repo.join("notes.md")).unwrap();
+        assert_eq!(leave_branch(&repo, "ABC-5").unwrap().as_deref(), Some("main"));
+        assert_eq!(head_branch(&repo).as_deref(), Some("main"));
+        assert_eq!(leave_branch(&repo, "ABC-5").unwrap(), None, "not on it any more");
     }
 
     #[test]

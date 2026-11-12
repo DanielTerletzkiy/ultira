@@ -45,6 +45,7 @@ mod tooltip;
 mod ui;
 mod watch;
 mod worktrees;
+mod wrap_up;
 #[cfg(feature = "screenshot")]
 mod drive;
 #[cfg(feature = "screenshot")]

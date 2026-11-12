@@ -240,6 +240,7 @@ impl Hub {
         if !self.jira_resting() {
             self.refresh_open_ticket(full, cx);
         }
+        self.follow_pinned_prs(full, cx);
     }
 
     /// Notes when the next scheduled check runs, for "retrying at 14:32".

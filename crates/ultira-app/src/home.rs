@@ -508,6 +508,7 @@ impl Hub {
                 Next::Push { branch, .. } => (IconName::CloudUpload, format!("Push {branch} to origin")),
                 Next::CreatePr { branch, .. } => (IconName::GitPullRequestCreate, format!("Open a pull request for {branch}")),
                 Next::OnPr { .. } => (IconName::ExternalLink, "Opens the pull request".to_string()),
+                Next::WrapUp => (IconName::ListChecks, "Move the ticket on, delete its merged branch and worktree, unpin it: asks first".to_string()),
             };
             (capitalize(&next.label()), icon, tip)
         });
@@ -575,6 +576,7 @@ impl Hub {
                                             Some(Next::Push { project, branch, .. }) => this.push_branch(*project, branch.clone(), cx),
                                             Some(Next::CreatePr { project, branch }) => this.open_pr_dialog(*project, branch.clone(), window, cx),
                                             Some(Next::OnPr { url, .. }) => crate::sandbox::open_url(cx, url),
+                                            Some(Next::WrapUp) => this.wrap_up(cx),
                                             None => {}
                                         }
                                     })))

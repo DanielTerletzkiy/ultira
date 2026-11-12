@@ -1356,14 +1356,16 @@ class Mock:
                 if sub == "/merge" and method == "POST":
                     if pr["state"] != "OPEN" or pr.get("draft"):
                         raise bb_error(400, "This pull request can't be merged: it is a draft or not open.")
-                    strategy = (body if isinstance(body, dict) else {}).get("merge_strategy") or self.bb_default_strategy(repo)
+                    options = body if isinstance(body, dict) else {}
+                    strategy = options.get("merge_strategy") or self.bb_default_strategy(repo)
                     if strategy not in BB_STRATEGIES:
                         raise bb_error(400, f"merge_strategy: {strategy} is not a valid merge strategy for {pr['destination']}",
                                        fields={"merge_strategy": [f"Valid strategies are: {', '.join(BB_STRATEGIES)}"]})
                     bare = self.world["bitbucket"]["repos"][repo]["bare"]
                     if strategy.endswith("fast_forward") and not self.is_ancestor(bare, pr["destination"], pr["source"]):
                         raise bb_error(400, f"Unable to merge: {pr['destination']} has commits {pr['source']} doesn't have, so it can't be fast-forwarded.")
-                    self.apply_op({"op": "pr_merge", "repo": repo, "id": pr["id"], "by": self.me, "strategy": strategy})
+                    close = options.get("close_source_branch", pr.get("close_source_branch", True))
+                    self.apply_op({"op": "pr_merge", "repo": repo, "id": pr["id"], "by": self.me, "strategy": strategy, "close": close})
                     return 200, self.bb_pr_json(pr), {}
                 if method != "GET":
                     raise bb_error(405, "Method not allowed")
@@ -1499,7 +1501,7 @@ class Mock:
             "summary": {"type": "rendered", "raw": description, "markup": "markdown", "html": f"<p>{description}</p>"},
             "state": p["state"], "draft": bool(p.get("draft")),
             "merge_commit": commit(p["merge_commit"]) if p.get("merge_commit") else None,
-            "close_source_branch": True, "closed_by": self.bb_user(p["closed_by"]) if p.get("closed_by") and p["state"] != "OPEN" else None,
+            "close_source_branch": p.get("close_source_branch", True), "closed_by": self.bb_user(p["closed_by"]) if p.get("closed_by") and p["state"] != "OPEN" else None,
             "author": self.bb_user(p["author"]), "reason": p.get("reason") or "",
             "created_on": bitbucket_time(parse(p["created"])), "updated_on": bitbucket_time(parse(p["updated"])),
             "destination": {"branch": {"name": p["destination"], "merge_strategies": BB_STRATEGIES, "default_merge_strategy": self.bb_default_strategy(repo)},
@@ -1679,6 +1681,7 @@ class Mock:
         at = now().isoformat()
         self.state["pipeline"] += 1
         pr = {"repo": repo, "id": number, "title": title, "author": self.me, "state": "OPEN", "draft": bool(body.get("draft")),
+              "close_source_branch": bool(body.get("close_source_branch")),
               "source": source, "destination": destination, "created": at, "updated": at, "description": body.get("description") or "",
               "reviewers": [{"user": u, "state": None, "at": None} for u in reviewers], "participants": [], "comment_count": 0, "tasks": [],
               "statuses": [{"key": "build", "name": f"Pipeline #{self.state['pipeline']} · build", "state": "INPROGRESS", "resolve_at": time.time() + 120, "final": "SUCCESSFUL"}],
@@ -2096,7 +2099,8 @@ class Mock:
                 return
             who = op.get("by") or pr["author"]
             source_commit = self.branch_sha(self.world["bitbucket"]["repos"][pr["repo"]]["bare"], pr["source"])
-            merge_commit = self.merge_in_remote(pr, who, op.get("strategy") or self.bb_default_strategy(pr["repo"]))
+            close = op.get("close", pr.get("close_source_branch", True))
+            merge_commit = self.merge_in_remote(pr, who, op.get("strategy") or self.bb_default_strategy(pr["repo"]), close)
             pr.update(state="MERGED", closed_by=who, updated=at, closed=at, merge_commit=merge_commit, source_commit=source_commit or pr.get("source_commit"))
         elif kind == "pr_decline":
             pr = self.state["prs"][f"{op['repo']}#{op['id']}"]
@@ -2155,10 +2159,10 @@ class Mock:
             raise ValueError(f"unknown op {kind}")
         self.touch()
 
-    def merge_in_remote(self, pr, who, strategy="merge_commit"):
+    def merge_in_remote(self, pr, who, strategy="merge_commit", close=True):
         """Merges the PR in the bare repository like Bitbucket does with `strategy` (a merge commit,
-        one squashed commit, or a fast-forward), source branch deleted, so branches, commits and
-        the development panel stay consistent."""
+        one squashed commit, or a fast-forward), the source branch deleted when `close` (the PR's
+        close_source_branch), so branches, commits and the development panel stay consistent."""
         bare = self.world["bitbucket"]["repos"][pr["repo"]]["bare"]
         src, dst = pr["source"], pr["destination"]
         _, subjects = self.git(bare, "log", "--reverse", "--format=%s", f"refs/heads/{dst}..refs/heads/{src}")
@@ -2167,7 +2171,7 @@ class Mock:
         if approvers:
             message += "\n\n" + "\n".join(f"Approved-by: {a}" for a in approvers)
         commit = self.merge_refs(bare, src, dst, strategy, message, who, f"{pr['repo']}#{pr['id']}")
-        if commit:
+        if commit and close:
             self.git(bare, "update-ref", "-d", f"refs/heads/{src}")
             self.cache.clear()
         return commit

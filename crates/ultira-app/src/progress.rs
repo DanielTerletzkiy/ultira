@@ -1,6 +1,7 @@
 //! How far a ticket's work has come (branch → push → pull request → merge) and what is next.
 //! Home's Working-on card and the sidebar card both read it, so they never disagree.
 
+use ultira_atlassian::StatusCategory;
 use ultira_forge::{BuildState, PrState, PullRequest, Standing};
 
 use crate::hub::Hub;
@@ -24,6 +25,8 @@ pub(crate) enum Next {
     CreatePr { project: usize, branch: String },
     /// Something to do on the open PR itself.
     OnPr { todo: &'static str, url: String },
+    /// Merged: move the ticket on, clean up its branch and worktree, unpin it.
+    WrapUp,
 }
 
 impl Next {
@@ -36,6 +39,7 @@ impl Next {
             Next::Push { commits, .. } => format!("push {commits} commits"),
             Next::CreatePr { .. } => "create pull request".into(),
             Next::OnPr { todo, .. } => todo.to_string(),
+            Next::WrapUp => "wrap up".into(),
         }
     }
 }
@@ -88,7 +92,11 @@ impl Hub {
                 };
                 (Some(next), Some(note.join(" · ")))
             }
-            None if merged => (None, None),
+            // Until the ticket is done and its branches are gone.
+            None if merged => {
+                let done = self.context.as_ref().is_some_and(|c| c.key == key && c.status.category == StatusCategory::Done);
+                ((!done || !branches.is_empty()).then_some(Next::WrapUp), None)
+            }
             None => {
                 let next = match branches.first() {
                     None => Next::CreateBranch,

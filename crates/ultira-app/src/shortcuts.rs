@@ -198,6 +198,8 @@ impl Hub {
         // menu restores focus itself when it closes, so it only counts for `Modal`.
         self.settle_status_menu(window, cx);
         let overlay = self.hold_focus(window, cx);
+        // The sheet's first step takes focus once it is known, inside the sheet holding it.
+        self.focus_wrap_up(window, cx);
         self.modal_open = overlay || self.status_menu.is_open();
 
         let page = self.page_id();
@@ -363,6 +365,8 @@ impl Hub {
             self.shortcuts_open = false;
         } else if self.confirm.is_some() {
             self.confirm = None;
+        } else if self.wrap_ups.sheet.is_some() {
+            self.close_wrap_up(cx);
         } else if self.agent_dialog.is_some() {
             // A running start keeps its dialog (and its error, if any).
             if !self.agent_dialog.as_ref().is_some_and(|d| d.busy) {

@@ -123,11 +123,20 @@ impl Hub {
         if self.confirm.is_some() {
             return Some(ModalFocus::of(&self.confirm_focus));
         }
+        if let Some(sheet) = &self.wrap_ups.sheet {
+            return Some(ModalFocus::of(&sheet.focus));
+        }
         if let Some(ask) = &self.bulk.ask {
             return Some(ModalFocus::of(&ask.focus));
         }
         let dialogs = [self.branch_dialog.as_ref().map(|d| &d.modal), self.agent_dialog.as_ref().map(|d| &d.modal), self.pr_dialog.as_ref().map(|d| &d.modal)];
         dialogs.into_iter().flatten().next().cloned()
+    }
+
+    /// A dialog, a sheet, the cheat sheet or the launcher is open: it has the keyboard. Unlike
+    /// `modal_open`, current before the next frame.
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.top_modal().is_some()
     }
 
     /// On every render: keeps the keyboard in the topmost overlay, which takes focus when it

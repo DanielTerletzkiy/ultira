@@ -191,8 +191,10 @@ finishes after 2 minutes.
 
 Merging works like the real thing: Bitbucket takes `merge_strategy` (`merge_commit`, `squash`,
 `fast_forward`, `squash_fast_forward`; web-shop defaults to `squash`, the others to merge commits,
-as each PR's `destination.branch.default_merge_strategy` says) and deletes the source branch;
-GitHub's `PUT /pulls/N/merge` answers 409 when `sha` isn't the head any more and 405 for a
+as each PR's `destination.branch.default_merge_strategy` says) and deletes the source branch when
+the PR's `close_source_branch` (or the merge's) says so: PRs opened from Ultira ask for it,
+payments-api#216 doesn't, so its branch stays on origin after the merge; GitHub keeps the head
+branch too. GitHub's `PUT /pulls/N/merge` answers 409 when `sha` isn't the head any more and 405 for a
 `merge_method` the repository doesn't allow (dotfiles allows squash only, see the `allow_*` flags
 of `GET /repos/…`).
 

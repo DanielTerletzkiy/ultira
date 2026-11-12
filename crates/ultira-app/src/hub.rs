@@ -239,6 +239,8 @@ pub struct Hub {
     pub(crate) cleanup: crate::cleanup::Cleanup,
     /// The question before a merge, deleting branches or a switch changes stand in the way of.
     pub(crate) confirm: Option<crate::confirm::Confirm>,
+    /// What's left to do after a merge: the ticket, the branch, its worktree, the pin.
+    pub(crate) wrap_ups: crate::wrap_up::WrapUps,
     pub(crate) confirm_focus: FocusHandle,
     /// Worktree removals running or refused, by path.
     pub(crate) removals: std::collections::HashMap<std::path::PathBuf, crate::cleanup::Removal>,
@@ -403,6 +405,7 @@ impl Hub {
             confirm_remove: None,
             cleanup: Default::default(),
             confirm: None,
+            wrap_ups: Default::default(),
             confirm_focus: cx.focus_handle(),
             removals: Default::default(),
             dirty_repos: Default::default(),
