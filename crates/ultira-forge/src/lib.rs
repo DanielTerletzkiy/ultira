@@ -9,6 +9,7 @@ pub mod dev_status;
 mod github;
 mod http;
 mod remote;
+mod review;
 
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ pub use bitbucket_server::BitbucketServer;
 pub use github::GitHub;
 pub use http::Rejected;
 pub use remote::{Provider, RepoRef};
+pub use review::ReasonNotPosted;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PrState {
@@ -122,6 +124,24 @@ pub struct Comment {
     pub text: String,
     /// ISO 8601.
     pub created: String,
+    /// The comment a reply goes under; `None` where the provider doesn't thread comments
+    /// (GitHub's conversation), so a reply quotes this one instead.
+    pub thread: Option<u64>,
+    /// The file a comment on the diff is about.
+    pub file: Option<String>,
+    /// What a review that said something decided ("Requested changes"): shown with its text,
+    /// never quoted as the reviewer's words.
+    pub verdict: Option<&'static str>,
+}
+
+impl Comment {
+    /// The text as the preview shows it, after the review's verdict if it has one.
+    pub fn shown(&self) -> String {
+        match self.verdict {
+            Some(verdict) => format!("{verdict}: {}", self.text),
+            None => self.text.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,9 +173,9 @@ impl Build {
 }
 
 impl PullRequest {
-    /// Takes reviewers, tasks, build and comments from an earlier fetch of the same PR. A comment
-    /// count the list itself has is the freshest there is, so it stays: a new comment doesn't
-    /// always move the PR's update time.
+    /// Takes reviewers, tasks, build and comments from an earlier fetch of the same PR, and the
+    /// branches GitHub's search doesn't name. A comment count the list itself has is the freshest
+    /// there is, so it stays: a new comment doesn't always move the PR's update time.
     pub fn reuse_details(&mut self, earlier: &PullRequest) {
         self.reviewers = earlier.reviewers.clone();
         self.tasks = earlier.tasks;
@@ -163,6 +183,9 @@ impl PullRequest {
         self.checks = earlier.checks.clone();
         self.open_tasks = earlier.open_tasks.clone();
         self.head = self.head.take().or_else(|| earlier.head.clone());
+        self.source_branch = self.source_branch.take().or_else(|| earlier.source_branch.clone());
+        self.target_branch = self.target_branch.take().or_else(|| earlier.target_branch.clone());
+        self.from_fork |= earlier.from_fork;
         self.comments = self.comments.or(earlier.comments);
         self.details = earlier.details;
     }
@@ -512,7 +535,7 @@ impl Forges {
     pub fn approve(&self, pr: &PullRequest) -> anyhow::Result<()> {
         match pr.provider {
             Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.approve(pr)),
-            Provider::BitbucketServer => Some(Err(anyhow::anyhow!("approving on Bitbucket Data Center isn't supported yet: approve it there"))),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.set_status(pr, "APPROVED")),
             Provider::GitHub => self.github.as_ref().map(|c| c.approve(pr)),
         }
         .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
@@ -730,7 +753,7 @@ mod tests {
         assert_eq!(found.pull_requests[0].target_branch.as_deref(), Some("main"), "details filled from the duplicate");
     }
 
-    fn pr(url: &str, state: PrState, updated: &str) -> PullRequest {
+    pub(crate) fn pr(url: &str, state: PrState, updated: &str) -> PullRequest {
         PullRequest {
             provider: Provider::GitHub,
             details: false,
@@ -789,6 +812,16 @@ mod tests {
         now.comments = None;
         now.reuse_details(&earlier);
         assert_eq!(now.comments, Some(3), "a list without a count (GitHub's search) keeps the last one");
+    }
+
+    #[test]
+    fn reused_details_keep_the_branches_a_search_leaves_out() {
+        let mut earlier = pr("https://x/1", PrState::Open, "2026-11-10");
+        (earlier.source_branch, earlier.target_branch, earlier.from_fork) = (Some("fix".into()), Some("main".into()), true);
+        let mut now = pr("https://x/1", PrState::Open, "2026-11-10");
+        now.source_branch = None;
+        now.reuse_details(&earlier);
+        assert_eq!((now.source_branch.as_deref(), now.target_branch.as_deref(), now.from_fork), (Some("fix"), Some("main"), true));
     }
 
     #[test]

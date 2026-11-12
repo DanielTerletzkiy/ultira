@@ -29,6 +29,7 @@ mod people_picker;
 mod progress;
 mod projects;
 mod pulls;
+mod review;
 mod sandbox;
 mod scan;
 mod settings;

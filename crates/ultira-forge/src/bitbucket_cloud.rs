@@ -6,8 +6,8 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::http::{self, encode};
-use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer, Tasks, parallel};
+use crate::http::{self, Call, encode};
+use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, ReasonNotPosted, RepoRef, Review, Reviewer, Tasks, parallel};
 
 const API: &str = "https://api.bitbucket.org/2.0";
 const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,values.author.links.avatar.href,\
@@ -144,7 +144,7 @@ impl BitbucketCloud {
     /// The latest comments, newest first; deleted ones are left out.
     pub fn comments(&self, pr: &PullRequest) -> Result<Vec<Comment>> {
         let page = self.get(&format!(
-            "{}/comments?pagelen=20&sort=-created_on&fields=values.user.display_name,values.content.raw,values.created_on,values.deleted",
+            "{}/comments?pagelen=20&sort=-created_on&fields=values.id,values.user.display_name,values.content.raw,values.created_on,values.deleted,values.inline.path",
             pr_api(pr)
         ))?;
         Ok(page["values"]
@@ -156,12 +156,15 @@ impl BitbucketCloud {
                 author: c["user"]["display_name"].as_str().unwrap_or_default().into(),
                 text: c["content"]["raw"].as_str().unwrap_or_default().into(),
                 created: c["created_on"].as_str().unwrap_or_default().into(),
+                thread: c["id"].as_u64(),
+                file: c["inline"]["path"].as_str().map(str::to_string),
+                verdict: None,
             })
             .collect())
     }
 
     pub fn approve(&self, pr: &PullRequest) -> Result<()> {
-        http::post(&self.agent, &format!("{}/approve", pr_api(pr)), &self.auth, &serde_json::json!({})).map(|_| ())
+        self.send(verdict_call(pr, Review::Approved, true)).map(drop)
     }
 
     /// The target branch's default, which its branching model or the repository sets.
@@ -222,6 +225,71 @@ fn cloud_strategy(id: Option<&str>) -> MergeStrategy {
         _ => return MergeStrategy::new("", "Bitbucket's default for the target branch"),
     };
     MergeStrategy::new(id.unwrap_or_default(), label)
+}
+
+/// Review actions.
+impl BitbucketCloud {
+    fn send(&self, call: Call) -> Result<Value> {
+        call.send(&self.agent, &self.auth)
+    }
+
+    /// Takes back your approval or change request (`was`).
+    pub fn withdraw(&self, pr: &PullRequest, was: Review) -> Result<()> {
+        self.send(verdict_call(pr, was, false)).map(drop)
+    }
+
+    /// Requests changes, then says why in a comment.
+    pub fn request_changes(&self, pr: &PullRequest, why: &str) -> Result<()> {
+        self.send(verdict_call(pr, Review::ChangesRequested, true))?;
+        self.comment(pr, why, None).map_err(|err| ReasonNotPosted(format!("{err:#}")).into())
+    }
+
+    /// Comments on the PR, or under the comment `parent`.
+    pub fn comment(&self, pr: &PullRequest, text: &str, parent: Option<u64>) -> Result<()> {
+        self.send(comment_call(pr, text, parent)).map(drop)
+    }
+
+    pub fn decline(&self, pr: &PullRequest) -> Result<()> {
+        self.send(Call::post(format!("{}/decline", pr_api(pr)), serde_json::json!({}))).map(drop)
+    }
+
+    /// Clears the draft flag. An update may reset what it leaves out, so the title, description,
+    /// reviewers and close-branch setting go along as they are now.
+    pub fn mark_ready(&self, pr: &PullRequest) -> Result<()> {
+        let now = self.get(&format!("{}?fields=title,description,close_source_branch,reviewers.uuid", pr_api(pr)))?;
+        if self.send(ready_call(pr, &now))?["draft"].as_bool() == Some(true) {
+            anyhow::bail!("Bitbucket kept it a draft: mark it ready on Bitbucket");
+        }
+        Ok(())
+    }
+}
+
+/// Gives (`give`) or takes back your approval or change request.
+fn verdict_call(pr: &PullRequest, verdict: Review, give: bool) -> Call {
+    let url = format!("{}/{}", pr_api(pr), if verdict == Review::Approved { "approve" } else { "request-changes" });
+    if give { Call::post(url, serde_json::json!({})) } else { Call::delete(url) }
+}
+
+fn comment_call(pr: &PullRequest, text: &str, parent: Option<u64>) -> Call {
+    let mut body = serde_json::json!({ "content": { "raw": text } });
+    if let Some(id) = parent {
+        body["parent"] = serde_json::json!({ "id": id });
+    }
+    Call::post(format!("{}/comments", pr_api(pr)), body)
+}
+
+/// The update that takes the PR out of draft, from its fields as they are `now`.
+fn ready_call(pr: &PullRequest, now: &Value) -> Call {
+    let mut body = serde_json::json!({ "draft": false });
+    for field in ["title", "description", "close_source_branch"] {
+        if !now[field].is_null() {
+            body[field] = now[field].clone();
+        }
+    }
+    if let Some(reviewers) = now["reviewers"].as_array() {
+        body["reviewers"] = reviewers.iter().filter_map(|r| Some(serde_json::json!({ "uuid": r["uuid"].as_str()? }))).collect();
+    }
+    Call::put(pr_api(pr), body)
 }
 
 fn pr_api(pr: &PullRequest) -> String {
@@ -327,5 +395,28 @@ mod tests {
         // Daniel wrote #100: never "waiting for Daniel's review"; Alex is a reviewer on it.
         assert!(reviewing_only(prs.clone(), "Daniel Terletzkiy").is_empty());
         assert_eq!(reviewing_only(prs, "Alex").len(), 1);
+    }
+
+    #[test]
+    fn builds_review_calls() {
+        let page = serde_json::json!({ "values": [{
+            "id": 87, "title": "SHOP-142 Coupon codes", "state": "OPEN",
+            "destination": { "repository": { "full_name": "acme/web-shop" } },
+            "links": { "html": { "href": "https://bitbucket.org/acme/web-shop/pull-requests/87" } }
+        }]});
+        let pr = &parse_page(&page)[0];
+        let api = "https://api.bitbucket.org/2.0/repositories/acme/web-shop/pullrequests/87";
+        assert_eq!(verdict_call(pr, Review::Approved, true), Call::post(format!("{api}/approve"), serde_json::json!({})));
+        assert_eq!(verdict_call(pr, Review::Approved, false), Call::delete(format!("{api}/approve")));
+        assert_eq!(verdict_call(pr, Review::ChangesRequested, true).url, format!("{api}/request-changes"));
+        assert_eq!(verdict_call(pr, Review::ChangesRequested, false), Call::delete(format!("{api}/request-changes")));
+        assert_eq!(comment_call(pr, "Why?", None).body, serde_json::json!({ "content": { "raw": "Why?" } }));
+        assert_eq!(comment_call(pr, "Done.", Some(87003)), Call::post(format!("{api}/comments"), serde_json::json!({ "content": { "raw": "Done." }, "parent": { "id": 87003 } })));
+        let now = serde_json::json!({ "title": "SHOP-142 Coupon codes", "description": "", "close_source_branch": true, "reviewers": [{ "uuid": "{a1}" }, { "uuid": "{b2}" }] });
+        assert_eq!(
+            ready_call(pr, &now),
+            Call::put(api.to_string(), serde_json::json!({ "draft": false, "title": "SHOP-142 Coupon codes", "description": "", "close_source_branch": true, "reviewers": [{ "uuid": "{a1}" }, { "uuid": "{b2}" }] }))
+        );
+        assert_eq!(ready_call(pr, &serde_json::json!({ "title": "x" })).body, serde_json::json!({ "draft": false, "title": "x" }), "what wasn't read isn't sent");
     }
 }

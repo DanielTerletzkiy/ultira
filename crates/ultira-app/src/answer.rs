@@ -255,7 +255,7 @@ impl Hub {
         self.ask(confirm.run(move |this, cx| this.answer_agent(&id, Answer::Stop, cx)), cx);
     }
 
-    fn open_composer(&mut self, agent: &Agent, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_answer_box(&mut self, agent: &Agent, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
         let (placeholder, text) = match purpose {
             Purpose::Reply => ("Your reply", ""),
             Purpose::Nudge if agent.status == "idle" => ("What it should do", NUDGE_IDLE),
@@ -265,7 +265,7 @@ impl Hub {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(text));
         let changes = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| match event {
             InputEvent::Change => cx.notify(),
-            InputEvent::PressEnter { .. } => this.send_composer(cx),
+            InputEvent::PressEnter { .. } => this.send_answer_box(cx),
             _ => {}
         });
         input.update(cx, |input, cx| input.focus(window, cx));
@@ -285,14 +285,14 @@ impl Hub {
         cx.notify();
     }
 
-    pub(crate) fn close_composer(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_answer_box(&mut self, cx: &mut Context<Self>) {
         self.answering.composer = None;
         cx.notify();
     }
 
     /// Enter or Send in the text box: the note with a denial, else the line into the tab, or
     /// onto the clipboard where the tab takes no typing.
-    fn send_composer(&mut self, cx: &mut Context<Self>) {
+    fn send_answer_box(&mut self, cx: &mut Context<Self>) {
         let Some(composer) = self.answering.composer.as_mut().filter(|c| !c.sending) else { return };
         let text = one_line(&composer.input.read(cx).value());
         let id = composer.session_id.clone();
@@ -321,7 +321,7 @@ impl Hub {
     /// that's not possible and where to go instead.
     pub(crate) fn render_answer(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> Option<AnyElement> {
         let body = match self.answering.composer.as_ref().filter(|c| c.session_id == agent.session_id) {
-            Some(composer) => self.render_composer(place, agent, composer, cx),
+            Some(composer) => self.render_answer_box(place, agent, composer, cx),
             None => match agent.state {
                 State::NeedsInput => match self.current_ask(&agent.session_id) {
                     Some(ask) => self.render_ask(place, agent, ask, cx),
@@ -384,7 +384,7 @@ impl Hub {
                     .child(
                         small(ui::outline_button(button_id(place, "deny-note", agent), Some(IconName::MessageSquareReply), "Deny and say why…"))
                             .tooltip_text("Says no with a note: what to do instead")
-                            .on_click(cx.listener(move |this, _, window, cx| this.open_composer(&deny_target, Purpose::DenyNote(id), window, cx))),
+                            .on_click(cx.listener(move |this, _, window, cx| this.open_answer_box(&deny_target, Purpose::DenyNote(id), window, cx))),
                     )
                     .child(hint("It's up in the session too: the first answer counts")),
             )
@@ -428,7 +428,7 @@ impl Hub {
             .child(
                 small(ui::accent_button(button_id(place, "reply", agent), Some(IconName::Reply), "Reply…"))
                     .tooltip_text("Type your answer here: Ultira types it into its terminal tab")
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_composer(&target, Purpose::Reply, window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_answer_box(&target, Purpose::Reply, window, cx))),
             )
             .child(hint("or answer in its terminal"))
             .into_any_element()
@@ -464,7 +464,7 @@ impl Hub {
             .child(
                 small(ui::outline_button(button_id(place, "nudge", agent), Some(IconName::MessageSquareReply), "Nudge…"))
                     .tooltip_text(if idle { "Write to it: Ultira types it into its terminal tab" } else { "Write to it: Claude reads it once the current step ends" })
-                    .on_click(cx.listener(move |this, _, window, cx| this.open_composer(&nudge, Purpose::Nudge, window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_answer_box(&nudge, Purpose::Nudge, window, cx))),
             )
             .child(
                 small(ui::outline_button(button_id(place, "stop", agent), Some(IconName::CircleStop), "Stop…"))
@@ -488,7 +488,7 @@ impl Hub {
     }
 
     /// The text box, with exactly what Send does with it.
-    fn render_composer(&self, place: &'static str, agent: &Agent, composer: &Composer, cx: &mut Context<Self>) -> AnyElement {
+    fn render_answer_box(&self, place: &'static str, agent: &Agent, composer: &Composer, cx: &mut Context<Self>) -> AnyElement {
         let text = one_line(&composer.input.read(cx).value());
         let quoted = if text.is_empty() { "what you write".to_string() } else { format!("“{text}”") };
         let typed = matches!(&composer.seat, Some(Ok(seat)) if ultira_agents::can_type(seat.terminal));
@@ -515,9 +515,9 @@ impl Hub {
                         small(ui::accent_button(button_id(place, "send", agent), Some(IconName::SendHorizontal), button))
                             .when(!ready, |el| el.opacity(0.5).cursor_default())
                             .tooltip_key(preview.clone(), "⏎")
-                            .on_click(cx.listener(|this, _, _, cx| this.send_composer(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.send_answer_box(cx))),
                     )
-                    .child(small(ui::outline_button(button_id(place, "cancel", agent), None, "Cancel")).on_click(cx.listener(|this, _, _, cx| this.close_composer(cx)))),
+                    .child(small(ui::outline_button(button_id(place, "cancel", agent), None, "Cancel")).on_click(cx.listener(|this, _, _, cx| this.close_answer_box(cx)))),
             )
             .child(ui::faint(preview))
             .into_any_element()

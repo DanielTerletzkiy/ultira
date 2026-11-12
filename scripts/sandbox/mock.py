@@ -1327,30 +1327,32 @@ class Mock:
             if rest == "/pullrequests" and method == "POST":
                 pr = self.bb_create(repo, body if isinstance(body, dict) else {})
                 return 201, self.bb_pr_json(pr), {"Location": f"{BB_API}/repositories/{ws}/{repo}/pullrequests/{pr['id']}"}
-            m = re.fullmatch(r"/pullrequests/(\d+)(/tasks|/statuses|/comments|/activity|/approve|/merge)?", rest)
+            m = re.fullmatch(r"/pullrequests/(\d+)(/tasks|/statuses|/comments|/activity|/approve|/request-changes|/decline|/merge)?", rest)
             if m:
                 pr = self.state["prs"].get(f"{repo}#{m.group(1)}")
                 if not pr:
                     raise bb_error(404, "Pull request not found")
                 sub = m.group(2)
+                data = body if isinstance(body, dict) else {}
+                if not sub and method == "PUT":
+                    return 200, self.bb_update(pr, data), {}
                 if not sub:
                     return 200, self.project(self.bb_pr_json(pr), fields), {}
                 if sub == "/tasks":
                     return 200, self.project(self.paginate([self.bb_task_json(pr, n, t) for n, t in enumerate(pr["tasks"], 1)], query, base, path, raw_query, 10, cap=100), fields), {}
                 if sub == "/statuses":
                     return 200, self.project(self.paginate([self.bb_status_json(pr, s) for s in pr["statuses"]], query, base, path, raw_query, 10, cap=100), fields), {}
+                if sub == "/comments" and method == "POST":
+                    return 201, self.bb_comment(pr, data), {}
                 if sub == "/comments":
                     comments = self.bb_comments(pr)
                     if (query.get("sort") or [""])[0] == "-created_on":
                         comments.reverse()
                     return 200, self.project(self.paginate(comments, query, base, path, raw_query, 10, cap=100), fields), {}
-                if sub == "/approve" and method == "POST":
-                    if pr["state"] != "OPEN":
-                        raise bb_error(400, "You can't approve a pull request that isn't open.")
-                    if pr["author"] == self.me:
-                        raise bb_error(400, "You can't approve your own pull request.")
-                    self.apply_op({"op": "pr_review", "repo": repo, "id": pr["id"], "user": self.me, "state": "approved"})
-                    return 200, {"type": "participant", "user": self.bb_user(self.me), "role": "REVIEWER", "approved": True, "state": "approved"}, {}
+                if sub in ("/approve", "/request-changes") and method in ("POST", "DELETE"):
+                    return self.bb_verdict(pr, sub[1:], method)
+                if sub == "/decline" and method == "POST":
+                    return 200, self.bb_decline(pr, data), {}
                 if sub == "/merge" and method == "POST":
                     if pr["state"] != "OPEN" or pr.get("draft"):
                         raise bb_error(400, "This pull request can't be merged: it is a draft or not open.")
@@ -1367,6 +1369,79 @@ class Mock:
                     raise bb_error(405, "Method not allowed")
                 return 200, self.project(self.paginate([], query, base, path, raw_query, 10), fields), {}
         raise bb_error(404, "Resource not found", detail="There is no API hosted at this URL.\n\nFor information about our API's, please refer to the documentation at: https://developer.atlassian.com/bitbucket/api/2/reference/")
+
+    def bb_verdict(self, pr, what, method):
+        """POST/DELETE …/approve and …/request-changes as Sam: one verdict at a time (approving
+        replaces a change request and the other way round), never on his own PRs."""
+        noun = "approve" if what == "approve" else "request changes on"
+        if pr["state"] != "OPEN":
+            raise bb_error(400, f"You can't {noun} a pull request that isn't open.")
+        if pr["author"] == self.me:
+            raise bb_error(400, f"You can't {noun} your own pull request.")
+        state = "approved" if what == "approve" else "changes_requested"
+        if method == "DELETE":
+            mine = next((r for r in pr["reviewers"] if r["user"] == self.me), None)
+            if mine and mine["state"] == state:
+                self.apply_op({"op": "pr_review", "repo": pr["repo"], "id": pr["id"], "user": self.me, "state": None})
+                self.log_line("PR", f"{pr['repo']}#{pr['id']}: {self.me} took back {state}")
+            return 204, None, {}
+        self.apply_op({"op": "pr_review", "repo": pr["repo"], "id": pr["id"], "user": self.me, "state": state})
+        self.log_line("PR", f"{pr['repo']}#{pr['id']}: {self.me} {state}")
+        return 200, {"type": "participant", "user": self.bb_user(self.me), "role": "REVIEWER", "approved": state == "approved", "state": state}, {}
+
+    def bb_comment(self, pr, body):
+        """POST …/comments as Sam: `content.raw`, plus `parent.id` to answer in that comment's thread."""
+        raw = ((body.get("content") or {}).get("raw") or "").strip()
+        if not raw:
+            raise bb_error(400, "content.raw: This field is required.", fields={"content.raw": ["This field is required."]})
+        parent = (body.get("parent") or {}).get("id")
+        if parent is not None and not any(c["id"] == parent for c in self.bb_comments(pr)):
+            raise bb_error(400, f"parent: comment {parent} doesn't exist on this pull request.")
+        at = now().isoformat()
+        pr.setdefault("added", []).append([self.me, raw, at, parent])
+        pr["comment_count"] += 1
+        pr["updated"] = at
+        self.touch()
+        self.log_line("PR", f"{pr['repo']}#{pr['id']}: {self.me} commented" + (f" under {parent}" if parent else ""))
+        return self.bb_comments(pr)[-1]
+
+    def bb_decline(self, pr, body):
+        """POST …/decline: an open PR only; its branch stays."""
+        if pr["state"] != "OPEN":
+            raise bb_error(400, "You can't decline a pull request that isn't open.")
+        at = now().isoformat()
+        source_commit = self.branch_sha(self.world["bitbucket"]["repos"][pr["repo"]]["bare"], pr["source"])
+        pr.update(state="DECLINED", closed_by=self.me, updated=at, closed=at, reason=body.get("message") or "", source_commit=source_commit or pr.get("source_commit"))
+        self.touch()
+        self.log_line("PR", f"declined {pr['repo']}#{pr['id']}")
+        return self.bb_pr_json(pr)
+
+    def bb_update(self, pr, body):
+        """PUT …/pullrequests/{id}: title, description, draft, close_source_branch and reviewers
+        (`{uuid}`s, the author never among them); open PRs only."""
+        if pr["state"] != "OPEN":
+            raise bb_error(400, "Only open pull requests can be updated.")
+        if "title" in body and not (body.get("title") or "").strip():
+            raise bb_error(400, "title: This field is required.", fields={"title": ["This field is required."]})
+        for field in ("title", "description"):
+            if field in body:
+                pr[field] = body[field] or ""
+        if "draft" in body:
+            pr["draft"] = bool(body["draft"])
+        if "reviewers" in body:
+            keys = []
+            for r in body["reviewers"] or []:
+                key = self.person_by_name(r.get("uuid") or r.get("account_id") or "")
+                if not key:
+                    raise bb_error(400, f"reviewers: {r.get('uuid') or r} is not a valid user.")
+                if key == pr["author"]:
+                    raise bb_error(400, f"{self.people[key]['name']} is the author and cannot be included as a reviewer.")
+                keys.append(key)
+            pr["reviewers"] = [next((r for r in pr["reviewers"] if r["user"] == k), {"user": k, "state": None, "at": None}) for k in keys]
+        pr["updated"] = now().isoformat()
+        self.touch()
+        self.log_line("PR", f"updated {pr['repo']}#{pr['id']}: {', '.join(sorted(body))}")
+        return self.bb_pr_json(pr)
 
     def bb_workspace(self, slug):
         ws = self.world["bitbucket"]["workspace"]
@@ -1446,9 +1521,10 @@ class Mock:
 
     @staticmethod
     def thread(pr, count, people):
-        """(who, text, when) of a PR's `count` comments, oldest first: its own `said`, then filler
-        from `people`, spread between its creation and `commented` (when the world was made, so
-        they keep their times when the PR changes later), then those the timeline `added`."""
+        """(who, text, when, parent) of a PR's `count` comments, oldest first: its own `said`, then
+        filler from `people`, spread between its creation and `commented` (when the world was made,
+        so they keep their times when the PR changes later), then those `added` since (by the
+        timeline, or by Sam: with the comment they answer)."""
         filler = ["Looks good to me.", "Small nit inline, otherwise fine.", "Can you add a test for this?", "Done, thanks for the review.",
                   "Rebased on main.", "Works on staging."]
         said = [tuple(c) for c in pr.get("said") or []]
@@ -1458,18 +1534,21 @@ class Mock:
         out = []
         for n in range(made):
             who, text = said[n] if n < len(said) else (people[n % len(people)], filler[n % len(filler)])
-            out.append((who, text, start + (end - start) * (n + 1) / (made + 1)))
-        return out + [(who, text, parse(at)) for who, text, at in added]
+            out.append((who, text, start + (end - start) * (n + 1) / (made + 1), None))
+        return out + [(who, text, parse(at), (rest or [None])[0]) for who, text, at, *rest in added]
 
     def bb_comments(self, pr):
         """`comment_count` comments, oldest first (see `thread`)."""
         people = [r["user"] for r in pr["reviewers"]] + [pr["author"]]
         out = []
-        for n, (who, text, at) in enumerate(self.thread(pr, pr["comment_count"], people)):
-            out.append({"id": pr["id"] * 1000 + n + 1, "type": "pullrequest_comment", "created_on": bitbucket_time(at), "updated_on": bitbucket_time(at),
-                        "content": {"type": "rendered", "raw": text, "markup": "markdown", "html": f"<p>{text}</p>"},
-                        "user": self.bb_user(who), "deleted": False, "pending": False,
-                        "links": {"html": {"href": f"https://bitbucket.org/acme/{pr['repo']}/pull-requests/{pr['id']}#comment-{pr['id'] * 1000 + n + 1}"}}})
+        for n, (who, text, at, parent) in enumerate(self.thread(pr, pr["comment_count"], people)):
+            comment = {"id": pr["id"] * 1000 + n + 1, "type": "pullrequest_comment", "created_on": bitbucket_time(at), "updated_on": bitbucket_time(at),
+                       "content": {"type": "rendered", "raw": text, "markup": "markdown", "html": f"<p>{text}</p>"},
+                       "user": self.bb_user(who), "deleted": False, "pending": False,
+                       "links": {"html": {"href": f"https://bitbucket.org/acme/{pr['repo']}/pull-requests/{pr['id']}#comment-{pr['id'] * 1000 + n + 1}"}}}
+            if parent:
+                comment["parent"] = {"id": parent, "links": {"html": {"href": f"https://bitbucket.org/acme/{pr['repo']}/pull-requests/{pr['id']}#comment-{parent}"}}}
+            out.append(comment)
         return out
 
     def bb_task_json(self, pr, n, t):
@@ -1622,6 +1701,8 @@ class Mock:
                 return 200, {"resources": {"core": {"limit": 5000, "used": 12, "remaining": 4988, "reset": int(time.time()) + 3600}}}, {}
             if path == "/search/issues":
                 return 200, self.gh_search((query.get("q") or [""])[0], int((query.get("per_page") or ["30"])[0] or 30)), {}
+            if path == "/graphql" and method == "POST":
+                return 200, self.gh_graphql(body if isinstance(body, dict) else {}), {}
             m = re.fullmatch(r"/repos/([^/]+)/([^/]+)(/.*)?", path)
             if m:
                 full = f"{m.group(1)}/{m.group(2)}"
@@ -1637,21 +1718,39 @@ class Mock:
                     state = (query.get("state") or ["open"])[0]
                     prs = [p for p in self.state["gh_prs"].values() if p["repo"] == full and (state == "all" or p["state"] == state)]
                     return 200, [self.gh_pr_json(p) for p in sorted(prs, key=lambda p: -p["number"])], {}
-                m2 = re.fullmatch(r"/pulls/(\d+)(/reviews|/merge)?", rest)
+                m2 = re.fullmatch(r"/pulls/(\d+)(?:/(reviews|merge|comments)(?:/(\d+)/(dismissals|replies))?)?", rest)
                 if m2:
                     pr = self.state["gh_prs"].get(f"{full}#{m2.group(1)}")
                     if not pr:
                         raise gh_error(404, "Not Found")
-                    if m2.group(2) == "/merge" and method == "PUT":
-                        return 200, self.gh_merge(full, pr, body if isinstance(body, dict) else {}), {}
-                    if m2.group(2) == "/merge":
+                    sub, item, action = m2.group(2), m2.group(3), m2.group(4)
+                    data = body if isinstance(body, dict) else {}
+                    if sub == "merge" and method == "PUT":
+                        return 200, self.gh_merge(full, pr, data), {}
+                    if sub == "merge":
                         if pr.get("merged"):
                             return 204, None, {}
                         raise gh_error(404, "Not Found")
-                    if m2.group(2):
+                    if sub == "reviews" and action == "dismissals" and method == "PUT":
+                        return 200, self.gh_dismiss(pr, int(item), data), {}
+                    if sub == "reviews" and not item and method == "POST":
+                        return 200, self.gh_review(pr, data), {}
+                    if sub == "reviews" and not item:
                         reviews = [self.gh_review_json(pr, r, n) for n, r in enumerate(pr.get("reviews") or [], 1)]
                         return self.gh_page(reviews, query, f"{GH_API}/repos/{full}/pulls/{pr['number']}/reviews")
-                    return 200, self.gh_pr_json(pr), {}
+                    if sub == "comments" and action == "replies" and method == "POST":
+                        return 201, self.gh_reply(pr, int(item), data), {}
+                    if sub == "comments" and not item:
+                        comments = self.gh_review_comments(pr)
+                        # Like GitHub: `direction` only counts along with `sort`.
+                        if (query.get("sort") or [""])[0] in ("created", "updated") and (query.get("direction") or ["asc"])[0] == "desc":
+                            comments.reverse()
+                        return self.gh_page(comments, query, f"{GH_API}/repos/{full}/pulls/{pr['number']}/comments")
+                    if not sub and method == "PATCH":
+                        return 200, self.gh_update(pr, data), {}
+                    if not sub:
+                        return 200, self.gh_pr_json(pr), {}
+                    raise gh_error(404, "Not Found")
                 m2 = re.fullmatch(r"/issues/(\d+)(/comments)?", rest)
                 if m2:
                     pr = self.state["gh_prs"].get(f"{full}#{m2.group(1)}")
@@ -1697,12 +1796,12 @@ class Mock:
         bare = self.world["github"]["repos"][full]["bare"]
         merged_at = github_time(parse(p["closed"])) if p.get("merged") and p.get("closed") else None
         return {
-            "url": f"{GH_API}/repos/{full}/pulls/{p['number']}", "id": 2100000000 + p["number"], "html_url": f"https://github.com/{full}/pull/{p['number']}",
+            "url": f"{GH_API}/repos/{full}/pulls/{p['number']}", "id": 2100000000 + p["number"], "node_id": self.gh_node_id(p), "html_url": f"https://github.com/{full}/pull/{p['number']}",
             "number": p["number"], "state": p["state"], "locked": False, "title": p["title"], "user": self.gh_user(p["author"]), "body": p.get("body") or "",
             "created_at": github_time(parse(p["created"])), "updated_at": github_time(parse(p["updated"])),
             "closed_at": github_time(parse(p["closed"])) if p.get("closed") else None, "merged_at": merged_at,
             "merge_commit_sha": p.get("merge_commit"), "requested_reviewers": [self.gh_user(r) for r in p.get("requested_reviewers") or []],
-            "draft": bool(p.get("draft")), "merged": bool(p.get("merged")), "comments": p.get("comments", 0), "review_comments": 0,
+            "draft": bool(p.get("draft")), "merged": bool(p.get("merged")), "comments": p.get("comments", 0), "review_comments": len(self.gh_review_comments(p)),
             "merged_by": self.gh_user(p["closed_by"]) if p.get("merged") and p.get("closed_by") else None,
             "commits": 1, "additions": 12, "deletions": 3, "changed_files": 1,
             "head": {"label": f"{full.split('/')[0]}:{p['head']}", "ref": p["head"], "sha": self.gh_head_sha(p), "repo": self.gh_repo_json(full)},
@@ -1727,7 +1826,7 @@ class Mock:
         """The PR's `comments` issue comments, oldest first like the real API (see `thread`)."""
         full, me = pr["repo"], self.world["github"]["user"]["login"]
         out = []
-        for n, (who, text, at) in enumerate(self.thread(pr, pr.get("comments", 0), [pr["author"], *(pr.get("requested_reviewers") or [])]), 1):
+        for n, (who, text, at, _) in enumerate(self.thread(pr, pr.get("comments", 0), [pr["author"], *(pr.get("requested_reviewers") or [])]), 1):
             cid = 1900000000 + pr["number"] * 1000 + n
             out.append({"id": cid, "node_id": f"IC_kwDO{cid}", "url": f"{GH_API}/repos/{full}/issues/comments/{cid}",
                         "html_url": f"https://github.com/{full}/pull/{pr['number']}#issuecomment-{cid}", "issue_url": f"{GH_API}/repos/{full}/issues/{pr['number']}",
@@ -1746,6 +1845,127 @@ class Mock:
         rels = [("next", page + 1)] * (page < last) + [("last", last)] * (page < last) + [("first", 1)] * (page > 1) + [("prev", page - 1)] * (page > 1)
         link = ", ".join(f'<{url}?per_page={per_page}&page={n}>; rel="{rel}"' for rel, n in rels)
         return 200, values[(page - 1) * per_page:page * per_page], {"Link": link} if link else {}
+
+    @staticmethod
+    def gh_node_id(p):
+        return f"PR_kwDO{2100000000 + p['number']}"
+
+    def gh_review_comments(self, pr):
+        """The PR's comments on the diff, oldest first: the world's `review_said` (who, file, text)
+        at fixed times like `thread`, then the replies written since."""
+        full, me = pr["repo"], self.world["github"]["user"]["login"]
+        start, end = parse(pr["created"]), parse(pr.get("commented") or pr["updated"])
+        said = pr.get("review_said") or []
+        rows = [(who, path, text, start + (end - start) * (n + 1) / (len(said) + 1), None) for n, (who, path, text) in enumerate(said)]
+        rows += [(who, path, text, parse(at), reply_to) for who, path, text, at, reply_to in pr.get("review_added") or []]
+        sha = self.gh_head_sha(pr)
+        out = []
+        for n, (who, path, text, at, reply_to) in enumerate(rows, 1):
+            cid = 2500000000 + pr["number"] * 1000 + n
+            comment = {"id": cid, "node_id": f"PRRC_kwDO{cid}", "pull_request_review_id": 3100000 + pr["number"] * 100 + n, "diff_hunk": "@@ -1,4 +1,6 @@",
+                       "path": path, "position": 1, "line": 1, "side": "RIGHT", "commit_id": sha, "original_commit_id": sha, "user": self.gh_user(who),
+                       "body": text, "created_at": github_time(at), "updated_at": github_time(at), "author_association": "OWNER" if who == me else "CONTRIBUTOR",
+                       "html_url": f"https://github.com/{full}/pull/{pr['number']}#discussion_r{cid}", "pull_request_url": f"{GH_API}/repos/{full}/pulls/{pr['number']}"}
+            if reply_to:
+                comment["in_reply_to_id"] = reply_to
+            out.append(comment)
+        return out
+
+    def gh_review(self, pr, body):
+        """POST /pulls/N/reviews as Sam, submitted at once (`event`): no verdict on his own PRs, and
+        REQUEST_CHANGES and COMMENT say something. Asking him for a review ends with it."""
+        me = self.world["github"]["user"]["login"]
+        event = body.get("event")
+        state = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED", "COMMENT": "COMMENTED"}.get(event)
+        if not state:
+            raise gh_error(422, "Unprocessable Entity", ["The sandbox only takes reviews submitted with an event (APPROVE, REQUEST_CHANGES, COMMENT)"])
+        text = (body.get("body") or "").strip()
+        if pr["author"] == me and event == "APPROVE":
+            raise gh_error(422, "Unprocessable Entity", ["Can not approve your own pull request"])
+        if pr["author"] == me and event == "REQUEST_CHANGES":
+            raise gh_error(422, "Unprocessable Entity", ["Can not request changes on your own pull request"])
+        if event != "APPROVE" and not text:
+            raise gh_error(422, "Unprocessable Entity", [f"Body is required for an event of {event}"])
+        at = now().isoformat()
+        pr.setdefault("reviews", []).append({"user": me, "state": state, "body": text, "at": at})
+        pr["requested_reviewers"] = [r for r in pr.get("requested_reviewers") or [] if r != me]
+        pr["updated"] = at
+        self.touch()
+        self.log_line("PR", f"{pr['repo']}#{pr['number']}: {me} {state}")
+        return self.gh_review_json(pr, pr["reviews"][-1], len(pr["reviews"]))
+
+    def gh_dismiss(self, pr, review_id, body):
+        """PUT /pulls/N/reviews/{id}/dismissals: a verdict only, with a message (Sam may: the
+        repository is his)."""
+        reviews = pr.get("reviews") or []
+        n = review_id - 3000000
+        if not 1 <= n <= len(reviews):
+            raise gh_error(404, "Not Found")
+        if not (body.get("message") or "").strip():
+            raise gh_error(422, "Validation Failed", [{"resource": "PullRequestReview", "field": "message", "code": "missing_field"}])
+        review = reviews[n - 1]
+        if review["state"] not in ("APPROVED", "CHANGES_REQUESTED"):
+            raise gh_error(422, "Unprocessable Entity", [f"Can not dismiss a {review['state'].lower()} pull request review"])
+        review["state"] = "DISMISSED"
+        pr["updated"] = now().isoformat()
+        self.touch()
+        self.log_line("PR", f"{pr['repo']}#{pr['number']}: dismissed review {review_id}")
+        return self.gh_review_json(pr, review, n)
+
+    def gh_reply(self, pr, comment_id, body):
+        """POST /pulls/N/comments/{id}/replies: under a thread's first comment only (GitHub takes no
+        replies to replies)."""
+        me = self.world["github"]["user"]["login"]
+        to = next((c for c in self.gh_review_comments(pr) if c["id"] == comment_id), None)
+        if not to:
+            raise gh_error(404, "Not Found")
+        if to.get("in_reply_to_id"):
+            raise gh_error(422, "Validation Failed", [{"resource": "PullRequestReviewComment", "field": "in_reply_to", "code": "invalid"}])
+        text = (body.get("body") or "").strip()
+        if not text:
+            raise gh_error(422, "Validation Failed", [{"resource": "PullRequestReviewComment", "field": "body", "code": "missing_field"}])
+        at = now().isoformat()
+        pr.setdefault("review_added", []).append([me, to["path"], text, at, comment_id])
+        pr["updated"] = at
+        self.touch()
+        self.log_line("PR", f"{pr['repo']}#{pr['number']}: {me} replied under {comment_id}")
+        return self.gh_review_comments(pr)[-1]
+
+    def gh_update(self, pr, body):
+        """PATCH /pulls/N: title, body, and `state` closed or open again (not once merged)."""
+        if "state" in body:
+            if body["state"] not in ("open", "closed"):
+                raise gh_error(422, "Validation Failed", [{"resource": "PullRequest", "field": "state", "code": "invalid"}])
+            if pr.get("merged"):
+                raise gh_error(422, "Validation Failed", [{"resource": "PullRequest", "code": "custom", "message": "Merged pull requests can't be reopened or closed"}])
+            if body["state"] != pr["state"]:
+                pr.update(head_sha=self.gh_head_sha(pr) or pr.get("head_sha"))
+                pr.update(state=body["state"], closed=now().isoformat() if body["state"] == "closed" else None)
+        for field in ("title", "body"):
+            if field in body:
+                pr[field] = body[field] or ""
+        pr["updated"] = now().isoformat()
+        self.touch()
+        self.log_line("PR", f"updated {pr['repo']}#{pr['number']}: {', '.join(sorted(body))}")
+        return self.gh_pr_json(pr)
+
+    def gh_graphql(self, body):
+        """POST /graphql, the markPullRequestReadyForReview mutation only. Like GitHub, a failure is
+        a 200 with `errors`."""
+        query, variables = body.get("query") or "", body.get("variables") or {}
+        if "markPullRequestReadyForReview" not in query:
+            return {"errors": [{"message": "The sandbox only knows the markPullRequestReadyForReview mutation."}]}
+        node = variables.get("id")
+        pr = next((p for p in self.state["gh_prs"].values() if self.gh_node_id(p) == node), None)
+        if not pr:
+            return {"data": {"markPullRequestReadyForReview": None}, "errors": [{"type": "NOT_FOUND", "path": ["markPullRequestReadyForReview"],
+                                                                                   "message": f"Could not resolve to a node with the global id of '{node}'"}]}
+        if pr["state"] != "open":
+            return {"data": {"markPullRequestReadyForReview": None}, "errors": [{"path": ["markPullRequestReadyForReview"], "message": "Pull request is closed"}]}
+        pr.update(draft=False, updated=now().isoformat())
+        self.touch()
+        self.log_line("PR", f"{pr['repo']}#{pr['number']} ready for review")
+        return {"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}}
 
     def gh_review_json(self, pr, r, n):
         return {"id": 3000000 + n, "user": self.gh_user(r["user"]), "body": r.get("body", ""), "state": r["state"],
@@ -2409,7 +2629,8 @@ class Mock:
                 "prs": [{"pr": k, "state": p["state"], "draft": p.get("draft"), "author": p["author"], "source": p["source"], "updated": p["updated"],
                          "reviewers": {r["user"]: r["state"] for r in p["reviewers"]}, "comments": p["comment_count"],
                          "builds": {s["key"]: s["state"] for s in p["statuses"]}} for k, p in self.state["prs"].items()],
-                "github_prs": [{"pr": k, "state": p["state"], "draft": p.get("draft"), "author": p["author"]} for k, p in self.state["gh_prs"].items()],
+                "github_prs": [{"pr": k, "state": p["state"], "draft": p.get("draft"), "author": p["author"], "reviews": [[r["user"], r["state"]] for r in p.get("reviews") or []],
+                                "review_comments": len(p.get("review_said") or []) + len(p.get("review_added") or [])} for k, p in self.state["gh_prs"].items()],
                 "agents": self.state["agents"],
             }
 

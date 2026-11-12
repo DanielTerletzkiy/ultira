@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::http::{self, encode};
+use crate::http::{self, Call, encode};
 use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
 
 const API: &str = "https://api.github.com";
@@ -105,7 +105,7 @@ impl GitHub {
         pr.from_fork = v["head"]["repo"]["full_name"].as_str() != v["base"]["repo"]["full_name"].as_str();
         let reviews = http::get(&self.agent, &format!("{base}/reviews?per_page=100"), &self.auth)?;
         // What reviews said is in the conversation the preview lists, so it counts as comments.
-        let said = conversation(&[], std::slice::from_ref(&reviews)).len() as u64;
+        let said = conversation(&[], std::slice::from_ref(&reviews), &Value::Null).len() as u64;
         let comments = v["comments"].as_u64().unwrap_or(0) + v["review_comments"].as_u64().unwrap_or(0) + said;
         pr.comments = Some(comments as u32);
 
@@ -117,6 +117,11 @@ impl GitHub {
             let review = match state {
                 "APPROVED" => Review::Approved,
                 "CHANGES_REQUESTED" => Review::ChangesRequested,
+                // A dismissed verdict leaves none, not the one before it.
+                "DISMISSED" => {
+                    verdicts.retain(|v| v.name != name);
+                    continue;
+                }
                 _ => continue,
             };
             let commit = r["commit_id"].as_str().map(str::to_string);
@@ -156,9 +161,9 @@ impl GitHub {
         Ok(())
     }
 
-    /// The latest conversation comments and what reviews said with their verdict (not comments
-    /// on diff lines), newest first. GitHub lists both oldest first, so the newest comments of a
-    /// long thread are on its last pages.
+    /// The latest conversation comments, what reviews said with their verdict and the latest
+    /// comments on diff lines, newest first. GitHub lists the conversation oldest first, so the
+    /// newest comments of a long thread are on its last pages.
     pub fn comments(&self, pr: &PullRequest) -> Result<Vec<Comment>> {
         let issue = format!("{API}/repos/{}/issues/{}", pr.repo, pr.number);
         let page = |n: u64| http::get(&self.agent, &format!("{issue}/comments?per_page={PAGE}&page={n}"), &self.auth);
@@ -182,7 +187,8 @@ impl GitHub {
                 break;
             }
         }
-        Ok(conversation(&pages, &reviews))
+        let diff = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/comments?sort=created&direction=desc&per_page=20", pr.repo, pr.number), &self.auth)?;
+        Ok(conversation(&pages, &reviews, &diff))
     }
 
     pub fn approve(&self, pr: &PullRequest) -> Result<()> {
@@ -233,6 +239,82 @@ impl GitHub {
     }
 }
 
+/// Review actions.
+impl GitHub {
+    fn send(&self, call: Call) -> Result<Value> {
+        call.send(&self.agent, &self.auth)
+    }
+
+    /// Submits a review that says `body`: `event` is `COMMENT` or `REQUEST_CHANGES`.
+    pub fn review(&self, pr: &PullRequest, event: &str, body: &str) -> Result<()> {
+        self.send(review_call(pr, event, body)).map(drop)
+    }
+
+    /// Answers a comment on the diff in its thread (`thread`: the thread's first comment).
+    pub fn reply(&self, pr: &PullRequest, thread: u64, text: &str) -> Result<()> {
+        self.send(reply_call(pr, thread, text)).map(drop)
+    }
+
+    /// GitHub has no "unapprove": your review that gave `was` is dismissed, which only those
+    /// with write access to the repository may do.
+    pub fn dismiss(&self, pr: &PullRequest, was: Review) -> Result<()> {
+        let me = self.me()?;
+        let reviews = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}/reviews?per_page={PAGE}", pr.repo, pr.number), &self.auth)?;
+        let review = standing_review(&reviews, &me, was).context("GitHub has no verdict of yours on it to take back")?;
+        self.send(dismiss_call(pr, review)).map(drop)
+    }
+
+    pub fn close(&self, pr: &PullRequest) -> Result<()> {
+        self.send(Call::patch(format!("{API}/repos/{}/pulls/{}", pr.repo, pr.number), serde_json::json!({ "state": "closed" }))).map(drop)
+    }
+
+    /// Ready for review is GraphQL only, and takes the PR's node id.
+    pub fn mark_ready(&self, pr: &PullRequest) -> Result<()> {
+        let v = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}", pr.repo, pr.number), &self.auth)?;
+        let id = v["node_id"].as_str().context("GitHub didn't give the pull request's node id")?;
+        // GraphQL answers 200 and puts what went wrong in the body.
+        match self.send(ready_call(id))?["errors"][0]["message"].as_str() {
+            Some(error) => anyhow::bail!("GitHub said: {error}"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn review_call(pr: &PullRequest, event: &str, body: &str) -> Call {
+    Call::post(format!("{API}/repos/{}/pulls/{}/reviews", pr.repo, pr.number), serde_json::json!({ "event": event, "body": body }))
+}
+
+fn reply_call(pr: &PullRequest, thread: u64, text: &str) -> Call {
+    Call::post(format!("{API}/repos/{}/pulls/{}/comments/{thread}/replies", pr.repo, pr.number), serde_json::json!({ "body": text }))
+}
+
+fn dismiss_call(pr: &PullRequest, review: u64) -> Call {
+    Call::put(
+        format!("{API}/repos/{}/pulls/{}/reviews/{review}/dismissals", pr.repo, pr.number),
+        serde_json::json!({ "message": "Taken back by the reviewer.", "event": "DISMISS" }),
+    )
+}
+
+fn ready_call(node_id: &str) -> Call {
+    Call::post(
+        format!("{API}/graphql"),
+        serde_json::json!({
+            "query": "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }",
+            "variables": { "id": node_id },
+        }),
+    )
+}
+
+/// Your review that gave `was`, while it is still your verdict: a later approval, change request
+/// or dismissal replaces it, a comment doesn't.
+fn standing_review(reviews: &Value, me: &str, was: Review) -> Option<u64> {
+    let state = if was == Review::Approved { "APPROVED" } else { "CHANGES_REQUESTED" };
+    let latest = reviews.as_array()?.iter().rfind(|r| {
+        r["user"]["login"].as_str().is_some_and(|login| login.eq_ignore_ascii_case(me)) && matches!(r["state"].as_str(), Some("APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"))
+    })?;
+    if latest["state"].as_str() == Some(state) { latest["id"].as_u64() } else { None }
+}
+
 /// The first method the repository allows. The flags are only there for those who may push to
 /// it; without them, GitHub's default.
 fn github_strategy(repo: &Value) -> MergeStrategy {
@@ -247,25 +329,45 @@ fn full(page: &Value) -> bool {
     page.as_array().is_some_and(|p| p.len() as u64 == PAGE)
 }
 
-/// Pages of issue comments plus the pages of reviews that said something, newest first. A
-/// review's text leads with its verdict: requesting changes usually comes with the reason.
-fn conversation(pages: &[Value], reviews: &[Value]) -> Vec<Comment> {
+/// Pages of issue comments, the pages of reviews that said something and comments on the diff
+/// (`diff`), newest first. A review's text leads with its verdict: requesting changes usually
+/// comes with the reason. Only comments on the diff have threads; a reply goes under a thread's
+/// first one.
+fn conversation(pages: &[Value], reviews: &[Value], diff: &Value) -> Vec<Comment> {
     let comments = pages.iter().flat_map(|page| page.as_array().into_iter().flatten()).map(|c| Comment {
         author: c["user"]["login"].as_str().unwrap_or_default().into(),
         text: c["body"].as_str().unwrap_or_default().into(),
         created: c["created_at"].as_str().unwrap_or_default().into(),
+        thread: None,
+        file: None,
+        verdict: None,
+    });
+    let on_diff = diff.as_array().into_iter().flatten().map(|c| Comment {
+        author: c["user"]["login"].as_str().unwrap_or_default().into(),
+        text: c["body"].as_str().unwrap_or_default().into(),
+        created: c["created_at"].as_str().unwrap_or_default().into(),
+        thread: c["in_reply_to_id"].as_u64().or(c["id"].as_u64()),
+        file: c["path"].as_str().map(str::to_string),
+        verdict: None,
     });
     // A pending review is a draft only its author sees: it has no submission time.
     let said = reviews.iter().flat_map(|page| page.as_array().into_iter().flatten()).filter_map(|r| {
         let body = r["body"].as_str().map(str::trim).filter(|b| !b.is_empty())?;
         let verdict = match r["state"].as_str() {
-            Some("APPROVED") => "Approved: ",
-            Some("CHANGES_REQUESTED") => "Requested changes: ",
-            _ => "",
+            Some("APPROVED") => Some("Approved"),
+            Some("CHANGES_REQUESTED") => Some("Requested changes"),
+            _ => None,
         };
-        Some(Comment { author: r["user"]["login"].as_str().unwrap_or_default().into(), text: format!("{verdict}{body}"), created: r["submitted_at"].as_str()?.into() })
+        Some(Comment {
+            author: r["user"]["login"].as_str().unwrap_or_default().into(),
+            text: body.into(),
+            created: r["submitted_at"].as_str()?.into(),
+            thread: None,
+            file: None,
+            verdict,
+        })
     });
-    let mut all: Vec<Comment> = comments.chain(said).collect();
+    let mut all: Vec<Comment> = comments.chain(said).chain(on_diff).collect();
     all.sort_by(|a, b| b.created.cmp(&a.created));
     all
 }
@@ -339,14 +441,56 @@ mod tests {
         let comment = |who: &str, at: &str| serde_json::json!({ "user": { "login": who }, "body": format!("{who} here"), "created_at": at });
         let pages = [serde_json::json!([comment("kim", "2026-11-09T10:00:00Z")]), serde_json::json!([comment("lea", "2026-11-10T09:00:00Z")])];
         let reviews = [
-            serde_json::json!([{ "user": { "login": "lea" }, "state": "APPROVED", "body": "", "submitted_at": "2026-11-10T11:00:00Z" }]),
+            serde_json::json!([{ "user": { "login": "lea" }, "state": "APPROVED", "body": "", "submitted_at": "2026-11-10T13:00:00Z" }]),
             serde_json::json!([
                 { "user": { "login": "kim" }, "state": "CHANGES_REQUESTED", "body": "Needs a test for DST.", "submitted_at": "2026-11-10T12:00:00Z" },
                 { "user": { "login": "me" }, "state": "PENDING", "body": "half a thought" }
             ]),
         ];
-        let said: Vec<(String, String)> = conversation(&pages, &reviews).into_iter().map(|c| (c.author, c.text)).collect();
-        assert_eq!(said, [("kim".into(), "Requested changes: Needs a test for DST.".into()), ("lea".into(), "lea here".into()), ("kim".into(), "kim here".into())]);
+        let diff = serde_json::json!([
+            { "id": 12, "in_reply_to_id": 10, "user": { "login": "lea" }, "body": "Fixed.", "path": "tz.go", "created_at": "2026-11-10T14:00:00Z" },
+            { "id": 10, "user": { "login": "kim" }, "body": "Off by one?", "path": "tz.go", "created_at": "2026-11-10T11:00:00Z" }
+        ]);
+        let said: Vec<(String, String, Option<u64>)> = conversation(&pages, &reviews, &diff).into_iter().map(|c| (c.author.clone(), c.shown(), c.thread)).collect();
+        assert_eq!(
+            said,
+            [
+                ("lea".into(), "Fixed.".into(), Some(10)),
+                ("kim".into(), "Requested changes: Needs a test for DST.".into(), None),
+                ("kim".into(), "Off by one?".into(), Some(10)),
+                ("lea".into(), "lea here".into(), None),
+                ("kim".into(), "kim here".into(), None)
+            ],
+            "replies on the diff go under the thread's first comment"
+        );
+    }
+
+    #[test]
+    fn builds_review_calls() {
+        let pr = parse_item(&serde_json::json!({
+            "number": 4, "title": "Bump checkout", "state": "open", "pull_request": {},
+            "repository_url": "https://api.github.com/repos/sam-rivera/dotfiles", "html_url": "https://github.com/sam-rivera/dotfiles/pull/4"
+        }))
+        .unwrap();
+        let api = "https://api.github.com/repos/sam-rivera/dotfiles/pulls/4";
+        assert_eq!(review_call(&pr, "REQUEST_CHANGES", "Pin it."), Call::post(format!("{api}/reviews"), serde_json::json!({ "event": "REQUEST_CHANGES", "body": "Pin it." })));
+        assert_eq!(reply_call(&pr, 10, "Done."), Call::post(format!("{api}/comments/10/replies"), serde_json::json!({ "body": "Done." })));
+        assert_eq!(dismiss_call(&pr, 3000001).url, format!("{api}/reviews/3000001/dismissals"));
+        assert_eq!(dismiss_call(&pr, 3000001).body["event"], "DISMISS");
+        let ready = ready_call("PR_kwDOAbc");
+        assert_eq!((ready.method, ready.url.as_str()), ("POST", "https://api.github.com/graphql"));
+        assert!(ready.body["query"].as_str().unwrap().contains("markPullRequestReadyForReview"));
+        assert_eq!(ready.body["variables"]["id"], "PR_kwDOAbc");
+    }
+
+    #[test]
+    fn only_a_standing_verdict_can_be_taken_back() {
+        let review = |id: u64, who: &str, state: &str| serde_json::json!({ "id": id, "user": { "login": who }, "state": state });
+        let reviews = serde_json::json!([review(1, "Me", "CHANGES_REQUESTED"), review(2, "me", "APPROVED"), review(3, "me", "COMMENTED"), review(4, "kim", "APPROVED")]);
+        assert_eq!(standing_review(&reviews, "me", Review::Approved), Some(2), "a comment after it leaves the approval standing");
+        assert_eq!(standing_review(&reviews, "me", Review::ChangesRequested), None, "the approval replaced it");
+        let dismissed = serde_json::json!([review(1, "me", "APPROVED"), review(2, "me", "DISMISSED")]);
+        assert_eq!(standing_review(&dismissed, "me", Review::Approved), None, "a dismissal leaves no verdict");
     }
 
     #[test]

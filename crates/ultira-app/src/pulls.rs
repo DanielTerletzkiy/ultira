@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -43,6 +44,15 @@ pub(crate) struct Comments {
     /// The fetch whose answer counts (its [`Hub::prs_request`] number): an earlier one that
     /// answers late has older comments.
     loading: Option<u32>,
+}
+
+impl Comments {
+    /// A comment of yours just posted, listed until the next fetch has it.
+    pub(crate) fn add_posted(&mut self, comment: ultira_forge::Comment) {
+        if let Some(list) = self.list.as_mut() {
+            list.insert(0, comment);
+        }
+    }
 }
 
 /// Every PR for a ticket: a search of repos with a branch for it, your own PRs for it in any
@@ -811,18 +821,10 @@ impl Hub {
     pub(crate) fn approve_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
         if let Err(why) = self.can_approve(pr) {
             self.toast_about(pr.repo.clone(), ToastKind::Failed, format!("Can't approve #{}: {why}", pr.number), None);
+            cx.notify();
             return;
         }
-        let forges = self.forges.clone();
-        let target = pr.clone();
-        let (label, repo) = (format!("#{} {}", pr.number, pr.title), pr.repo.clone());
-        self.background(cx, move || forges.approve(&target).map_err(|e| write_hint(&e, target.provider)), move |this, result, cx| {
-            match result {
-                Ok(()) => this.toast_about(repo, ToastKind::Done, format!("Approved {label}"), None),
-                Err(err) => this.toast_about(repo, ToastKind::Failed, format!("Couldn't approve {label}: {err}"), None),
-            }
-            this.load_pr_overview(cx);
-        });
+        self.act_on_pr(pr, crate::review::Act::Approve, cx);
     }
 
     /// Why you can't approve `pr` from here, if you can't.
@@ -830,7 +832,7 @@ impl Hub {
         let me = self.me_names();
         if !pr.state.is_open() {
             Err("it isn't open")
-        } else if me.iter().any(|m| m.eq_ignore_ascii_case(&pr.author)) {
+        } else if self.is_mine(pr) {
             Err("it's your own")
         } else if pr.my_review(&me).is_some_and(|r| r.review == Review::Approved) {
             Err("you approved it already")
@@ -919,7 +921,7 @@ impl Hub {
             this.settle_message(&busy);
             match result {
                 Ok(()) => {
-                    this.merged_here.insert(id);
+                    this.closed_here.insert(id);
                     this.toast_about(repo, ToastKind::Done, done, None);
                 }
                 Err(err) => this.toast_about(repo, ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
@@ -1186,8 +1188,15 @@ impl Hub {
             .when(!found.errors.is_empty(), |el| el.child(ui::warning_banner(&found.errors, found.carried)))
             .child(list)
             .when(filter == PrFilter::All, |el| el.children(self.render_closed(tab, &self.pr_search.read(cx).value().trim().to_lowercase(), cx)));
-        // The list and the preview scroll apart, so the preview is in view next to any row.
-        let preview = preview.map(|pr| v_flex().id("pr-preview-scroll").flex_shrink_0().overflow_y_scroll().child(self.render_pr_preview(pr, cx)));
+        // The list and the preview scroll apart, so the preview is in view next to any row; the
+        // composer stays in view under it.
+        let preview = preview.map(|pr| {
+            v_flex()
+                .flex_shrink_0()
+                .gap_3()
+                .child(v_flex().id("pr-preview-scroll").min_h_0().overflow_y_scroll().child(self.render_pr_preview(pr, cx)))
+                .children(self.render_composer(pr, cx))
+        });
 
         v_flex()
             .size_full()
@@ -1259,33 +1268,25 @@ impl Hub {
         };
         let fetched = self.pr_comments.get(&pr.identity());
         let error = fetched.and_then(|f| f.error.as_deref());
+        let sending = self.render_sending(pr);
+        let nothing_sent = sending.is_empty();
         let problem = |text: String, hex: u32| div().px_5().py_1().text_size(px(13.)).text_color(c(hex)).child(text);
         let comments: AnyElement = match fetched.and_then(|f| f.list.as_ref()) {
             None => match error {
                 Some(err) => problem(format!("Couldn't load the comments: {err}"), RED).into_any_element(),
                 None => div().px_5().py_1().child(ui::faint("Loading comments…")).into_any_element(),
             },
-            Some(list) if list.is_empty() && error.is_none() => div().px_5().py_1().child(ui::faint("No comments yet")).into_any_element(),
+            Some(list) if list.is_empty() && error.is_none() && nothing_sent => div().px_5().py_1().child(ui::faint("No comments yet")).into_any_element(),
             // The last list stays, saying it may not be the newest.
             Some(list) => v_flex()
                 .when_some(error, |el, err| el.child(problem(format!("Couldn't check for newer comments: {err}"), theme::AMBER)))
-                .children(list.iter().take(PREVIEW_COMMENTS).map(|comment| {
-                    v_flex()
-                        .px_5()
-                        .py_2()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(ui::avatar(&comment.author, 20.))
-                                .child(div().text_size(px(13.)).font_medium().child(comment.author.clone()))
-                                .child(ui::faint(ago(&comment.created))),
-                        )
-                        .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).line_clamp(3).child(comment.text.clone()))
-                }))
+                .children(list.iter().take(PREVIEW_COMMENTS).enumerate().map(|(i, comment)| self.render_comment(pr, i, comment, cx)))
                 .into_any_element(),
         };
-        let total = pr.comments.map(|n| format!(" · {n}")).unwrap_or_default();
+        // GitHub doesn't count what reviews say; the list has it.
+        let listed = fetched.and_then(|f| f.list.as_ref()).map_or(0, |list| list.len() as u32);
+        let total = pr.comments.map(|n| format!(" · {}", n.max(listed))).unwrap_or_default();
+        let copy = act(ui::ghost_icon("preview-copy", IconName::Copy).size(px(22.)), Hub::copy_branch, cx).tooltip_key("Copy the branch name", "Y");
 
         ui::card()
             .id("pr-preview")
@@ -1305,7 +1306,9 @@ impl Hub {
                     }))),
             )
             .child(div().px_5().pt_2().text_size(px(16.)).font_semibold().child(pr.title.clone()))
-            .when(!branches.is_empty(), |el| el.child(div().px_5().pt_1().child(ui::truncated(branches).text_size(px(13.)).text_color(c(TEXT_FAINT)))))
+            .when(!branches.is_empty(), |el| {
+                el.child(h_flex().px_5().pt_1().gap_1().child(ui::truncated(branches).text_size(px(13.)).text_color(c(TEXT_FAINT))).child(copy))
+            })
             .child(
                 h_flex()
                     .px_5()
@@ -1315,10 +1318,11 @@ impl Hub {
                     .child(ui::faint(format!("{} · updated {}", pr.author, ago(&pr.updated)))),
             )
             .when_some(note, |el, (note, hex)| el.child(div().px_5().pt_3().text_size(px(14.)).font_medium().text_color(c(hex)).child(note)))
+            .child(self.render_review_actions(pr, cx))
             .child(
                 h_flex()
                     .px_5()
-                    .pt_3()
+                    .pt_2()
                     .gap_2()
                     .flex_wrap()
                     .child(act(ui::outline_button("preview-checkout", Some(IconName::GitBranch), "Check out"), Hub::checkout_pr, cx).tooltip_key(
@@ -1328,16 +1332,16 @@ impl Hub {
                         },
                         "C",
                     ))
-                    .child(act(ui::outline_button("preview-copy", Some(IconName::Copy), "Copy branch"), Hub::copy_branch, cx).tooltip_key("Copy the branch name", "Y"))
-                    .when(self.can_approve(pr).is_ok(), |el| {
-                        el.child(act(ui::outline_button("preview-approve", Some(IconName::CircleCheck), "Approve"), Hub::approve_pr, cx).tooltip_key("Approve as you", "A"))
-                    })
-                    .when(pr.standing() == Standing::Ready, |el| {
-                        el.child(act(ui::accent_button("preview-merge", Some(IconName::GitMerge), "Merge"), Hub::merge_pr, cx).tooltip_key("Merge it (asks first)", "M"))
-                    })
                     .child(act(ui::outline_button("preview-open", Some(IconName::ExternalLink), format!("Open in {}", pr.provider.label())), |_, pr, cx| {
                         crate::sandbox::open_url(cx, &pr.url)
-                    }, cx).tooltip_key("Open it in the browser", "O")),
+                    }, cx).tooltip_key("Open it in the browser", "O"))
+                    .child(
+                        Button::new("preview-more")
+                            .outline()
+                            .icon(IconName::Ellipsis)
+                            .tooltip(format!("{}, merge, its build and the rest", crate::review::decline_label(pr.provider)))
+                            .dropdown_menu_with_anchor(Anchor::TopRight, self.pr_menu(pr, cx)),
+                    ),
             )
             .child(section(format!("Reviewers · {}", pr.reviewers.len())))
             .when(pr.reviewers.is_empty(), |el| el.child(div().px_5().py_1().child(ui::faint(if pr.details { "Nobody asked yet" } else { "Not loaded yet" }))))
@@ -1367,7 +1371,8 @@ impl Hub {
                         .child(div().flex_1().min_w_0().child(task.clone()))
                 }))
             })
-            .child(section(format!("Latest comments{total}")))
+            .child(h_flex().items_end().child(section(format!("Latest comments{total}")).flex_1()).child(div().pr_4().child(self.render_comment_button(pr, cx))))
+            .children(sending)
             .child(comments)
             .into_any_element()
     }
@@ -1379,8 +1384,14 @@ impl Hub {
         let checkout = self.checkout_target(&pr).map(|_| ());
         let branch = pr.source_branch.as_ref().map(|_| ()).ok_or_else(|| "branch unknown".to_string());
         let approve = self.can_approve(&pr).map_err(str::to_string);
+        let taken_back = self.can_unapprove(&pr).ok();
+        let changes = self.can_request_changes(&pr).map_err(str::to_string);
         let merge = if pr.standing() == Standing::Ready { Ok(()) } else { Err(standing_note(&pr, &self.me_names()).to_lowercase()) };
+        let ready = self.can_mark_ready(&pr).map_err(str::to_string);
+        let decline = if pr.state.is_open() { Ok(()) } else { Err("it isn't open".to_string()) };
+        let build = pr.build_link().map(|_| ()).ok_or_else(|| "no build link".to_string());
         let open = format!("Open in {}", pr.provider.label());
+        let decline_label = format!("{}…", crate::review::decline_label(pr.provider));
         move |menu, _, _| {
             let item = |label: &str, icon: IconName, run: fn(&mut Hub, &PullRequest, &mut Context<Hub>)| {
                 let (hub, pr) = (hub.clone(), pr.clone());
@@ -1401,8 +1412,20 @@ impl Hub {
             .item(maybe(&checkout, "Check out in a worktree", IconName::GitBranch, Hub::checkout_pr))
             .item(maybe(&branch, "Copy branch name", IconName::Copy, Hub::copy_branch))
             .separator()
-            .item(maybe(&approve, "Approve", IconName::CircleCheck, Hub::approve_pr))
+            .item(match taken_back {
+                Some(Review::Approved) => item("Unapprove", IconName::Undo2, Hub::unapprove_pr),
+                _ => maybe(&approve, "Approve", IconName::CircleCheck, Hub::approve_pr),
+            })
+            .item(match taken_back {
+                Some(Review::ChangesRequested) => item("Withdraw your change request", IconName::Undo2, Hub::unapprove_pr),
+                _ => maybe(&changes, "Request changes…", IconName::MessageSquareWarning, Hub::request_changes_pr),
+            })
+            .item(item("Comment…", IconName::MessageSquarePlus, Hub::comment_pr))
+            .separator()
+            .map(|menu| if pr.state == PrState::Draft { menu.item(maybe(&ready, "Ready for review", IconName::GitPullRequestArrow, Hub::ready_pr)) } else { menu })
             .item(maybe(&merge, "Merge", IconName::GitMerge, Hub::merge_pr))
+            .item(maybe(&decline, &decline_label, IconName::GitPullRequestClosed, Hub::decline_pr))
+            .item(maybe(&build, "Open its build", IconName::ExternalLink, Hub::open_build))
         }
     }
 
@@ -1680,7 +1703,7 @@ fn checkout_blocker(pr: &PullRequest) -> String {
 }
 
 /// A refused write usually means the token may only read: say which scope it needs.
-fn write_hint(err: &anyhow::Error, provider: Provider) -> String {
+pub(crate) fn write_hint(err: &anyhow::Error, provider: Provider) -> String {
     let text = format!("{err:#}");
     match provider {
         Provider::BitbucketCloud if text.contains("(403)") => format!("{text}. The API token needs the write:pullrequest scope (Settings › Bitbucket Cloud)"),

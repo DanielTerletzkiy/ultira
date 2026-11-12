@@ -383,8 +383,8 @@ impl Hub {
                     this.mentions = mentions;
                 }
                 let mut snapshot = Snapshot::new(now, &assigned, &mine.pull_requests, &reviewing.pull_requests, &gone, &me).with_unresolved(unresolved, this.watch.as_ref());
-                // Merged here: yours, whatever the provider says (Bitbucket Server doesn't).
-                for pr in snapshot.gone.values_mut().chain(snapshot.prs.values_mut()).filter(|p| this.merged_here.contains(&p.id)) {
+                // Merged or declined here: yours, whatever the provider says (Bitbucket Server doesn't).
+                for pr in snapshot.gone.values_mut().chain(snapshot.prs.values_mut()).filter(|p| this.closed_here.contains(&p.id)) {
                     pr.closed_by_me = true;
                 }
                 // The snapshot above is the raw answer; the screen keeps what failed providers had.
@@ -414,7 +414,7 @@ impl Hub {
                     let Some(previous) = &this.watch else { return };
                     snapshot.keep_tickets_of(previous)
                 };
-                this.merged_here.retain(|id| !snapshot.gone.contains_key(id));
+                this.closed_here.retain(|id| !snapshot.gone.contains_key(id));
                 if let Some(previous) = this.watch.replace(snapshot.clone()) {
                     // Record even with notifications off, so turning them on doesn't replay history.
                     let events = this.notified.take_new(watch::diff(&previous, &snapshot), now);

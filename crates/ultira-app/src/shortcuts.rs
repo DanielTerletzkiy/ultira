@@ -50,6 +50,12 @@ actions!(
         CheckOutPr,
         CopyBranch,
         ApprovePr,
+        UnapprovePr,
+        RequestChanges,
+        CommentOnPr,
+        DeclinePr,
+        ReadyForReview,
+        OpenBuild,
         MergePr,
         ConfirmDialog,
         Quit,
@@ -128,7 +134,13 @@ fn table() -> Vec<Shortcut> {
         s!("c", "C", CheckOutPr, Scope::Pages(&["pulls"]), "Check its branch out in a worktree and open the IDE"),
         s!("y", "Y", CopyBranch, Scope::Pages(&["pulls"]), "Copy its branch name"),
         s!("a", "A", ApprovePr, Scope::Pages(&["pulls"]), "Approve it"),
+        s!("u", "U", UnapprovePr, Scope::Pages(&["pulls"]), "Take back your approval or change request"),
+        s!("r", "R", RequestChanges, Scope::Pages(&["pulls"]), "Request changes, saying what"),
+        s!("w", "W", CommentOnPr, Scope::Pages(&["pulls"]), "Write a comment"),
+        s!("e", "E", ReadyForReview, Scope::Pages(&["pulls"]), "Mark your draft ready for review"),
         s!("m", "M", MergePr, Scope::Pages(&["pulls"]), "Merge it when it's ready (asks first)"),
+        s!("d", "D", DeclinePr, Scope::Pages(&["pulls"]), "Decline it, or close it on GitHub (asks first)"),
+        s!("b", "B", OpenBuild, Scope::Pages(&["pulls"]), "Open its build (the failing one first) to re-run it"),
         s!("w", "W", PinTicket, Scope::Pages(&["home", "tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
         s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),
         s!("a", "A", StartAgent, Scope::Pages(&["ticket"]), "Start an agent on this ticket"),
@@ -291,7 +303,13 @@ impl Hub {
             .on_action(cx.listener(|this, _: &CheckOutPr, _, cx| this.on_pr_target(Hub::checkout_pr, cx)))
             .on_action(cx.listener(|this, _: &CopyBranch, _, cx| this.on_pr_target(Hub::copy_branch, cx)))
             .on_action(cx.listener(|this, _: &ApprovePr, _, cx| this.on_pr_target(Hub::approve_pr, cx)))
+            .on_action(cx.listener(|this, _: &UnapprovePr, _, cx| this.on_pr_target(Hub::unapprove_pr, cx)))
+            .on_action(cx.listener(|this, _: &RequestChanges, _, cx| this.on_pr_target(Hub::request_changes_pr, cx)))
+            .on_action(cx.listener(|this, _: &CommentOnPr, _, cx| this.on_pr_target(Hub::comment_pr, cx)))
+            .on_action(cx.listener(|this, _: &ReadyForReview, _, cx| this.on_pr_target(Hub::ready_pr, cx)))
             .on_action(cx.listener(|this, _: &MergePr, _, cx| this.on_pr_target(Hub::merge_pr, cx)))
+            .on_action(cx.listener(|this, _: &DeclinePr, _, cx| this.on_pr_target(Hub::decline_pr, cx)))
+            .on_action(cx.listener(|this, _: &OpenBuild, _, cx| this.on_pr_target(Hub::open_build, cx)))
     }
 
     /// Runs a PR action on the previewed PR, else the one under the cursor.
@@ -361,11 +379,13 @@ impl Hub {
         } else if self.confirm_remove.is_some() {
             self.confirm_remove = None;
         } else if self.answering.composing() {
-            self.close_composer(cx);
+            self.close_answer_box(cx);
         } else if let Some(input) = typed_in {
             self.clear_search(&input, window, cx);
         } else if !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
+        } else if self.composer_shown() {
+            self.cancel_composer(cx);
         } else if self.pr_preview.is_some() && self.view == View::PullRequests {
             self.pr_preview = None;
         } else if self.ticket_open && self.view == View::Tickets {
