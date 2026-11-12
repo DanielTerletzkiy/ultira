@@ -252,9 +252,9 @@ NAME` fires one now.
   partial responses (`a.b`, `+x`, `-y`) like the real API.
 - **GitHub**: `user`, `search/issues` (`is:`, `author:`, `review-requested:`, `reviewed-by:`,
   `user:`/`org:`/`repo:`, `-qualifier`, quoted text), `repos/{o}/{r}`, `pulls` (GET/POST),
-  `pulls/{n}`, `pulls/{n}/reviews`, `issues/{n}`, `issues/{n}/comments` (oldest first, `per_page`
-  up to 100 and `page`, with a `Link` header; made like Bitbucket's), `commits/{sha}/check-runs`,
-  `rate_limit`.
+  `pulls/{n}`, `issues/{n}`, `pulls/{n}/reviews` and `issues/{n}/comments` (both oldest first,
+  `per_page` up to 100 and `page`, with a `Link` header; comments made like Bitbucket's),
+  `commits/{sha}/check-runs`, `rate_limit`.
 - **Auth**: any Basic or Bearer credentials, except the token `wrong` (401 with each service's real
   error body). **Rate limit**: Bitbucket only, 429 with `Retry-After: 60`.
 - `/__control/state`, `/events`, `/event?name=`, `/ratelimit?on=1|0|auto`, `/log?n=` (no auth).

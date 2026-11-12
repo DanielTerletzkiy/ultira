@@ -105,11 +105,13 @@ impl PrFilter {
         }
     }
 
-    fn matches(self, pr: &PullRequest) -> bool {
+    /// `review`: where `pr` stands for you when it asks for your review. Its badge says that
+    /// instead of Ready or Blocked, so those chips leave it out (the Ticket tab lists both kinds).
+    fn matches(self, pr: &PullRequest, review: Option<Queue>) -> bool {
         match self {
             PrFilter::All => true,
-            PrFilter::Ready => pr.standing() == Standing::Ready,
-            PrFilter::Blocked => pr.standing() == Standing::Blocked,
+            PrFilter::Ready => review.is_none() && pr.standing() == Standing::Ready,
+            PrFilter::Blocked => review.is_none() && pr.standing() == Standing::Blocked,
             PrFilter::ChangesRequested => pr.reviewers.iter().any(|r| r.review == Review::ChangesRequested),
             PrFilter::BuildFailing => pr.build.is_some_and(|b| b.state == BuildState::Failed),
             PrFilter::OpenTasks => pr.tasks.is_some_and(|t| t.open > 0),
@@ -126,8 +128,8 @@ pub(crate) struct Narrowing {
 }
 
 impl Narrowing {
-    fn keeps(self, pr: &PullRequest) -> bool {
-        self.filter.matches(pr) && !(self.hide_drafts && pr.state == PrState::Draft)
+    fn keeps(self, pr: &PullRequest, review: Option<Queue>) -> bool {
+        self.filter.matches(pr, review) && !(self.hide_drafts && pr.state == PrState::Draft)
     }
 
     /// "the “Blocked” filter and Hide drafts": what leaves rows out.
@@ -580,7 +582,7 @@ impl Hub {
     /// review requests grouped by where they stand for you, each group in the chosen order.
     pub(crate) fn shown_prs(&self, cx: &App) -> Vec<PullRequest> {
         let filter = self.pr_filters.of(self.pr_tab).filter;
-        let mut prs: Vec<PullRequest> = self.texted_prs(cx).into_iter().filter(|pr| filter.matches(pr)).collect();
+        let mut prs: Vec<PullRequest> = self.texted_prs(cx).into_iter().filter(|pr| filter.matches(pr, self.review_of(pr))).collect();
         match self.pr_sort {
             PrSort::Updated => prs.sort_by(|a, b| b.updated.cmp(&a.updated)),
             PrSort::WaitingLongest => prs.sort_by(|a, b| a.updated.cmp(&b.updated)),
@@ -988,6 +990,7 @@ impl Hub {
             PrTab::Ticket => format!("Linked to {}", ticket.clone().unwrap_or_default()),
         };
         let texted = self.texted_prs(cx);
+        let reviews: Vec<Option<Queue>> = texted.iter().map(|pr| self.review_of(pr)).collect();
         let shown = self.shown_prs(cx);
         let cursor = self.pr_cursor.clone();
         let preview = self.pr_preview.as_deref().and_then(|id| self.pr_by_id(id));
@@ -1022,7 +1025,7 @@ impl Hub {
             .gap_2()
             .flex_wrap()
             .children(PrFilter::chips(tab).iter().map(|&f| {
-                let n = texted.iter().filter(|pr| f.matches(pr)).count();
+                let n = texted.iter().zip(&reviews).filter(|(pr, review)| f.matches(pr, **review)).count();
                 chip(SharedString::from(format!("pr-filter-{}", f.label())), f == filter)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pr_filters.of_mut(tab).filter = f;
@@ -1125,9 +1128,9 @@ impl Hub {
             }
             // Rows the search would show but this tab's chip or Hide drafts leaves out.
             let query = self.pr_search.read(cx).value().trim().to_lowercase();
-            let hidden: Vec<&PullRequest> = found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &query) && !narrowing.keeps(pr)).collect();
+            let hidden: Vec<&PullRequest> = found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &query) && !narrowing.keeps(pr, self.review_of(pr))).collect();
             if !hidden.is_empty() {
-                rows.push(hidden_note(&hidden, narrowing).child(ui::outline_button("show-hidden-prs", None, "Show all").on_click(cx.listener(move |this, _, _, cx| {
+                rows.push(hidden_note(&hidden, &me, narrowing).child(ui::outline_button("show-hidden-prs", None, "Show all").on_click(cx.listener(move |this, _, _, cx| {
                     *this.pr_filters.of_mut(tab) = Narrowing::default();
                     cx.notify();
                 }))).into_any_element());
@@ -1455,10 +1458,15 @@ fn queue_header(queue: Queue, n: usize) -> Stateful<Div> {
         .child(div().text_color(c(TEXT_FAINT)).child(n.to_string()))
 }
 
-/// Under a list that leaves rows out: how many, by what, and the failing builds among them, which
-/// shouldn't go unseen. The caller adds the button that shows them.
-fn hidden_note(hidden: &[&PullRequest], narrowing: Narrowing) -> Div {
-    let failing: Vec<String> = hidden.iter().filter(|pr| pr.build.is_some_and(|b| b.state == BuildState::Failed)).map(|pr| format!("#{}", pr.number)).collect();
+/// Under a list that leaves rows out: how many, by what, and the failing builds of your own PRs
+/// among them (`me`: your names), which shouldn't go unseen; another author's is theirs to fix.
+/// The caller adds the button that shows them.
+fn hidden_note(hidden: &[&PullRequest], me: &[String], narrowing: Narrowing) -> Div {
+    let failing: Vec<String> = hidden
+        .iter()
+        .filter(|pr| me.iter().any(|m| m.eq_ignore_ascii_case(&pr.author)) && pr.build.is_some_and(|b| b.state == BuildState::Failed))
+        .map(|pr| format!("#{}", pr.number))
+        .collect();
     let mut text = format!("{} hidden by {}", ui::count(hidden.len(), "more pull request"), narrowing.names());
     match failing.as_slice() {
         [] => {}
@@ -1817,6 +1825,7 @@ mod tests {
         assert_eq!(badge(&pr, Some(queue)).0, "Needs your review");
         assert_eq!(review_note(&pr, queue).as_deref(), Some("Needs your review · build passing · 2 tasks open"));
         assert_eq!(reviewed(&pr, Some(queue)), ["Build passing · 2 tasks open", "2 reviews pending", "3 comments"], "its badge says whose turn");
+        assert!(PrFilter::Blocked.matches(&pr, None) && !PrFilter::Blocked.matches(&pr, Some(queue)), "the Ticket tab's Blocked chip goes by the badge");
         pr.reviewers[0].review = Review::ChangesRequested;
         let queue = pr.queue(&me, None);
         assert_eq!((queue, badge(&pr, Some(queue)).0), (Queue::WaitingOnAuthor, "Waiting on author"));
@@ -1829,8 +1838,8 @@ mod tests {
         *filters.of_mut(PrTab::Reviewing) = super::Narrowing { filter: PrFilter::OpenTasks, hide_drafts: true };
         let mut draft = pr();
         draft.state = PrState::Draft;
-        assert!(!filters.of(PrTab::Reviewing).keeps(&draft));
-        assert!(filters.of(PrTab::Mine).keeps(&draft), "your own failing draft stays in your list");
+        assert!(!filters.of(PrTab::Reviewing).keeps(&draft, None));
+        assert!(filters.of(PrTab::Mine).keeps(&draft, None), "your own failing draft stays in your list");
         assert_eq!(filters.of(PrTab::Reviewing).names(), "the “Open tasks” filter and Hide drafts");
         assert!(!PrFilter::chips(PrTab::Reviewing).contains(&PrFilter::Blocked), "where a request stands for you is its group");
         assert_eq!([PrFilter::OpenTasks.next(PrTab::Reviewing), PrFilter::Blocked.next(PrTab::Mine)], [PrFilter::All, PrFilter::ChangesRequested]);
