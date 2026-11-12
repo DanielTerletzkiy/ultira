@@ -19,7 +19,7 @@ values.participants.user.links.avatar.href";
 /// The same fields for a single pull request (no `values.` prefix).
 const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,author.links.avatar.href,source.branch.name,source.commit.hash,source.repository.full_name,destination.branch.name,\
 destination.repository.full_name,links.html.href,updated_on,comment_count,participants.role,participants.approved,\
-participants.state,participants.user.display_name,participants.user.links.avatar.href";
+participants.state,participants.user.display_name,participants.user.links.avatar.href,closed_by.display_name";
 
 pub struct BitbucketCloud {
     auth: String,
@@ -112,6 +112,7 @@ impl BitbucketCloud {
             pr.target_branch = full.target_branch.or(pr.target_branch.take());
             pr.head = full.head.or(pr.head.take());
             pr.from_fork = full.from_fork;
+            pr.closed_by = full.closed_by;
         }
         let tasks = self.get(&format!("{base}/tasks?pagelen=100&fields=values.state,values.content.raw"))?;
         let tasks: Vec<&Value> = tasks["values"].as_array().into_iter().flatten().collect();
@@ -274,6 +275,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         checks: Vec::new(),
         open_tasks: Vec::new(),
         from_fork: v["source"]["repository"]["full_name"].as_str().is_some_and(|source| Some(source) != v["destination"]["repository"]["full_name"].as_str()),
+        closed_by: v["closed_by"]["display_name"].as_str().map(str::to_string),
     })
 }
 

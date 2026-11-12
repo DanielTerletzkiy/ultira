@@ -734,7 +734,7 @@ impl Hub {
             return Some(pr.clone());
         }
         let id = self.pr_cursor.as_deref()?;
-        self.shown_prs(cx).into_iter().find(|p| p.identity() == id)
+        self.pr_rows(cx).iter().any(|row| row == id).then(|| self.pr_by_id(id).cloned()).flatten()
     }
 
     /// The local clone of the PR's repository.
@@ -909,6 +909,7 @@ impl Hub {
 
     fn merge_now(&mut self, pr: PullRequest, strategy: MergeStrategy, cx: &mut Context<Self>) {
         let forges = self.forges.clone();
+        let id = pr.identity();
         let label = format!("#{} {}", pr.number, pr.title);
         let into = pr.target_branch.as_deref().map(|t| format!(" into {t}")).unwrap_or_default();
         let done = format!("Merged {label}{into} ({})", strategy.label);
@@ -917,7 +918,10 @@ impl Hub {
         self.background(cx, move || forges.merge(&pr, &strategy).map_err(|e| write_hint(&e, pr.provider)), move |this, result, cx| {
             this.settle_message(&busy);
             match result {
-                Ok(()) => this.toast(ToastKind::Done, done, None),
+                Ok(()) => {
+                    this.merged_here.insert(id);
+                    this.toast(ToastKind::Done, done, None);
+                }
                 Err(err) => this.toast(ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
             }
             this.load_pr_overview(cx);
@@ -1836,6 +1840,7 @@ mod tests {
             checks: Vec::new(),
             open_tasks: Vec::new(),
             from_fork: false,
+            closed_by: None,
         }
     }
 

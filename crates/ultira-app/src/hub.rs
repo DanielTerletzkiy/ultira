@@ -207,6 +207,8 @@ pub struct Hub {
     pub(crate) closed: crate::closed::Closed,
     /// The Pull requests page shows its "Recently closed" group open.
     pub(crate) closed_open: bool,
+    /// PRs merged through Ultira whose departure no check has noted yet: news to nobody.
+    pub(crate) merged_here: std::collections::HashSet<String>,
     /// Recent ticket comments that @mention you and that you haven't answered.
     pub(crate) mentions: Vec<ultira_atlassian::Mention>,
     /// Mentions were read since Jira connected. Until then a list only takes stock: the first one
@@ -374,6 +376,7 @@ impl Hub {
             reviewed: crate::watch::Reviewed::load(),
             closed: crate::closed::Closed::load(),
             closed_open: false,
+            merged_here: Default::default(),
             mentions: Vec::new(),
             mentions_known: false,
             my_names: Vec::new(),

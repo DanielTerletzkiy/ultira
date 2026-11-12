@@ -89,6 +89,8 @@ pub struct PullRequest {
     pub open_tasks: Vec<String>,
     /// The source branch lives in another repository (a fork), so `origin` doesn't have it.
     pub from_fork: bool,
+    /// Who merged or declined it (a display name or login), where the provider's details say.
+    pub closed_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -751,6 +753,7 @@ mod tests {
             checks: Vec::new(),
             open_tasks: Vec::new(),
             from_fork: false,
+            closed_by: None,
         }
     }
 

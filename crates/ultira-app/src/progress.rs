@@ -177,6 +177,7 @@ mod tests {
             checks: Vec::new(),
             open_tasks: Vec::new(),
             from_fork: false,
+            closed_by: None,
         }
     }
 

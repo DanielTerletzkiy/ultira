@@ -75,6 +75,7 @@ impl GitHub {
             checks: Vec::new(),
             open_tasks: Vec::new(),
             from_fork: false,
+            closed_by: None,
         })
     }
 
@@ -86,6 +87,13 @@ impl GitHub {
         if let Some(state) = pull_state(&v) {
             pr.state = state;
         }
+        // Only the issue says who closed one without merging it.
+        let closer = match pr.state {
+            PrState::Merged => v["merged_by"].clone(),
+            PrState::Declined => http::get(&self.agent, &format!("{API}/repos/{}/issues/{}", pr.repo, pr.number), &self.auth)?["closed_by"].take(),
+            PrState::Open | PrState::Draft => Value::Null,
+        };
+        pr.closed_by = closer["login"].as_str().map(str::to_string);
         // An open PR keeps the search's update time (the issue's): light checks compare it with
         // the next search's to reuse these details.
         if let Some(updated) = v["updated_at"].as_str().filter(|_| !pr.state.is_open()) {
@@ -303,6 +311,7 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
         checks: Vec::new(),
         open_tasks: Vec::new(),
         from_fork: false,
+        closed_by: None,
     })
 }
 

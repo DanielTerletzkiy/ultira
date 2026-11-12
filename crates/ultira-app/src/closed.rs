@@ -76,6 +76,12 @@ impl Closed {
     /// latest copies in `prs`, and forgets those `listed` again (a review re-requested).
     pub fn record(&mut self, events: &[Event], prs: &[PullRequest], listed: &BTreeSet<String>, now: DateTime<Utc>) {
         let before = self.prs.clone();
+        // Fresher copies of those noted before: a PR whose review was taken off you merges later.
+        for departed in &mut self.prs {
+            if let Some(pr) = prs.iter().find(|p| p.details && p.identity() == departed.pr.identity()) {
+                departed.pr = pr.clone();
+            }
+        }
         for event in events {
             let (snapshot, why, mine) = match event {
                 Event::Merged(pr) => (pr, Left::Merged, true),
@@ -107,24 +113,26 @@ impl Closed {
 
 /// What a lookup finds of the PRs in `before` that neither `mine` nor `reviewing` lists any
 /// more, by their providers that answered: merged or declined ones, and open ones that no
-/// longer name you (`me`) as a reviewer. Open ones that still do just fell out of a list (a
-/// project no longer scanned), and with your names unknown nobody can tell.
-pub(crate) fn look_up_gone(forges: &Forges, before: Vec<PullRequest>, mine: &Found, reviewing: &Found, me: &[String]) -> Vec<PullRequest> {
-    let listed: BTreeSet<String> = mine.pull_requests.iter().chain(&reviewing.pull_requests).map(PullRequest::identity).collect();
+/// longer name you (`me`) as a reviewer; then those whose lookup failed, to ask again. Open ones
+/// that still name you just fell out of a list (a project no longer scanned), and with your
+/// names unknown nobody can tell.
+pub(crate) fn look_up_gone(forges: &Forges, before: Vec<PullRequest>, mine: &Found, reviewing: &Found, me: &[String]) -> (Vec<PullRequest>, Vec<PullRequest>) {
+    let mut seen: BTreeSet<String> = mine.pull_requests.iter().chain(&reviewing.pull_requests).map(PullRequest::identity).collect();
     let answered = |p: Provider| !mine.failed.contains(&p) && !reviewing.failed.contains(&p);
     let pull_requests = before
         .into_iter()
-        .filter(|pr| pr.state.is_open() && answered(pr.provider) && !listed.contains(&pr.identity()))
+        .filter(|pr| pr.state.is_open() && answered(pr.provider) && seen.insert(pr.identity()))
         // Cleared so a successful lookup can be told from details fetched earlier.
         .map(|pr| PullRequest { details: false, ..pr })
         .collect();
     let mut gone = Found { pull_requests, ..Found::default() };
     if gone.pull_requests.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     forges.enrich(&mut gone);
-    gone.pull_requests.retain(|pr| pr.details && (!pr.state.is_open() || (!me.is_empty() && pr.my_review(me).is_none())));
-    gone.pull_requests
+    let (mut found, failed): (Vec<PullRequest>, Vec<PullRequest>) = gone.pull_requests.into_iter().partition(|pr| pr.details);
+    found.retain(|pr| !pr.state.is_open() || (!me.is_empty() && pr.my_review(me).is_none()));
+    (found, failed)
 }
 
 impl Hub {
@@ -136,6 +144,17 @@ impl Hub {
             PrTab::Ticket => return Vec::new(),
         };
         self.closed.prs.iter().filter(|d| d.mine == mine && crate::pulls::pr_matches_text(&d.pr, query)).collect()
+    }
+
+    /// The rows j/k walk on the Pull requests page, in order: the list's, then those of
+    /// "Recently closed" (walking onto one opens the group).
+    pub(crate) fn pr_rows(&self, cx: &App) -> Vec<String> {
+        let mut rows: Vec<String> = self.shown_prs(cx).iter().map(PullRequest::identity).collect();
+        if self.pr_filters.of(self.pr_tab).filter == crate::pulls::PrFilter::All {
+            let query = self.pr_search.read(cx).value().trim().to_lowercase();
+            rows.extend(self.departed(self.pr_tab, &query).iter().map(|d| d.pr.identity()));
+        }
+        rows
     }
 
     /// Opens the "Recently closed" group on the departed PR `id`. One an earlier session saved
@@ -267,6 +286,7 @@ fn from_json(v: &Value) -> Option<Departed> {
         checks: Vec::new(),
         open_tasks: Vec::new(),
         from_fork: false,
+        closed_by: None,
     };
     let why = match v["why"].as_str()? {
         "merged" => Left::Merged,
@@ -309,6 +329,7 @@ mod tests {
             checks: Vec::new(),
             open_tasks: Vec::new(),
             from_fork: false,
+            closed_by: None,
         }
     }
 
@@ -328,6 +349,18 @@ mod tests {
         assert_eq!(numbers(&closed), [59, 88], "a week old is gone, a review of yours isn't a departure");
         closed.record(&[], &[], &BTreeSet::from([pr(88).identity()]), now);
         assert_eq!(numbers(&closed), [59], "asked for your review again");
+    }
+
+    #[test]
+    fn a_removed_review_takes_the_fate_of_its_pr() {
+        let now = Utc::now();
+        let mut closed = Closed::default();
+        let open = PullRequest { state: PrState::Open, details: true, ..pr(59) };
+        closed.record(&[left(&open, Left::Removed)], std::slice::from_ref(&open), &BTreeSet::new(), now);
+        // A later check looked it up again: merged since. Branch pills and Cmd-K go by this copy.
+        let merged = PullRequest { state: PrState::Merged, details: true, ..pr(59) };
+        closed.record(&[], &[merged], &BTreeSet::new(), now);
+        assert_eq!((closed.prs[0].pr.state, closed.prs[0].why), (PrState::Merged, Left::Removed));
     }
 
     #[test]

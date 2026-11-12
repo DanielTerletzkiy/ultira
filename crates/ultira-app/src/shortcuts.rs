@@ -401,7 +401,7 @@ impl Hub {
         let shown = match self.view {
             View::Home => self.home_cursor().is_some(),
             View::Tickets => self.ticket_cursor(cx).is_some(),
-            View::PullRequests => self.pr_cursor.as_ref().is_some_and(|c| self.shown_prs(cx).iter().any(|p| &p.identity() == c)),
+            View::PullRequests => self.pr_cursor.as_ref().is_some_and(|c| self.pr_rows(cx).contains(c)),
             View::Agents => self.agent_cursor().is_some(),
             View::Projects | View::Settings => true,
         };
@@ -442,9 +442,12 @@ impl Hub {
             }
             View::PullRequests => {
                 // Remember which PR, not which row: filters and refreshes reorder the list.
-                let ids: Vec<String> = self.shown_prs(cx).iter().map(|p| p.identity()).collect();
+                let ids = self.pr_rows(cx);
                 let at = self.pr_cursor.as_ref().and_then(|c| ids.iter().position(|id| id == c));
                 self.pr_cursor = step(at, ids.len()).map(|i| ids[i].clone());
+                if let Some(id) = self.pr_cursor.clone() {
+                    self.show_departed(&id, cx);
+                }
                 // An open preview follows the cursor: the keys act on the row you see selected.
                 if let Some(id) = self.pr_cursor.clone().filter(|_| self.pr_preview.is_some()) {
                     self.preview_pr(id, cx);
@@ -479,7 +482,7 @@ impl Hub {
             }
             // The preview pane; O opens the provider's page.
             View::PullRequests => {
-                if let Some(id) = self.pr_cursor.clone().filter(|c| self.shown_prs(cx).iter().any(|p| &p.identity() == c)) {
+                if let Some(id) = self.pr_cursor.clone().filter(|c| self.pr_rows(cx).contains(c)) {
                     self.preview_pr(id, cx);
                 }
             }

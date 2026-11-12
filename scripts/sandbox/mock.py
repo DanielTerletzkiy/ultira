@@ -1694,6 +1694,7 @@ class Mock:
             "closed_at": github_time(parse(p["closed"])) if p.get("closed") else None, "merged_at": merged_at,
             "merge_commit_sha": p.get("merge_commit"), "requested_reviewers": [self.gh_user(r) for r in p.get("requested_reviewers") or []],
             "draft": bool(p.get("draft")), "merged": bool(p.get("merged")), "comments": p.get("comments", 0), "review_comments": 0,
+            "merged_by": self.gh_user(p["closed_by"]) if p.get("merged") and p.get("closed_by") else None,
             "commits": 1, "additions": 12, "deletions": 3, "changed_files": 1,
             "head": {"label": f"{full.split('/')[0]}:{p['head']}", "ref": p["head"], "sha": self.gh_head_sha(p), "repo": self.gh_repo_json(full)},
             "base": {"label": f"{full.split('/')[0]}:{p['base']}", "ref": p["base"], "sha": self.branch_sha(bare, p["base"]) or "", "repo": self.gh_repo_json(full)},
@@ -1707,6 +1708,7 @@ class Mock:
             "id": 2200000000 + p["number"], "number": p["number"], "title": p["title"], "user": self.gh_user(p["author"]), "labels": [],
             "state": p["state"], "locked": False, "assignee": None, "comments": p.get("comments", 0), "created_at": github_time(parse(p["created"])),
             "updated_at": github_time(parse(p["updated"])), "closed_at": github_time(parse(p["closed"])) if p.get("closed") else None,
+            "closed_by": self.gh_user(p["closed_by"]) if p["state"] == "closed" and p.get("closed_by") else None,
             "author_association": "OWNER" if p["author"] == me else "CONTRIBUTOR", "draft": bool(p.get("draft")), "body": p.get("body") or "",
             "pull_request": {"url": f"{GH_API}/repos/{full}/pulls/{p['number']}", "html_url": f"https://github.com/{full}/pull/{p['number']}",
                              "merged_at": github_time(parse(p["closed"])) if p.get("merged") and p.get("closed") else None},
@@ -1794,7 +1796,7 @@ class Mock:
         head_sha = self.gh_head_sha(pr)
         sha = self.merge_refs(info["bare"], pr["head"], pr["base"], strategy, message, self.me, f"{full}#{pr['number']}")
         at = now().isoformat()
-        pr.update(state="closed", merged=True, closed=at, updated=at, merge_commit=sha, head_sha=head_sha)
+        pr.update(state="closed", merged=True, closed=at, closed_by=self.world["github"]["user"]["login"], updated=at, merge_commit=sha, head_sha=head_sha)
         self.touch()
         self.log_line("PR", f"merged {full}#{pr['number']} ({method})")
         return {"sha": sha, "merged": True, "message": "Pull Request successfully merged"}

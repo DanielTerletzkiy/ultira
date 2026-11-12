@@ -14,7 +14,9 @@
 //!   twice while a genuinely new one (re-assigned later, review re-requested) still is. Detail
 //!   changes need no ledger: they only fire on a transition between two checks;
 //! - a PR that leaves the lists (they only hold open PRs) is looked up once more, so whether it
-//!   was merged, declined or just stopped asking for your review is known ([`Snapshot::gone`]).
+//!   was merged, declined or just stopped asking for your review is known ([`Snapshot::gone`]);
+//!   a lookup that fails is tried again at the next checks ([`Snapshot::unresolved`]);
+//! - a merge or decline of your own isn't news either ([`PrSnapshot::closed_by_me`]).
 //!
 //! What was announced also goes to the [`Activity`] log (Home's Activity card), and [`Reviewed`]
 //! remembers which commit each of your reviews was on.
@@ -31,6 +33,9 @@ use ultira_forge::{BuildState, PrState, PullRequest, Review};
 const SLACK: Duration = Duration::minutes(10);
 /// Ledger entries older than this are forgotten.
 const LEDGER_DAYS: i64 = 120;
+/// Checks that try to look up a PR that left the lists before its fate counts as unknown: one
+/// deleted outright never answers.
+const LOOKUP_TRIES: u32 = 5;
 
 /// What we remember about a PR between refreshes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +61,8 @@ pub struct PrSnapshot {
     pub my_review: Option<Review>,
     /// One of my own PRs.
     pub mine: bool,
+    /// I merged or declined it myself, as the provider says (or Ultira did it, see `notify`).
+    pub closed_by_me: bool,
 }
 
 impl PrSnapshot {
@@ -80,6 +87,7 @@ impl PrSnapshot {
             review_requested: in_review_list && !reviewed_by_me,
             my_review: pr.my_review(me).map(|r| r.review),
             mine: !in_review_list,
+            closed_by_me: pr.closed_by.as_deref().is_some_and(is_me),
         }
     }
 }
@@ -99,11 +107,21 @@ pub struct Snapshot {
     /// PR identity → snapshot.
     pub prs: BTreeMap<String, PrSnapshot>,
     /// PRs the previous check listed and this one doesn't, as a lookup of each found them (taken
-    /// as review requests: [`diff`] goes by what they were before). One whose lookup failed
-    /// isn't here: what became of it is unknown.
+    /// as review requests: [`diff`] goes by what they were before).
     pub gone: BTreeMap<String, PrSnapshot>,
     /// The listed PRs themselves, so the next check can look up those that leave the lists.
     pub pulls: Vec<PullRequest>,
+    /// PRs that left the lists whose lookup failed: the next check asks again.
+    pub unresolved: Vec<Unresolved>,
+}
+
+/// A PR that left the lists and couldn't be looked up yet, with what it was when last listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unresolved {
+    pub pr: PullRequest,
+    pub was: PrSnapshot,
+    /// Checks whose lookup failed so far.
+    pub tries: u32,
 }
 
 impl Snapshot {
@@ -118,7 +136,30 @@ impl Snapshot {
         }
         let gone = gone.iter().filter(|pr| !prs.contains_key(&pr.identity())).map(|pr| (pr.identity(), PrSnapshot::of(pr, true, me))).collect();
         let assigned = assigned.iter().map(|i| (i.key.clone(), TicketSnapshot { summary: i.summary.clone(), updated: parse_time(&i.updated) })).collect();
-        Snapshot { taken, assigned, prs, gone, pulls: mine.iter().chain(reviewing).cloned().collect() }
+        Snapshot { taken, assigned, prs, gone, pulls: mine.iter().chain(reviewing).cloned().collect(), unresolved: Vec::new() }
+    }
+
+    /// The PRs that left the lists but whose lookup `failed`, to ask again next time, as long as
+    /// what they were is known (from `last`) and they haven't failed too often.
+    pub fn with_unresolved(mut self, failed: Vec<PullRequest>, last: Option<&Snapshot>) -> Self {
+        let Some(last) = last else { return self };
+        self.unresolved = failed
+            .into_iter()
+            .filter_map(|pr| {
+                let id = pr.identity();
+                let (was, tries) = match last.unresolved.iter().find(|u| u.pr.identity() == id) {
+                    Some(u) => (u.was.clone(), u.tries + 1),
+                    None => (last.prs.get(&id)?.clone(), 1),
+                };
+                (tries < LOOKUP_TRIES).then_some(Unresolved { pr, was, tries })
+            })
+            .collect();
+        self
+    }
+
+    /// What `id` was when last listed: in this check's lists, or as it left them.
+    fn last_seen(&self, id: &str) -> Option<&PrSnapshot> {
+        self.prs.get(id).or_else(|| self.unresolved.iter().find(|u| u.pr.identity() == id).map(|u| &u.was))
     }
 
     /// For a check Jira didn't answer: the tickets stay `last`'s, and so does the time they're new
@@ -247,7 +288,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Event> {
         }
     }
     for (id, now) in &after.gone {
-        if let Some(was) = before.prs.get(id) {
+        if let Some(was) = before.last_seen(id) {
             events.extend(closed(was, now, false));
         }
     }
@@ -496,6 +537,7 @@ mod tests {
             review_requested: false,
             my_review: None,
             mine: true,
+            closed_by_me: false,
         }
     }
 
@@ -506,6 +548,7 @@ mod tests {
             prs: prs.into_iter().map(|p| (p.id.clone(), p)).collect(),
             gone: BTreeMap::new(),
             pulls: Vec::new(),
+            unresolved: Vec::new(),
         }
     }
 
@@ -643,6 +686,7 @@ mod tests {
             checks: Vec::new(),
             open_tasks: Vec::new(),
             from_fork: false,
+            closed_by: None,
         };
         let mut approved = base.clone();
         approved.reviewers[0].review = Review::Approved;
@@ -684,6 +728,51 @@ mod tests {
     }
 
     #[test]
+    fn a_departure_whose_lookup_failed_is_asked_about_again() {
+        let pull = |state| PullRequest {
+            provider: ultira_forge::Provider::BitbucketCloud,
+            repo: "ws/repo".into(),
+            number: 7,
+            title: "ABC-1 thing".into(),
+            state,
+            author: "Alex Kim".into(),
+            author_avatar: None,
+            source_branch: None,
+            target_branch: None,
+            url: "https://x/7".into(),
+            updated: String::new(),
+            details: true,
+            reviewers: Vec::new(),
+            comments: None,
+            tasks: None,
+            build: None,
+            head: None,
+            checks: Vec::new(),
+            open_tasks: Vec::new(),
+            from_fork: false,
+            closed_by: None,
+        };
+        let me = ["Sam Rivera".to_string()];
+        let listed = Snapshot::new(t(9), &[], &[pull(PrState::Open)], &[], &[], &me);
+        // It left the list; looking it up failed (a 429): nothing to say yet, but it's kept.
+        let failed = Snapshot::new(t(6), &[], &[], &[], &[], &me).with_unresolved(vec![pull(PrState::Open)], Some(&listed));
+        assert!(diff(&listed, &failed).is_empty());
+        assert_eq!(failed.unresolved.len(), 1);
+        // The next check finds out.
+        let found = Snapshot::new(t(3), &[], &[], &[], &[pull(PrState::Merged)], &me);
+        assert!(matches!(diff(&failed, &found).as_slice(), [Event::Merged(_)]));
+        // One that never answers (deleted) is given up after a few checks.
+        let mut last = failed;
+        for _ in 1..LOOKUP_TRIES {
+            last = Snapshot::new(t(0), &[], &[], &[], &[], &me).with_unresolved(vec![pull(PrState::Open)], Some(&last));
+        }
+        assert!(last.unresolved.is_empty());
+        // Who closed it, as the provider says: you, under any of your names.
+        let by = |name: &str| PrSnapshot::of(&PullRequest { closed_by: Some(name.into()), ..pull(PrState::Merged) }, false, &["Sam Rivera".into(), "samr".into()]).closed_by_me;
+        assert!(by("SamR") && !by("Alex Kim"));
+    }
+
+    #[test]
     fn a_verdict_keeps_the_commit_it_was_first_seen_on() {
         use ultira_forge::{Provider, Reviewer};
         let me = vec!["Sam Rivera".to_string()];
@@ -708,6 +797,7 @@ mod tests {
             checks: Vec::new(),
             open_tasks: Vec::new(),
             from_fork: false,
+            closed_by: None,
         };
         let mut reviewed = Reviewed::default();
         reviewed.observe([&pr].into_iter(), &me, t(0));

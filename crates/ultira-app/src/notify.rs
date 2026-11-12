@@ -58,13 +58,23 @@ fn wanted(kinds: &NotifyKinds, event: &Event) -> bool {
 
 /// Whether the event gets a notification, not only an Activity entry: of a PR leaving your
 /// review queue only a removed request and a decline before you reviewed it (a merge needs
-/// nothing from you, your own review you know about).
+/// nothing from you, your own review you know about), and never what you did yourself.
 fn announced(event: &Event) -> bool {
     match event {
+        _ if by_you(event) => false,
         Event::LeftQueue { why: Left::Removed, .. } => true,
         Event::LeftQueue { why: Left::Declined, pending, .. } => *pending,
         Event::LeftQueue { .. } => false,
         _ => true,
+    }
+}
+
+/// A merge or decline you did yourself, or your own review.
+fn by_you(event: &Event) -> bool {
+    match event {
+        Event::Merged(pr) | Event::Declined(pr) | Event::LeftQueue { pr, why: Left::Merged | Left::Declined, .. } => pr.closed_by_me,
+        Event::LeftQueue { why: Left::Reviewed(_), .. } => true,
+        _ => false,
     }
 }
 
@@ -137,6 +147,8 @@ fn notification(event: &Event) -> SystemNotification {
         Event::ChangesRequested { pr, by } => pr_note(pr, format!("Changes requested by {}", by.join(", "))),
         Event::BuildFailed(pr) => pr_note(pr, "Build failed".into()),
         Event::BuildFixed(pr) => pr_note(pr, "Build fixed".into()),
+        Event::Merged(pr) | Event::LeftQueue { pr, why: Left::Merged, .. } if pr.closed_by_me => pr_note(pr, "You merged it".into()),
+        Event::Declined(pr) | Event::LeftQueue { pr, why: Left::Declined, .. } if pr.closed_by_me => pr_note(pr, "You declined it".into()),
         Event::Merged(pr) => pr_note(pr, "Pull request merged".into()),
         Event::Declined(pr) => pr_note(pr, "Pull request declined".into()),
         Event::LeftQueue { pr, why, pending } => pr_note(pr, left_title(*why, *pending).into()),
@@ -180,8 +192,8 @@ fn entry(event: &Event, now: chrono::DateTime<chrono::Utc>) -> watch::Entry {
         body: note.body.to_string(),
         tag: note.tag.to_string(),
         ticket,
-        // Your own review: noted, nothing to look at.
-        read: matches!(event, Event::LeftQueue { why: Left::Reviewed(_), .. }),
+        // Your own doing: noted, nothing to look at.
+        read: by_you(event),
     }
 }
 
@@ -286,8 +298,13 @@ impl Hub {
         let previous_reviewing: Vec<ultira_forge::PullRequest> = self.reviewing.pull_requests.clone();
         let mut me: Vec<String> = self.me.iter().map(|u| u.name.clone()).collect();
         me.extend(self.my_names.iter().cloned());
-        // What the last compared check listed: those no list has any more are looked up.
-        let listed_before = self.watch.as_ref().map(|w| w.pulls.clone()).unwrap_or_default();
+        // What the last compared check listed or couldn't look up: those no list has any more are
+        // looked up. Full checks also look again at PRs whose review was taken off you while they
+        // were open: they may have been merged since, and branch pills and Cmd-K show them.
+        let mut listed_before: Vec<ultira_forge::PullRequest> = self.watch.iter().flat_map(|w| w.pulls.iter().chain(w.unresolved.iter().map(|u| &u.pr))).cloned().collect();
+        if full {
+            listed_before.extend(self.closed.prs.iter().filter(|d| d.why == Left::Removed && d.pr.state.is_open()).map(|d| d.pr.clone()));
+        }
         // Jira has no search for mentions: reading comments is the expensive part, so full checks only.
         let mentions_of = self.me.clone().filter(|_| full);
         if full {
@@ -322,10 +339,10 @@ impl Hub {
                 if full || me.len() <= 1 {
                     me.extend(forges.my_names());
                 }
-                let gone = crate::closed::look_up_gone(&forges, listed_before, &mine, &reviewing, &me);
-                (assigned, mentions, mine, reviewing, gone, me)
+                let (gone, unresolved) = crate::closed::look_up_gone(&forges, listed_before, &mine, &reviewing, &me);
+                (assigned, mentions, mine, reviewing, (gone, unresolved), me)
             },
-            move |this, (assigned, mentions, mut mine, mut reviewing, gone, mut me), cx| {
+            move |this, (assigned, mentions, mut mine, mut reviewing, (gone, unresolved), mut me), cx| {
                 // Jira failed (or rests): the PR lists still update below, and only they are
                 // compared, never a ticket list that only looks empty.
                 let jira_answered = match &assigned {
@@ -365,7 +382,11 @@ impl Hub {
                     this.mentions_known = true;
                     this.mentions = mentions;
                 }
-                let snapshot = Snapshot::new(now, &assigned, &mine.pull_requests, &reviewing.pull_requests, &gone, &me);
+                let mut snapshot = Snapshot::new(now, &assigned, &mine.pull_requests, &reviewing.pull_requests, &gone, &me).with_unresolved(unresolved, this.watch.as_ref());
+                // Merged here: yours, whatever the provider says (Bitbucket Server doesn't).
+                for pr in snapshot.gone.values_mut().chain(snapshot.prs.values_mut()).filter(|p| this.merged_here.contains(&p.id)) {
+                    pr.closed_by_me = true;
+                }
                 // The snapshot above is the raw answer; the screen keeps what failed providers had.
                 mine.keep_failed_from(&this.mine);
                 reviewing.keep_failed_from(&this.reviewing);
@@ -393,6 +414,7 @@ impl Hub {
                     let Some(previous) = &this.watch else { return };
                     snapshot.keep_tickets_of(previous)
                 };
+                this.merged_here.retain(|id| !snapshot.gone.contains_key(id));
                 if let Some(previous) = this.watch.replace(snapshot.clone()) {
                     // Record even with notifications off, so turning them on doesn't replay history.
                     let events = this.notified.take_new(watch::diff(&previous, &snapshot), now);
@@ -484,7 +506,7 @@ mod tests {
 
     use ultira_atlassian::NotifyKinds;
 
-    use super::{Link, announced, in_bundle, wanted};
+    use super::{Link, announced, entry, in_bundle, notification, wanted};
     use crate::watch::{Event, Left, PrSnapshot};
 
     #[test]
@@ -520,6 +542,7 @@ mod tests {
             checks: Vec::new(),
             open_tasks: Vec::new(),
             from_fork: false,
+            closed_by: None,
         };
         let left = |why: Left, pending: bool| Event::LeftQueue { pr: PrSnapshot::of(&pr, true, &[]), why, pending };
         assert!(announced(&left(Left::Removed, false)));
@@ -527,6 +550,13 @@ mod tests {
         assert!(!announced(&left(Left::Declined, false)));
         assert!(!announced(&left(Left::Merged, true)), "logged in Activity only");
         assert!(!announced(&left(Left::Reviewed(ultira_forge::Review::Approved), false)));
+        // What you did yourself is noted, read, and never announced.
+        let yours = |event: Event| (announced(&event), entry(&event, chrono::Utc::now()).read, notification(&event).title.to_string());
+        let mut snapshot = PrSnapshot::of(&pr, false, &[]);
+        assert_eq!(yours(Event::Merged(snapshot.clone())), (true, false, "Pull request merged".into()));
+        snapshot.closed_by_me = true;
+        assert_eq!(yours(Event::Merged(snapshot.clone())), (false, true, "You merged it".into()));
+        assert_eq!(yours(Event::LeftQueue { pr: snapshot, why: Left::Declined, pending: true }), (false, true, "You declined it".into()));
     }
 
     #[test]

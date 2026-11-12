@@ -224,6 +224,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         checks: Vec::new(),
         open_tasks: Vec::new(),
         from_fork: v["fromRef"]["repository"]["id"].as_u64().is_some_and(|from| Some(from) != repo["id"].as_u64()),
+        closed_by: None,
     })
 }
 
