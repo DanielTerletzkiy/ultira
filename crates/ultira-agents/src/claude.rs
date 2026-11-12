@@ -52,6 +52,7 @@ impl ClaudeCode {
             .iter()
             .filter_map(|k| v[*k].as_u64().map(millis))
             .chain(transcript.as_deref().and_then(modified))
+            .chain(transcript.as_deref().and_then(subagents_modified))
             .max();
         let tail = transcript.as_deref().map(read_tail).unwrap_or_default();
         let state = match state(&status) {
@@ -59,13 +60,20 @@ impl ClaudeCode {
             State::Idle if tail.asked => State::YourTurn,
             state => state,
         };
+        // Claude Code calls every tool's dialog a permission prompt; a question with choices and a
+        // plan to approve ask more than yes or no, and only the session takes those answers.
+        let waiting_for = v["waitingFor"].as_str().filter(|w| !w.is_empty()).map(|w| match (w, tail.tool.as_deref()) {
+            ("permission prompt", Some("AskUserQuestion")) => "question".to_string(),
+            ("permission prompt", Some("ExitPlanMode")) => "plan approval".to_string(),
+            _ => w.to_string(),
+        });
         Some(Agent {
             tool: Tool::Claude,
             pid: Some(pid),
             name: v["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string),
             state,
             status,
-            waiting_for: v["waitingFor"].as_str().filter(|w| !w.is_empty()).map(str::to_string),
+            waiting_for,
             surface,
             started: v["startedAt"].as_u64().map(millis),
             last_activity,
@@ -120,6 +128,8 @@ struct Tail {
     said: Option<String>,
     /// A tool call without its result yet: what a waiting agent asks permission for.
     pending: Option<String>,
+    /// The tool of that call.
+    tool: Option<String>,
     /// The last thing in the turn is the agent's question to you.
     asked: bool,
     /// [`call_key`]s of the tool calls without a result yet.
@@ -143,8 +153,7 @@ fn read_tail(path: &Path) -> Tail {
 /// (slash command output) answer nothing.
 fn tail(text: &str) -> Tail {
     let mut out = Tail::default();
-    // Calls without their result yet: (tool_use id, message id, key, what it asks).
-    let mut open: Vec<(Option<String>, Option<String>, u64, String)> = Vec::new();
+    let mut open: Vec<Call> = Vec::new();
     for v in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
         if v["isSidechain"].as_bool() == Some(true) || v["isMeta"].as_bool() == Some(true) {
             continue;
@@ -160,7 +169,7 @@ fn tail(text: &str) -> Tail {
             // The next message only comes once every call of the last one had its result (each
             // of a message's parts is a line of its own, with the message's id).
             let message = v["message"]["id"].as_str();
-            open.retain(|(_, of, ..)| of.is_some() && of.as_deref() == message);
+            open.retain(|call| call.message.is_some() && call.message.as_deref() == message);
         }
         for part in content {
             match (v["type"].as_str(), part["type"].as_str()) {
@@ -173,13 +182,18 @@ fn tail(text: &str) -> Tail {
                 }
                 (Some("assistant"), Some("tool_use")) => {
                     let (name, input) = (part["name"].as_str().unwrap_or("a tool"), &part["input"]);
-                    let ids = (part["id"].as_str().map(str::to_string), v["message"]["id"].as_str().map(str::to_string));
-                    open.push((ids.0, ids.1, call_key(name, input), describe_call(name, input)));
+                    open.push(Call {
+                        id: part["id"].as_str().map(str::to_string),
+                        message: v["message"]["id"].as_str().map(str::to_string),
+                        key: call_key(name, input),
+                        tool: name.to_string(),
+                        what: describe_call(name, input),
+                    });
                     out.asked = false;
                 }
                 (Some("user"), Some("tool_result")) => {
                     match part["tool_use_id"].as_str() {
-                        Some(id) => open.retain(|(call, ..)| call.as_deref() != Some(id)),
+                        Some(id) => open.retain(|call| call.id.as_deref() != Some(id)),
                         None => open.clear(),
                     }
                     out.asked = false;
@@ -193,9 +207,28 @@ fn tail(text: &str) -> Tail {
         }
     }
     // Calls of one message run (and ask) in order: the first open one is up now.
-    out.pending = open.first().map(|(.., what)| what.clone());
-    out.open = open.into_iter().map(|(_, _, key, _)| key).collect();
+    out.pending = open.first().map(|call| call.what.clone());
+    out.tool = open.first().map(|call| call.tool.clone());
+    out.open = open.into_iter().map(|call| call.key).collect();
     out
+}
+
+/// A tool call without its result yet.
+struct Call {
+    /// Its `tool_use` id, and the id of the message it is part of.
+    id: Option<String>,
+    message: Option<String>,
+    key: u64,
+    tool: String,
+    /// As the rest of "Asks …".
+    what: String,
+}
+
+/// The newest write to the session's subagents' transcripts (`<session id>/subagents/` beside
+/// its own): while they work, its own transcript stays silent, and it isn't stalled.
+fn subagents_modified(transcript: &Path) -> Option<std::time::SystemTime> {
+    let files = std::fs::read_dir(transcript.with_extension("").join("subagents")).ok()?;
+    files.flatten().filter_map(|f| modified(&f.path())).max()
 }
 
 /// The last line of a message worth showing (questions and conclusions come last), without
@@ -327,7 +360,13 @@ mod tests {
             + &tool("Bash", race.clone());
         assert_eq!(
             tail(&waiting),
-            Tail { said: Some("Shall I run the tests?".into()), pending: Some("to run `go test -race ./...`".into()), asked: false, open: vec![call_key("Bash", &race)] }
+            Tail {
+                said: Some("Shall I run the tests?".into()),
+                pending: Some("to run `go test -race ./...`".into()),
+                tool: Some("Bash".into()),
+                asked: false,
+                open: vec![call_key("Bash", &race)],
+            }
         );
 
         let answered = format!("{waiting}{result}");
@@ -426,6 +465,23 @@ mod tests {
         // Still busy after writing the question: not its turn's end yet.
         write(&sessions, &format!("{me}.json"), session("busy", None));
         assert_eq!(source.agents()[0].state, State::Working);
+
+        // Claude Code calls a question with choices a permission prompt too; it isn't one.
+        let choices = serde_json::json!({ "type": "assistant", "message": { "content": [
+            { "type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": { "questions": [{ "question": "Which database?" }] } }
+        ] } });
+        std::fs::write(transcripts.join("s1.jsonl"), format!("{asking}\n{choices}\n")).unwrap();
+        write(&sessions, &format!("{me}.json"), session("waiting", Some("permission prompt")));
+        assert_eq!(source.agents()[0].waiting_for.as_deref(), Some("question"));
+
+        // Its own transcript silent for an hour, while a subagent writes: it's alive.
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(transcripts.join("s1.jsonl")).unwrap().set_modified(hour_ago).unwrap();
+        assert!(source.agents()[0].last_activity.unwrap() <= hour_ago);
+        let subagents = transcripts.join("s1").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        std::fs::write(subagents.join("agent-a1.jsonl"), "{}\n").unwrap();
+        assert!(source.agents()[0].last_activity.unwrap() > hour_ago);
     }
 
     #[test]

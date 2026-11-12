@@ -86,11 +86,12 @@ pub struct Agent {
     /// The tool's own word for the state (`busy`, `requires_action`, …); [`Agent::doing`] says
     /// it in plain words.
     pub status: String,
-    /// What a waiting session shows, in the tool's words (`permission prompt`, `input needed`).
+    /// What a waiting session shows, in the tool's words (`permission prompt`, `input needed`),
+    /// or `question` / `plan approval` for a prompt that asks more than yes or no.
     pub waiting_for: Option<String>,
     pub surface: Surface,
     pub started: Option<SystemTime>,
-    /// Last sign of life: a status change or a transcript write.
+    /// Last sign of life: a status change or a transcript write (its own or a subagent's).
     pub last_activity: Option<SystemTime>,
     /// Branch checked out in `cwd`.
     pub branch: Option<String>,
@@ -139,6 +140,8 @@ impl Agent {
             State::NeedsInput => match self.waiting_for.as_deref() {
                 Some("permission prompt") => "Waiting for your permission".into(),
                 Some("input needed") => "Waiting for your answer".into(),
+                Some("question") => "Waiting for you to pick an answer to its question".into(),
+                Some("plan approval") => "Waiting for you to approve its plan".into(),
                 Some(what) => format!("Waiting for you ({what})"),
                 None => "Waiting for your input".into(),
             },

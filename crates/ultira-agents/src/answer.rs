@@ -49,12 +49,21 @@ pub fn can_type(terminal: Terminal) -> bool {
     matches!(terminal, Terminal::ITerm2 | Terminal::WezTerm)
 }
 
-/// The tab a terminal agent runs in, from the process table.
+/// The tab a terminal agent runs in, from the process table, while Claude Code is in front there:
+/// keys go to whatever is in front, the shell once Claude Code was suspended (Ctrl+Z), another
+/// program if the system gave its pid to something else.
 pub fn seat(agent: &Agent) -> Result<Seat, String> {
     if agent.surface != Surface::Cli {
         return Err("It runs in the Claude app, which takes no input from other apps".into());
     }
     let pid = agent.pid.ok_or("The session has ended")?;
+    let process = ps(pid)?;
+    if !is_claude(&process) {
+        return Err("Its process isn't Claude Code any more".into());
+    }
+    if !in_front(&process) {
+        return Err("Claude Code isn't in front in its tab (suspended?)".into());
+    }
     match terminal_of(pid)? {
         (terminal, Some(tty)) => Ok(Seat { terminal, tty }),
         (terminal, None) => Err(format!("{} shows no terminal device for it", app_name(terminal))),
@@ -78,11 +87,26 @@ pub fn stop(agent: &Agent) -> Result<(), String> {
         return Err("Only terminal sessions can be stopped from Ultira".into());
     }
     let pid = agent.pid.ok_or("The session has ended")?;
-    let out = Command::new("ps").args(["-p", &pid.to_string(), "-o", "command="]).output().map_err(|e| e.to_string())?;
-    if !String::from_utf8_lossy(&out.stdout).to_lowercase().contains("claude") {
+    if !is_claude(&ps(pid)?) {
         return Err("Its process isn't Claude Code any more".into());
     }
     terminate(pid)
+}
+
+/// A running process as `ps` shows it: its state (`S+`) and command.
+fn ps(pid: u32) -> Result<String, String> {
+    let out = Command::new("ps").args(["-p", &pid.to_string(), "-o", "stat=,command="]).output().map_err(|e| e.to_string())?;
+    let process = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if process.is_empty() { Err("The session has ended".into()) } else { Ok(process) }
+}
+
+fn is_claude(process: &str) -> bool {
+    process.to_lowercase().contains("claude")
+}
+
+/// Whether the process is in front in its terminal (`+` in its state), where typing goes.
+fn in_front(process: &str) -> bool {
+    process.split_whitespace().next().is_some_and(|state| state.contains('+'))
 }
 
 #[cfg(unix)]
@@ -140,6 +164,16 @@ mod tests {
         assert!(script.contains(r#"write text "yes, use \"retries\" \\ go" newline NO"#));
         assert!(script.contains("delay 0.3\ntell s to write text (character id 13) newline NO"));
         assert!(iterm_type("/dev/ttys003", &Keys::Interrupt).contains("write text (character id 27) newline NO"));
+    }
+
+    #[test]
+    fn types_only_where_claude_code_is_in_front() {
+        let running = "S+   /opt/homebrew/Caskroom/claude-code/2.1.267/claude --resume abc";
+        assert!(is_claude(running) && in_front(running));
+        // Suspended (Ctrl+Z): the shell has the tab now.
+        assert!(!in_front("T    /opt/homebrew/bin/claude"));
+        // Its pid went to another program.
+        assert!(!is_claude("Ss+  -zsh"));
     }
 
     #[test]

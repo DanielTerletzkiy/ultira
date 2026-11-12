@@ -88,6 +88,9 @@ pub(crate) struct Answering {
     composer: Option<Composer>,
     /// Whether Claude Code's settings have Ultira's hook; `None` until read.
     pub(crate) hook: Option<HookSetup>,
+    /// Gives the page focus back once the text box is gone (sent, cancelled, its request
+    /// answered elsewhere): its field had it, and with nothing focused no shortcut works.
+    refocus: Option<Subscription>,
 }
 
 impl Answering {
@@ -266,6 +269,9 @@ impl Hub {
             _ => {}
         });
         input.update(cx, |input, cx| input.focus(window, cx));
+        if self.answering.refocus.is_none() {
+            self.answering.refocus = Some(cx.on_focus_lost(window, |this, window, cx| window.focus(&this.focus, cx)));
+        }
         let session_id = agent.session_id.clone();
         if !matches!(purpose, Purpose::DenyNote(_)) {
             let (target, terminal, id) = (agent.clone(), Terminal::from_id(&self.config.agents.terminal), session_id.clone());
@@ -430,11 +436,15 @@ impl Hub {
 
     /// Why it stalled is on the row; here what to do about it.
     fn render_stalled(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> AnyElement {
-        let threshold = format!("Stalled: no output for over {} min (Settings › AI agents)", self.config.agents.stalled_minutes);
         if agent.surface != Surface::Cli {
             return self.render_in_app(place, agent, "Look at it in the Claude app: Ultira can't interrupt sessions there.", cx);
         }
         let idle = agent.status == "idle";
+        let threshold = if idle {
+            "Stalled: idle for over a day on uncommitted changes in its own worktree".to_string()
+        } else {
+            format!("Stalled: no output for over {} min (Settings › AI agents)", self.config.agents.stalled_minutes)
+        };
         let (front, nudge, interrupt, stop) = (agent.clone(), agent.clone(), agent.session_id.clone(), agent.clone());
         h_flex()
             .gap_2()
@@ -489,7 +499,7 @@ impl Hub {
             (_, Some(Ok(seat))) if typed => {
                 let busy = agent.state == State::Working || (agent.state == State::Stalled && agent.status != "idle");
                 let queued = if busy { " It's working: Claude reads it once the current step ends." } else { "" };
-                ("Send", format!("Types {quoted} into {}, then Return.{queued}", seat.label()))
+                ("Send", format!("Types {quoted} into {} after anything typed there already, then Return.{queued}", seat.label()))
             }
             (_, Some(Ok(seat))) => ("Copy & show", format!("{} takes no typing from other apps: Ultira copies {quoted} and brings its tab to the front, to paste there.", seat.label())),
             (_, Some(Err(err))) => ("Copy & show", format!("{err}: Ultira copies {quoted} and tries to bring it to the front.")),
@@ -558,9 +568,10 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A line beside the buttons: it wraps in a narrow card instead of running out of it.
+/// A line beside the buttons, or under them where a narrow card leaves it too little room (in
+/// a wrapping row a basis of 0 would keep it beside them, a letter wide).
 fn hint(text: &'static str) -> Div {
-    div().flex_1().min_w_0().child(ui::faint(text))
+    div().flex_grow_1().flex_basis(px(200.)).min_w_0().child(ui::faint(text))
 }
 
 fn small(button: Stateful<Div>) -> Stateful<Div> {

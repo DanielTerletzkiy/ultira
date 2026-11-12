@@ -109,6 +109,9 @@ pub(crate) fn stop_agent(agent: &Agent) -> Result<(), String> {
 /// Replaces Claude Code's user settings file with `text`; in a sandbox only the sandbox's own
 /// copy, with what changed in the log.
 pub(crate) fn write_claude_settings(path: &Path, text: &str, what: &str) -> Result<(), String> {
+    // A file linked from elsewhere (dotfiles) changes where it lives: renaming onto the link
+    // would put a copy in its place.
+    let path = if path.is_symlink() { std::fs::canonicalize(path).map_err(|e| e.to_string())? } else { path.to_path_buf() };
     if let Some(dir) = dir() {
         intercept("claude-settings", &format!("{what} in {}", path.display()));
         // Never the real home's.
@@ -120,7 +123,7 @@ pub(crate) fn write_claude_settings(path: &Path, text: &str, what: &str) -> Resu
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("json.ultira-tmp");
-    std::fs::write(&tmp, text).and_then(|()| keep_permissions(path, &tmp)).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| e.to_string())
+    std::fs::write(&tmp, text).and_then(|()| keep_permissions(&path, &tmp)).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| e.to_string())
 }
 
 /// Gives the new copy the old file's permissions; a new settings file is private to you, as
@@ -211,4 +214,21 @@ fn fake_session(start: &Start, target: Target) -> Result<(), String> {
     std::fs::create_dir_all(&transcripts).map_err(|e| e.to_string())?;
     let line = serde_json::json!({ "type": "user", "message": { "role": "user", "content": start.prompt } });
     std::fs::write(transcripts.join(format!("{session}.jsonl")), format!("{line}\n")).map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn a_linked_settings_file_stays_a_link() {
+        let dir = std::env::temp_dir().join(format!("ultira-settings-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("dotfiles-settings.json"), dir.join("settings.json"));
+        std::fs::write(&file, "{}\n").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        super::write_claude_settings(&link, "{\"model\": \"opus\"}\n", "test").unwrap();
+        let (linked, written) = (link.is_symlink(), std::fs::read_to_string(&file).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(linked);
+        assert_eq!(written, "{\"model\": \"opus\"}\n");
+    }
 }
