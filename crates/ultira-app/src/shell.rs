@@ -573,5 +573,6 @@ impl Render for Hub {
             .when_some(self.render_shortcuts(cx), |el, sheet| el.child(sheet))
             .when_some(self.render_palette(cx), |el, palette| el.child(palette))
             .when_some(self.render_toasts(cx), |el, toasts| el.child(toasts))
+            .child(crate::tooltip::listeners())
     }
 }

@@ -15,6 +15,7 @@ use ultira_forge::PrState;
 use ultira_git::Worktree;
 
 use crate::hub::Hub;
+use crate::modal::ModalElement;
 use crate::theme::{self, AMBER, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
 use crate::toast::ToastKind;
 use crate::ui::{self, TooltipText};
@@ -38,11 +39,17 @@ pub(crate) struct Armed {
 }
 
 /// The cleanup sheet Home's hint opens: every finished worktree, in all projects.
-#[derive(Default)]
 pub(crate) struct CleanupSheet {
     pub open: bool,
     /// Worktrees you chose to keep; not suggested again until Ultira restarts.
     pub kept: HashSet<PathBuf>,
+    pub focus: FocusHandle,
+}
+
+impl CleanupSheet {
+    pub(crate) fn new(cx: &mut App) -> Self {
+        Self { open: false, kept: HashSet::new(), focus: cx.focus_handle() }
+    }
 }
 
 /// Why a worktree is (or isn't) ready to go.
@@ -194,6 +201,13 @@ impl Hub {
         );
     }
 
+    /// Enter in the cleanup sheet: removes the worktree whose Remove was pressed once.
+    fn remove_armed(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.confirm_remove.as_ref().map(|armed| armed.path.clone()) else { return };
+        let Some(project) = self.cleanable_worktrees().iter().find(|(_, wt)| wt.path == path).map(|(project, _)| *project) else { return };
+        self.remove_worktree(project, path, cx);
+    }
+
     /// Ticks or unticks deleting the branch along with the armed worktree.
     pub(crate) fn toggle_delete_branch(&mut self, cx: &mut Context<Self>) {
         if let Some(armed) = self.confirm_remove.as_mut() {
@@ -220,8 +234,8 @@ impl Hub {
 
     /// The end of a worktree row while armed (the "Delete branch" box and a confirm button that
     /// names what goes) or while removing (a spinner). `None` otherwise: the row shows its own
-    /// Remove control.
-    pub(crate) fn removal_controls(&self, id: &str, n: usize, project: usize, wt: &Worktree, cx: &mut Context<Self>) -> Option<Div> {
+    /// Remove control. In a dialog (`in_dialog`), Tab reaches them.
+    pub(crate) fn removal_controls(&self, id: &str, n: usize, project: usize, wt: &Worktree, in_dialog: bool, cx: &mut Context<Self>) -> Option<Div> {
         if matches!(self.removals.get(&wt.path), Some(Removal::Running)) {
             return Some(
                 h_flex()
@@ -251,11 +265,14 @@ impl Hub {
                             .flex_shrink_0()
                             .gap_2()
                             .px_2()
+                            .py_1()
+                            .rounded(px(6.))
                             .cursor_pointer()
                             .text_size(px(13.))
                             .child(ui::checkbox(armed.delete_branch))
                             .child("Delete branch")
                             .tooltip_text("Merged, or its remote branch is gone. Git deletes it only if it's fully merged, so no commit gets lost.")
+                            .when(in_dialog, ModalElement::control)
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_delete_branch(cx))),
                     )
                 })
@@ -264,6 +281,7 @@ impl Hub {
                         .h(px(28.))
                         .text_size(px(13.))
                         .tooltip_text("Removes the worktree folder; git refuses if it has changes. Esc cancels.")
+                        .when(in_dialog, ModalElement::control)
                         .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(project, path.clone(), cx))),
                 ),
         )
@@ -304,7 +322,7 @@ impl Hub {
                         .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(self.leftovers(project, wt)))
                         .children(self.removal_notes(wt)),
                 )
-                .map(|el| match self.removal_controls("cleanup", n, project, wt, cx) {
+                .map(|el| match self.removal_controls("cleanup", n, project, wt, true, cx) {
                     Some(controls) => el.child(controls),
                     None => el
                         .when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
@@ -313,6 +331,7 @@ impl Hub {
                                 .h(px(28.))
                                 .text_size(px(13.))
                                 .tooltip_text("Leave it; not suggested again until Ultira restarts")
+                                .control()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.cleanup.kept.insert(keep.clone());
                                     cx.notify();
@@ -323,6 +342,7 @@ impl Hub {
                                 .h(px(28.))
                                 .text_size(px(13.))
                                 .tooltip_text("Asks once more, saying what goes with it")
+                                .control()
                                 .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(project, remove.clone(), cx))),
                         ),
                 })
@@ -382,7 +402,8 @@ impl Hub {
                                 )
                                 .child(ui::icon_button("cleanup-close", IconName::X).tooltip_key("Close", "Esc").on_click(cx.listener(move |this, _, _, cx| close(this, cx)))),
                         )
-                        .child(body),
+                        .child(body)
+                        .dialog("cleanup-sheet", &self.cleanup.focus, |this, _, cx| this.remove_armed(cx), cx),
                 )
                 .into_any_element(),
         )

@@ -10,6 +10,7 @@ use gpui_kit::*;
 use ultira_atlassian::IssueSummary;
 
 use crate::hub::Hub;
+use crate::modal::{ModalElement, ModalFocus};
 use crate::start_work::{PickRow, ProjectPicker, TicketStart, option_row};
 use crate::theme::{self, BORDER, CARD, RED, SIDEBAR, TEXT_MUTED, c};
 use crate::ui;
@@ -18,6 +19,7 @@ pub struct BranchDialog {
     start: TicketStart,
     pub(crate) picker: ProjectPicker,
     name: Entity<InputState>,
+    pub(crate) modal: ModalFocus,
     _name_changes: Subscription,
 }
 
@@ -35,14 +37,16 @@ impl Hub {
             None => crate::projects::branch_name(&ticket.key, &ticket.summary),
         };
         let name = cx.new(|cx| InputState::new(window, cx).default_value(suggested));
-        let changes = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, _, cx| match event {
-            InputEvent::Change => cx.notify(),
-            InputEvent::PressEnter { .. } => this.create_branch(cx),
-            _ => {}
+        // Enter there creates it, like anywhere in the dialog (see `modal`).
+        let changes = cx.subscribe_in(&name, window, |_, _, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                cx.notify();
+            }
         });
         let picker = ProjectPicker::new(&ticket.key, project, window, cx);
+        let modal = ModalFocus::new(cx).first(picker.filter_focus(cx));
         let start = self.ticket_start(ticket, branch_start, cx);
-        self.branch_dialog = Some(BranchDialog { start, picker, name, _name_changes: changes });
+        self.branch_dialog = Some(BranchDialog { start, picker, name, modal, _name_changes: changes });
         cx.notify();
     }
 
@@ -203,13 +207,15 @@ impl Hub {
                                 .border_t_1()
                                 .border_color(c(BORDER))
                                 .child(div().flex_1())
-                                .child(ui::outline_button("cancel-branch", None, "Cancel").on_click(cx.listener(|this, _, _, cx| this.close_branch_dialog(cx))))
+                                .child(ui::outline_button("cancel-branch", None, "Cancel").control().on_click(cx.listener(|this, _, _, cx| this.close_branch_dialog(cx))))
                                 .child(
                                     ui::accent_button("create-branch", Some(IconName::GitBranchPlus), label)
                                         .when(!valid, |el| el.opacity(0.5))
+                                        .control()
                                         .on_click(cx.listener(|this, _, _, cx| this.create_branch(cx))),
                                 ),
-                        ),
+                        )
+                        .dialog("branch-dialog", &dialog.modal.panel, |this, _, cx| this.create_branch(cx), cx),
                 )
                 .into_any_element(),
         )

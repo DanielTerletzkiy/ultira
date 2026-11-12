@@ -11,6 +11,7 @@ mod details;
 mod dialog;
 mod gitwatch;
 mod mcp;
+mod modal;
 mod home;
 mod hub;
 mod nav;
@@ -29,6 +30,7 @@ mod status_select;
 mod theme;
 mod tickets;
 mod toast;
+mod tooltip;
 mod ui;
 mod watch;
 #[cfg(feature = "screenshot")]

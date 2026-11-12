@@ -7,8 +7,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::theme::{self, AMBER, BORDER, CARD, HOVER, SELECTED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, WHITE, c, tint};
+use crate::tooltip::{self, Tip};
 
-/// Plain-text tooltip on any interactive element; `\n` breaks lines.
+/// Plain-text tooltip on any interactive element (see `tooltip`); `\n` breaks lines.
 pub trait TooltipText {
     fn tooltip_text(self, text: impl Into<SharedString>) -> Self;
     /// The tooltip plus the element's shortcut, so keys are learned where the mouse already is.
@@ -17,20 +18,13 @@ pub trait TooltipText {
 
 impl TooltipText for Stateful<Div> {
     fn tooltip_text(self, text: impl Into<SharedString>) -> Self {
-        let text: SharedString = text.into();
-        self.tooltip(move |window, cx| {
-            let text = text.clone();
-            // Tooltips are laid out without a width limit, so long text never wraps on its own.
-            gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(px(360.)).child(text.clone())).build(window, cx)
-        })
+        let tip = Tip::new(text);
+        tooltip::attach(self, move || Some(tip.clone()))
     }
 
     fn tooltip_key(self, text: impl Into<SharedString>, keys: &'static str) -> Self {
-        let text: SharedString = text.into();
-        self.tooltip(move |window, cx| {
-            let text = text.clone();
-            gpui_kit::component::tooltip::Tooltip::element(move |_, _| h_flex().gap_2().child(text.clone()).child(kbd(keys))).build(window, cx)
-        })
+        let tip = Tip::new(text).keys(keys);
+        tooltip::attach(self, move || Some(tip.clone()))
     }
 }
 
@@ -51,16 +45,13 @@ pub fn card_header(title: impl Into<SharedString>, subtitle: impl Into<SharedStr
 }
 
 /// One line that ends in "…" when it doesn't fit; only then does hovering show the whole text.
-pub fn truncated(text: impl Into<SharedString>) -> Div {
+pub fn truncated(text: impl Into<SharedString>) -> Stateful<Div> {
     let text: SharedString = text.into();
     let line = StyledText::new(text.clone());
     // What was laid out: the text cut short with "…", or all of it.
     let shown = line.layout().clone();
     let full = text.clone();
-    div().min_w_0().truncate().child(InteractiveText::new(ElementId::Name(text), line).tooltip(move |_, window, cx| {
-        let full = full.clone();
-        (shown.text() != *full).then(|| gpui_kit::component::tooltip::Tooltip::element(move |_, _| div().max_w(px(360.)).child(full.clone())).build(window, cx))
-    }))
+    tooltip::attach(div().id(ElementId::Name(text)).min_w_0().truncate().child(line), move || (shown.text() != *full).then(|| Tip::new(full.clone())))
 }
 
 /// KPI card: small icon + label, big number, caption underneath, optional trailing visual.

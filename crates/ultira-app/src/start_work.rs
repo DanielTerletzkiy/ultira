@@ -5,13 +5,14 @@ use std::rc::Rc;
 
 use anyhow::Context as _;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_atlassian::{IssueSummary, StartPrefs, Status, StatusCategory, Transition, User};
 
 use crate::hub::Hub;
+use crate::modal::ModalElement;
 use crate::theme::{GREEN, TEXT_FAINT, TEXT_MUTED, c};
 use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
@@ -33,6 +34,11 @@ impl ProjectPicker {
             }
         });
         ProjectPicker { key: key.to_string(), project, filter, _filter_changes: changes }
+    }
+
+    /// The filter field, where a start dialog opens.
+    pub(crate) fn filter_focus(&self, cx: &App) -> FocusHandle {
+        self.filter.read(cx).focus_handle(cx)
     }
 }
 
@@ -116,7 +122,8 @@ impl Hub {
     }
 
     /// The picker's list, `shown` rows long: `row` says what each project would get, `pick`
-    /// selects one.
+    /// selects one. Enter in the filter picks the top match; once that one is picked, Enter goes
+    /// on to the dialog's button.
     pub(crate) fn render_project_picker(
         &self,
         id: &'static str,
@@ -143,6 +150,7 @@ impl Hub {
                 let pick = pick.clone();
                 ui::table_row((id, i), selected)
                     .min_h(px(48.))
+                    .control()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         pick(this, i, window, cx);
                         cx.notify();
@@ -162,8 +170,20 @@ impl Hub {
             })
             .collect();
         let more = candidates.len().saturating_sub(shown);
+        let (key, filter, picked) = (picker.key.clone(), picker.filter.clone(), picker.project);
         v_flex()
             .gap_2()
+            .capture_action(cx.listener(move |this, enter: &Enter, window, cx| {
+                let query = filter.read(cx).value();
+                if enter.secondary || query.trim().is_empty() {
+                    return;
+                }
+                if let Some(top) = this.ticket_projects(&key, &query).first().copied().filter(|&top| picked != Some(top)) {
+                    cx.stop_propagation();
+                    pick(this, top, window, cx);
+                    cx.notify();
+                }
+            }))
             .child(ui::label("Project"))
             .child(Input::new(&picker.filter).small().prefix(Icon::new(IconName::Search).small().text_color(c(TEXT_MUTED))))
             .child(v_flex().children(rows))
@@ -297,8 +317,13 @@ pub(crate) fn option_row(id: impl Into<ElementId>, checked: bool, label: String,
     h_flex()
         .id(id)
         .gap_2()
+        // Room for the focus ring, without moving the row.
+        .p(px(4.))
+        .m(px(-4.))
+        .rounded(px(6.))
         .cursor_pointer()
         .text_size(px(14.))
+        .control()
         .child(ui::checkbox(checked))
         .child(label)
         .child(ui::truncated(note).text_size(px(13.)).text_color(c(TEXT_FAINT)))

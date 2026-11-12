@@ -73,6 +73,10 @@ impl Hub {
     }
 
     pub(crate) fn go(&mut self, by: isize, cx: &mut Context<Self>) {
+        // ⌘[ in a dialog would change the page behind it.
+        if self.modal_open {
+            return;
+        }
         let Some(page) = self.history.step(by) else { return };
         self.ticket_open = false;
         self.project_open = false;

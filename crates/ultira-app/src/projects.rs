@@ -644,7 +644,7 @@ impl Hub {
                                 .child(ui::truncated(place).text_size(px(13.)).text_color(c(TEXT_FAINT)))
                                 .children(self.removal_notes(wt)),
                         )
-                        .map(|el| match self.removal_controls("wt", i, index, wt, cx) {
+                        .map(|el| match self.removal_controls("wt", i, index, wt, false, cx) {
                             Some(controls) => el.child(controls),
                             None => el
                                 .when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))

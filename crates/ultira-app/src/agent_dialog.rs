@@ -15,6 +15,7 @@ use ultira_git::{Plan, Switching};
 
 use crate::brief;
 use crate::hub::Hub;
+use crate::modal::{ModalElement, ModalFocus};
 use crate::start_work::{PickRow, ProjectPicker, TicketStart};
 use crate::theme::{self, AMBER, BORDER, CARD, RED, SIDEBAR, c};
 use crate::toast::ToastKind;
@@ -30,6 +31,7 @@ pub struct AgentDialog {
     prompt: Entity<TextareaState>,
     pub(crate) busy: bool,
     error: Option<SharedString>,
+    pub(crate) modal: ModalFocus,
 }
 
 /// What the open Start agent dialog starts.
@@ -46,6 +48,7 @@ impl Hub {
         let branch = project.map(|i| self.agent_branch(i, &ticket).0).unwrap_or_default();
         let prompt = brief::prompt(issue, &branch);
         let picker = ProjectPicker::new(&ticket.key, project, window, cx);
+        let modal = ModalFocus::new(cx).first(picker.filter_focus(cx));
         let issue = issue.clone();
         let start = self.ticket_start(ticket, agent_start, cx);
         self.agent_dialog = Some(AgentDialog {
@@ -56,6 +59,7 @@ impl Hub {
             prompt: cx.new(|cx| TextareaState::new(window, cx).rows(4).default_value(prompt)),
             busy: false,
             error: None,
+            modal,
         });
         cx.notify();
     }
@@ -95,8 +99,9 @@ impl Hub {
         status.branches.iter().filter(|b| ultira_git::branch_mentions(b, key)).find_map(|b| Some((self.agent_on_branch(project, b)?, b.clone())))
     }
 
+    /// Enter or the button: starts the agent, unless a start is running already.
     fn start_agent(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = self.agent_dialog.as_ref() else { return };
+        let Some(dialog) = self.agent_dialog.as_ref().filter(|d| !d.busy) else { return };
         let Some(project) = dialog.picker.project else { return };
         let issue = &dialog.issue;
         let key = dialog.start.ticket.key.clone();
@@ -181,7 +186,7 @@ impl Hub {
                     .child(div().text_size(px(14.)).font_medium().child(format!("{} {} in {busy}", agent.tool.name(), crate::cleanup::agent_doing(agent))))
                     .child(ui::faint(format!("Two agents in one checkout would edit the same files, so this one gets {branch}."))),
             )
-            .child(ui::outline_button("go-to-agent", Some(IconName::Bot), "Go to agent").on_click(cx.listener(move |this, _, _, cx| {
+            .child(ui::outline_button("go-to-agent", Some(IconName::Bot), "Go to agent").control().on_click(cx.listener(move |this, _, _, cx| {
                 this.close_agent_dialog(cx);
                 this.open_agent(&target, cx);
             })))
@@ -222,7 +227,7 @@ impl Hub {
         let target = dialog.target;
         let terminal_name = crate::agents::TERMINALS.iter().find(|(id, _)| *id == self.config.agents.terminal).map(|(_, l)| *l).unwrap_or("iTerm2");
         let seg = |id: &'static str, label: String, value: Target| {
-            ui::segment(id, label, target == value).on_click(cx.listener(move |this, _, _, cx| {
+            ui::segment(id, label, target == value).control().on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(d) = this.agent_dialog.as_mut() {
                     d.target = value;
                 }
@@ -304,17 +309,15 @@ impl Hub {
                                 .border_t_1()
                                 .border_color(c(BORDER))
                                 .child(div().flex_1())
-                                .child(ui::outline_button("cancel-agent", None, "Cancel").on_click(cx.listener(|this, _, _, cx| this.close_agent_dialog(cx))))
+                                .child(ui::outline_button("cancel-agent", None, "Cancel").control().on_click(cx.listener(|this, _, _, cx| this.close_agent_dialog(cx))))
                                 .child(
                                     ui::accent_button("start-agent", Some(IconName::Play), if dialog.busy { "Starting…" } else { "Start agent" })
                                         .when(dialog.busy || selected.is_none(), |el| el.opacity(0.5))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.agent_dialog.as_ref().is_some_and(|d| !d.busy && d.picker.project.is_some()) {
-                                                this.start_agent(cx);
-                                            }
-                                        })),
+                                        .control()
+                                        .on_click(cx.listener(|this, _, _, cx| this.start_agent(cx))),
                                 ),
-                        ),
+                        )
+                        .dialog("agent-dialog", &dialog.modal.panel, |this, _, cx| this.start_agent(cx), cx),
                 )
                 .into_any_element(),
         )
