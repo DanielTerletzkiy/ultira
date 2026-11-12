@@ -7,6 +7,7 @@
 mod claude;
 mod focus;
 mod launch;
+mod transcript;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -20,6 +21,7 @@ pub const FOLDER_GONE: &str = "worktree removed";
 pub const FORGOTTEN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 pub use focus::{Focused, focus};
 pub use launch::{Start, Started, Target, Terminal, open_terminal, resume, start};
+pub use transcript::{Step, StepKind, Usage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tool {
@@ -96,6 +98,10 @@ pub struct Agent {
     pub pending: Option<String>,
     /// The last thing the agent wrote, one line.
     pub last_message: Option<String>,
+    /// The last few things it did, oldest first (from the transcript).
+    pub steps: Vec<Step>,
+    /// Tokens its replies used; `None` when the transcript records none.
+    pub usage: Option<Usage>,
 }
 
 impl Agent {
@@ -126,6 +132,7 @@ impl Agent {
             State::Stalled => "Said it's working, but nothing happened for a while: may be stuck".into(),
             State::Working => "Working".into(),
             State::Idle => "Finished its turn, waiting for your next message".into(),
+            State::Done if self.status == FOLDER_GONE && self.pid.is_some_and(alive) => "Its worktree was removed; the session is still open".into(),
             State::Done if self.status == FOLDER_GONE => "Ended: its worktree was removed".into(),
             State::Done => "Session ended".into(),
         }
@@ -177,6 +184,8 @@ pub trait Source: Send + Sync {
     fn watch_paths(&self) -> Vec<PathBuf>;
     /// Running sessions; never fails, a broken store just yields nothing.
     fn agents(&self) -> Vec<Agent>;
+    /// Ends a running session's process, as closing its terminal would; its transcript stays.
+    fn end(&self, agent: &Agent) -> Result<(), String>;
 }
 
 /// All agent tools installed on this machine.
@@ -221,6 +230,11 @@ impl Agents {
         agents.sort_by(|a, b| a.state.cmp(&b.state).then(b.last_activity.cmp(&a.last_activity)));
         agents
     }
+
+    /// Ends a running session; refuses when its process isn't that session's any more.
+    pub fn end(&self, agent: &Agent) -> Result<(), String> {
+        self.sources.iter().find(|s| s.tool() == agent.tool).ok_or("its tool isn't watched")?.end(agent)
+    }
 }
 
 /// Whether a process is still running (unix: signal 0). Elsewhere assume it is.
@@ -236,6 +250,31 @@ pub fn alive(pid: u32) -> bool {
     {
         let _ = pid;
         true
+    }
+}
+
+/// Asks a process to quit (unix: SIGTERM), unless it is an app's own executable: quitting that
+/// would take the app's other sessions with it.
+pub(crate) fn terminate(pid: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let command = std::process::Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().map_err(|e| e.to_string())?;
+        if String::from_utf8_lossy(&command.stdout).contains(".app/Contents/MacOS/") {
+            return Err("it runs as part of an app: close it there".into());
+        }
+        let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
+        // SAFETY: only sends a signal; no memory is shared.
+        if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        // Gone meanwhile: ended all the same.
+        if err.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(err.to_string()) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Err("ending sessions isn't supported here".into())
     }
 }
 
@@ -268,6 +307,8 @@ mod tests {
             ahead: None,
             pending: None,
             last_message: None,
+            steps: Vec::new(),
+            usage: None,
         }
     }
 

@@ -74,6 +74,27 @@ pub(crate) fn focus_agent(agent: &Agent) -> Result<Focused, String> {
     ultira_agents::focus(agent)
 }
 
+/// Ends an agent's session (its process). In a sandbox only a stand-in the sandbox started can
+/// end: its sleeping process stops, and its session file goes as Claude Code's own would.
+pub(crate) fn end_agent(sources: &ultira_agents::Agents, agent: &Agent) -> Result<(), String> {
+    let pid = agent.pid.map_or("ended".to_string(), |p| format!("pid {p}"));
+    if !intercept("agent-end", &format!("{} ({pid}) in {}", agent.title(), agent.cwd.display())) {
+        return sources.end(agent);
+    }
+    let Some(dir) = dir() else { return Ok(()) };
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let world: serde_json::Value = serde_json::from_str(&read("pids.json")).unwrap_or_default();
+    let ours = |p: u32| {
+        world["agents"].as_object().is_some_and(|a| a.values().any(|v| v.as_u64() == Some(u64::from(p)))) || read("agent-pids").split_whitespace().any(|l| l == p.to_string())
+    };
+    let pid = agent.pid.filter(|p| ours(*p)).ok_or("not a session this sandbox started")?;
+    sources.end(agent)?;
+    if let Some(sessions) = dirs::home_dir().map(|h| h.join(".claude/sessions")).filter(|s| s.starts_with(&dir)) {
+        let _ = std::fs::remove_file(sessions.join(format!("{pid}.json")));
+    }
+    Ok(())
+}
+
 /// Shows `path` selected in a Finder window.
 pub(crate) fn reveal(cx: &App, path: &Path) {
     if !intercept("finder", &path.display().to_string()) {
@@ -119,8 +140,10 @@ pub(crate) fn fake_mcp_registration(server: Option<(String, Vec<String>)>) {
 
 fn fake_session(start: &Start, target: Target) -> Result<(), String> {
     let home = dirs::home_dir().ok_or("no home")?.join(".claude");
-    let child = std::process::Command::new("/bin/sleep").arg("86400").spawn().map_err(|e| e.to_string())?;
-    let pid = child.id();
+    // Started through a shell that exits right away, so the stand-in isn't Ultira's child: once
+    // ended, it's gone instead of lingering as a zombie that still looks alive.
+    let started = std::process::Command::new("/bin/sh").args(["-c", "/bin/sleep 86400 >/dev/null 2>&1 & echo $!"]).output().map_err(|e| e.to_string())?;
+    let pid: u32 = String::from_utf8_lossy(&started.stdout).trim().parse().map_err(|_| "the stand-in didn't start")?;
     if let Some(dir) = dir() {
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("agent-pids")).and_then(|mut f| writeln!(f, "{pid}"));
     }
@@ -146,6 +169,11 @@ fn fake_session(start: &Start, target: Target) -> Result<(), String> {
     let slug: String = start.folder.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let transcripts = home.join("projects").join(slug);
     std::fs::create_dir_all(&transcripts).map_err(|e| e.to_string())?;
-    let line = serde_json::json!({ "type": "user", "message": { "role": "user", "content": start.prompt } });
+    let line = serde_json::json!({
+        "parentUuid": null, "isSidechain": false, "userType": "external", "cwd": start.folder, "sessionId": session,
+        "gitBranch": ultira_git::head_branch(&start.folder).unwrap_or_default(), "type": "user",
+        "message": { "role": "user", "content": start.prompt },
+        "uuid": format!("sbx-{now}-0"), "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    });
     std::fs::write(transcripts.join(format!("{session}.jsonl")), format!("{line}\n")).map_err(|e| e.to_string())
 }

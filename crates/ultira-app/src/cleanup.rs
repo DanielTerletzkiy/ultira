@@ -1,13 +1,14 @@
 //! Finished worktrees: which ones are safe to remove (merged, remote branch deleted, PR merged,
 //! or untouched for weeks) and removing them without ever losing work — git refuses to remove a
 //! worktree with changes, branches are only deleted when fully merged and you said so, and an
-//! agent's worktree isn't pulled out from under it.
+//! agent's worktree isn't pulled out from under it while it works (an idle session in there
+//! ends with it). `worktrees` lists them all and cleans up the finished ones together.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{StyledExt, h_flex, v_flex};
+use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_agents::{Agent, State};
@@ -15,7 +16,7 @@ use ultira_forge::PrState;
 use ultira_git::Worktree;
 
 use crate::hub::Hub;
-use crate::theme::{self, AMBER, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
+use crate::theme::{AMBER, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
 use crate::toast::ToastKind;
 use crate::ui::{self, TooltipText};
 
@@ -37,10 +38,9 @@ pub(crate) struct Armed {
     pub delete_branch: bool,
 }
 
-/// The cleanup sheet Home's hint opens: every finished worktree, in all projects.
+/// What the cleanup leaves out.
 #[derive(Default)]
-pub(crate) struct CleanupSheet {
-    pub open: bool,
+pub(crate) struct Cleanup {
     /// Worktrees you chose to keep; not suggested again until Ultira restarts.
     pub kept: HashSet<PathBuf>,
 }
@@ -66,7 +66,7 @@ impl Hub {
     }
 
     /// Why a linked worktree counts as finished, whoever works in it.
-    fn finished_verdict(&self, project: usize, wt: &Worktree) -> Option<Verdict> {
+    pub(crate) fn finished_verdict(&self, project: usize, wt: &Worktree) -> Option<Verdict> {
         let status = self.projects[project].status.as_ref()?;
         if wt.missing {
             // The folder is gone already; only git's record of it (and maybe the branch) is left.
@@ -122,28 +122,15 @@ impl Hub {
         pr_merged || info.merged
     }
 
-    /// Worktrees across all projects that can be cleaned up, minus those you chose to keep.
-    pub(crate) fn cleanable_worktrees(&self) -> Vec<(usize, &Worktree)> {
-        self.linked_worktrees()
-            .filter(|(i, w)| !self.cleanup.kept.contains(&w.path) && self.worktree_verdict(*i, w).is_some_and(|v| v.cleanable))
-            .collect()
-    }
-
-    /// Finished worktrees left alone because an agent is still in there.
-    pub(crate) fn skipped_worktrees(&self) -> Vec<(usize, &Worktree, &Agent)> {
-        self.linked_worktrees()
-            .filter(|(i, w)| self.finished_verdict(*i, w).is_some_and(|v| v.cleanable))
-            .filter_map(|(i, w)| Some((i, w, self.agent_in_worktree(&w.path)?)))
-            .collect()
-    }
-
-    fn linked_worktrees(&self) -> impl Iterator<Item = (usize, &Worktree)> {
+    /// Every project's worktrees besides its main checkout.
+    pub(crate) fn linked_worktrees(&self) -> impl Iterator<Item = (usize, &Worktree)> {
         self.projects.iter().enumerate().flat_map(|(i, p)| p.status.iter().flat_map(move |s| s.worktrees.iter().filter(|w| !w.is_main).map(move |w| (i, w))))
     }
 
     /// First click arms the button and says what will go (the branch too?) and who's in there;
-    /// the second removes. A working agent's worktree isn't removed at all. The row shows the
-    /// progress and, if git or our own checks refuse, why.
+    /// the second removes, and ends an idle session in there that would be left without a
+    /// folder. A working agent's worktree isn't removed at all. The row shows the progress and,
+    /// if git or our own checks refuse, why.
     pub(crate) fn remove_worktree(&mut self, project: usize, path: PathBuf, cx: &mut Context<Self>) {
         if matches!(self.removals.get(&path), Some(Removal::Running)) {
             return;
@@ -167,13 +154,20 @@ impl Hub {
         let key = path.clone();
         let repo = self.projects[project].path.clone();
         let shown = crate::projects::short_home(&path);
+        let sessions: Vec<Agent> = self.sessions_inside(&path).into_iter().cloned().collect();
+        let sources = self.agent_sources.clone();
         self.background(
             cx,
             {
                 let repo = repo.clone();
-                move || ultira_git::remove_worktree(&repo, &path, delete_branch).map_err(|e| format!("{e:#}"))
+                move || {
+                    let result = ultira_git::remove_worktree(&repo, &path, delete_branch).map_err(|e| format!("{e:#}"));
+                    // Only once the folder is gone: a refused removal leaves the session its work.
+                    let ended: Vec<Result<(), String>> = if result.is_ok() { sessions.iter().map(|a| crate::sandbox::end_agent(&sources, a)).collect() } else { Vec::new() };
+                    (result, ended)
+                }
             },
-            move |this, result, cx| {
+            move |this, (result, ended), cx| {
                 match &result {
                     Ok(_) => this.removals.remove(&key),
                     Err(err) => this.removals.insert(key.clone(), Removal::Failed(format!("Not removed: {err}"))),
@@ -184,6 +178,11 @@ impl Hub {
                     (Ok(false), Some(branch)) => (ToastKind::Done, format!("Removed the worktree {shown}; kept the branch {branch}")),
                     (Ok(_), None) => (ToastKind::Done, format!("Removed the worktree {shown}")),
                     (Err(err), _) => (ToastKind::Failed, format!("Couldn't remove {shown}: {err}")),
+                };
+                let (kind, text) = match ended.iter().find_map(|r| r.as_ref().err()) {
+                    Some(err) => (ToastKind::Failed, format!("{text}; its Claude session is still open ({err})")),
+                    None if !ended.is_empty() => (kind, format!("{text}; ended the Claude session in it")),
+                    None => (kind, text),
                 };
                 this.toast(kind, text, None);
                 this.refresh_projects(vec![repo.clone()], cx);
@@ -207,7 +206,7 @@ impl Hub {
     pub(crate) fn removal_notes(&self, wt: &Worktree) -> Vec<Div> {
         let armed = self.confirm_remove.as_ref().is_some_and(|a| a.path == wt.path);
         let warning = self.agent_in_worktree(&wt.path).filter(|_| armed).map(|a| {
-            format!("{} {} here (“{}”); removing the worktree takes its folder away", a.tool.name(), agent_doing(a), a.title())
+            format!("{} {} here (“{}”); removing the worktree ends that session too", a.tool.name(), agent_doing(a), a.title())
         });
         let refused = match self.removals.get(&wt.path) {
             Some(Removal::Failed(err)) => Some(err.clone()),
@@ -269,127 +268,8 @@ impl Hub {
         )
     }
 
-    /// Home's cleanup hint: every finished worktree with why it counts as finished and what
-    /// goes with it, to remove or keep; and those skipped because an agent is in there.
-    pub(crate) fn render_cleanup_sheet(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.cleanup.open {
-            return None;
-        }
-        let cleanable = self.cleanable_worktrees();
-        let skipped = self.skipped_worktrees();
-        let close = |this: &mut Self, cx: &mut Context<Self>| {
-            this.cleanup.open = false;
-            this.confirm_remove = None;
-            cx.notify();
-        };
-        let rows = cleanable.iter().enumerate().map(|(n, &(project, wt))| {
-            let p = &self.projects[project];
-            let verdict = self.worktree_verdict(project, wt);
-            let (keep, remove) = (wt.path.clone(), wt.path.clone());
-            h_flex()
-                .flex_shrink_0()
-                .min_h(px(64.))
-                .px_5()
-                .py_2()
-                .gap_3()
-                .border_t_1()
-                .border_color(c(theme::BORDER_SUBTLE))
-                .child(crate::projects::project_tile(p, 32.))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(ui::truncated(format!("{} · {}", worktree_name(wt), p.name)).text_size(px(14.)).font_medium())
-                        .child(ui::truncated(crate::projects::short_home(&wt.path)).text_size(px(13.)).text_color(c(TEXT_FAINT)))
-                        .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(self.leftovers(project, wt)))
-                        .children(self.removal_notes(wt)),
-                )
-                .map(|el| match self.removal_controls("cleanup", n, project, wt, cx) {
-                    Some(controls) => el.child(controls),
-                    None => el
-                        .when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
-                        .child(
-                            ui::outline_button(("cleanup-keep", n), None, "Keep")
-                                .h(px(28.))
-                                .text_size(px(13.))
-                                .tooltip_text("Leave it; not suggested again until Ultira restarts")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cleanup.kept.insert(keep.clone());
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            ui::outline_button(("cleanup-remove", n), Some(IconName::Trash), "Remove")
-                                .h(px(28.))
-                                .text_size(px(13.))
-                                .tooltip_text("Asks once more, saying what goes with it")
-                                .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(project, remove.clone(), cx))),
-                        ),
-                })
-        });
-        let skipped_rows = skipped.iter().map(|&(project, wt, agent)| {
-            h_flex()
-                .flex_shrink_0()
-                .px_5()
-                .py_2()
-                .gap_2()
-                .text_size(px(13.))
-                .child(div().flex_shrink_0().text_color(c(TEXT_MUTED)).child(format!("{} · {}", worktree_name(wt), self.projects[project].name)))
-                .child(div().min_w_0().truncate().text_color(c(TEXT_FAINT)).child(format!("skipped: {} {} inside", agent.tool.name(), agent_doing(agent))))
-        });
-        let body = v_flex()
-            .id("cleanup-list")
-            .max_h(px(440.))
-            .overflow_y_scroll()
-            .when(cleanable.is_empty(), |el| el.child(div().px_5().py_4().child(ui::muted("Nothing left to clean up."))))
-            .children(rows)
-            .when(!skipped.is_empty(), |el| {
-                el.child(div().px_5().pt_4().pb_1().border_t_1().border_color(c(theme::BORDER_SUBTLE)).child(ui::th("Left alone: an agent is still in there"))).children(skipped_rows).child(div().h_2())
-            });
-        Some(
-            div()
-                .id("cleanup-backdrop")
-                .absolute()
-                .inset_0()
-                // The page underneath gets no hover or tooltips.
-                .occlude()
-                .bg(gpui_kit::black().opacity(0.7))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(move |this, _, _, cx| close(this, cx)))
-                .child(
-                    v_flex()
-                        .id("cleanup-sheet")
-                        .w(px(760.))
-                        .rounded(px(14.))
-                        .overflow_hidden()
-                        .bg(c(theme::CARD))
-                        .border_1()
-                        .border_color(c(theme::BORDER))
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            h_flex()
-                                .p_5()
-                                .gap_3()
-                                .child(ui::icon_tile(IconName::BrushCleaning, GREEN, 40.))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(div().text_size(px(18.)).font_bold().child("Finished worktrees"))
-                                        .child(ui::muted("Merged, remote branch deleted, folder deleted or untouched for 30 days, with nothing uncommitted.")),
-                                )
-                                .child(ui::icon_button("cleanup-close", IconName::X).tooltip_key("Close", "Esc").on_click(cx.listener(move |this, _, _, cx| close(this, cx)))),
-                        )
-                        .child(body),
-                )
-                .into_any_element(),
-        )
-    }
-
     /// What removing the worktree loses (nothing) and what becomes of its branch.
-    fn leftovers(&self, project: usize, wt: &Worktree) -> String {
+    pub(crate) fn leftovers(&self, project: usize, wt: &Worktree) -> String {
         let folder = if wt.missing { "Its folder is gone already" } else { "Nothing uncommitted" };
         let unpushed = |b: &str| self.projects[project].status.as_ref().is_some_and(|s| s.has_unpushed(b));
         match wt.branch.as_deref() {

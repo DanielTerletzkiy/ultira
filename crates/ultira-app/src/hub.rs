@@ -202,7 +202,7 @@ pub struct Hub {
     pub(crate) agents_page: crate::agents::AgentsPage,
     /// Worktree whose Remove button was clicked once (asks to confirm).
     pub(crate) confirm_remove: Option<crate::cleanup::Armed>,
-    pub(crate) cleanup: crate::cleanup::CleanupSheet,
+    pub(crate) cleanup: crate::cleanup::Cleanup,
     /// The question before a merge, deleting branches or a switch changes stand in the way of.
     pub(crate) confirm: Option<crate::confirm::Confirm>,
     pub(crate) confirm_focus: FocusHandle,

@@ -13,6 +13,7 @@ mod gitwatch;
 mod mcp;
 mod home;
 mod hub;
+mod insight;
 mod nav;
 mod notify;
 mod palette;
@@ -31,6 +32,7 @@ mod tickets;
 mod toast;
 mod ui;
 mod watch;
+mod worktrees;
 #[cfg(feature = "screenshot")]
 mod drive;
 #[cfg(feature = "screenshot")]

@@ -7199,6 +7199,7 @@ dependencies = [
 name = "ultira-agents"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dirs 6.0.0",
  "libc",
  "serde_json",
