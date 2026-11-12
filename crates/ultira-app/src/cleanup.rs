@@ -11,7 +11,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_agents::{Agent, State};
+use ultira_agents::{Agent, NotEnded, State};
 use ultira_forge::PrState;
 use ultira_git::Worktree;
 
@@ -165,7 +165,8 @@ impl Hub {
                 move || {
                     let result = ultira_git::remove_worktree(&repo, &path, delete_branch).map_err(|e| format!("{e:#}"));
                     // Only once the folder is gone: a refused removal leaves the session its work.
-                    let ended: Vec<Result<(), String>> = if result.is_ok() { sessions.iter().map(|a| crate::sandbox::end_agent(&sources, a)).collect() } else { Vec::new() };
+                    let ended: Vec<(String, Result<(), NotEnded>)> =
+                        if result.is_ok() { sessions.iter().map(|a| (a.session_id.clone(), crate::sandbox::end_agent(&sources, a))).collect() } else { Vec::new() };
                     (result, ended)
                 }
             },
@@ -181,9 +182,12 @@ impl Hub {
                     (Ok(_), None) => (ToastKind::Done, format!("Removed the worktree {shown}")),
                     (Err(err), _) => (ToastKind::Failed, format!("Couldn't remove {shown}: {err}")),
                 };
-                let (kind, text) = match ended.iter().find_map(|r| r.as_ref().err()) {
-                    Some(err) => (ToastKind::Failed, format!("{text}; its Claude session is still open ({err})")),
-                    None if !ended.is_empty() => (kind, format!("{text}; ended the Claude session in it")),
+                for (id, _) in ended.iter().filter(|(_, r)| r.as_ref().is_err_and(|e| e.over)) {
+                    this.forget_session(id);
+                }
+                let (kind, text) = match ended.iter().find_map(|(_, r)| r.as_ref().err().filter(|e| !e.over)) {
+                    Some(err) => (ToastKind::Failed, format!("{text}; its Claude session is still open ({})", err.why)),
+                    None if ended.iter().any(|(_, r)| r.is_ok()) => (kind, format!("{text}; ended the Claude session in it")),
                     None => (kind, text),
                 };
                 this.toast(kind, text, None);

@@ -218,6 +218,12 @@ Ending a session from Ultira (its worktree removed, or one left without a folder
 `agent-end`; for a session the sandbox started it really ends: the sleeping process stops and its
 session file goes, as Claude Code's own does when it quits.
 
+Ultira only counts a session file whose process still runs that session: started no later than
+the session's `startedAt`, and a `claude` (or node) command. The sandbox's stand-ins are plain
+`sleep`s started with the sandbox for sessions it registers as older, so Ultira takes the ones in
+`pids.json` and `agent-pids` as theirs; a session file naming any other process is a stale one, as
+a crashed session leaves behind once its pid runs something else.
+
 ## Timeline
 
 Relative to the mock's first start with the timeline on (`--time-scale` multiplies; earlier

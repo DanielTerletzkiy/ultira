@@ -185,7 +185,26 @@ pub trait Source: Send + Sync {
     /// Running sessions; never fails, a broken store just yields nothing.
     fn agents(&self) -> Vec<Agent>;
     /// Ends a running session's process, as closing its terminal would; its transcript stays.
-    fn end(&self, agent: &Agent) -> Result<(), String>;
+    fn end(&self, agent: &Agent) -> Result<(), NotEnded>;
+}
+
+/// Why a session wasn't ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotEnded {
+    pub why: String,
+    /// The session is over already: its process exited, or its number runs another program now
+    /// (it crashed and left its file). Nothing was signalled, and its entry can go.
+    pub over: bool,
+}
+
+impl NotEnded {
+    fn over(why: &str) -> Self {
+        NotEnded { why: why.into(), over: true }
+    }
+
+    pub fn refused(why: impl Into<String>) -> Self {
+        NotEnded { why: why.into(), over: false }
+    }
 }
 
 /// All agent tools installed on this machine.
@@ -232,9 +251,18 @@ impl Agents {
     }
 
     /// Ends a running session; refuses when its process isn't that session's any more.
-    pub fn end(&self, agent: &Agent) -> Result<(), String> {
-        self.sources.iter().find(|s| s.tool() == agent.tool).ok_or("its tool isn't watched")?.end(agent)
+    pub fn end(&self, agent: &Agent) -> Result<(), NotEnded> {
+        self.sources.iter().find(|s| s.tool() == agent.tool).ok_or_else(|| NotEnded::refused("its tool isn't watched"))?.end(agent)
     }
+}
+
+/// Whether the session's process still runs it: alive, and not a later program that got the
+/// number of one that ended (see [`runs_session`]).
+pub fn runs(agent: &Agent) -> bool {
+    agent.pid.is_some_and(|pid| match agent.started {
+        Some(at) => runs_session(pid, at),
+        None => alive(pid),
+    })
 }
 
 /// Whether a process is still running (unix: signal 0). Elsewhere assume it is.
@@ -253,13 +281,109 @@ pub fn alive(pid: u32) -> bool {
     }
 }
 
-/// When a process started, to the second (unix: from `ps`).
-pub(crate) fn started(pid: u32) -> Option<SystemTime> {
-    let out = std::process::Command::new("/bin/ps").args(["-o", "etime=", "-p", &pid.to_string()]).output().ok()?;
-    SystemTime::now().checked_sub(elapsed(String::from_utf8_lossy(&out.stdout).trim())?)
+/// How much later than the session it registered a session's process may seem to have started:
+/// the two clocks are read apart, and `ps` tells the start to the second.
+const STARTED_SLACK: Duration = Duration::from_secs(2);
+
+/// A running process as the system describes it.
+pub(crate) struct Process {
+    pub(crate) started: SystemTime,
+    /// Its command line, as `ps` shows it.
+    pub(crate) command: String,
+}
+
+/// The running process `pid`, if there is one. Its command line is only there for your own
+/// processes; another user's comes back empty.
+#[cfg(target_os = "macos")]
+pub(crate) fn process(pid: u32) -> Option<Process> {
+    let pid = i32::try_from(pid).ok()?;
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    // SAFETY: plain old data, all zeroes is a valid value.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: the kernel writes at most `size` bytes into `info`.
+    let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size as i32) };
+    if usize::try_from(read).ok() != Some(size) {
+        return None;
+    }
+    let started = SystemTime::UNIX_EPOCH + Duration::from_secs(info.pbi_start_tvsec) + Duration::from_micros(info.pbi_start_tvusec);
+    Some(Process { started, command: arguments(pid).unwrap_or_default() })
+}
+
+/// The process's arguments, as it was started with them (`KERN_PROCARGS2`: the argument count,
+/// the executable's path, then the arguments, each ending in a NUL).
+#[cfg(target_os = "macos")]
+fn arguments(pid: i32) -> Option<String> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: asks for the size only; nothing is written but `size`.
+    if unsafe { libc::sysctl(name.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; size];
+    // SAFETY: the kernel writes at most `size` bytes into `buffer` and says how many.
+    if unsafe { libc::sysctl(name.as_mut_ptr(), 3, buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    buffer.truncate(size);
+    let count = usize::try_from(i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?)).ok()?;
+    let arguments = buffer[4..].split(|b| *b == 0).filter(|p| !p.is_empty()).skip(1).take(count);
+    Some(arguments.map(String::from_utf8_lossy).collect::<Vec<_>>().join(" "))
+}
+
+/// The running process `pid`, if there is one (from `ps`, whose elapsed time doesn't depend on
+/// the language the system speaks).
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn process(pid: u32) -> Option<Process> {
+    let out = std::process::Command::new("ps").args(["-o", "etime=,command=", "-p", &pid.to_string()]).output().ok()?;
+    let line = String::from_utf8_lossy(&out.stdout);
+    let (etime, command) = line.trim().split_once(char::is_whitespace)?;
+    Some(Process { started: SystemTime::now().checked_sub(elapsed(etime)?)?, command: command.trim().to_string() })
+}
+
+/// Whether `pid` still runs the Claude Code session that registered itself at `registered` (its
+/// `startedAt`): a session that crashed leaves its file behind, and the system may give its
+/// number to any later process. Claude Code's own process started before its session did and
+/// runs `claude` (or node running it).
+pub(crate) fn runs_session(pid: u32, registered: SystemTime) -> bool {
+    process(pid).is_some_and(|p| sandbox_standin(pid, &p) || (p.started <= registered + STARTED_SLACK && claude_command(&p.command)))
+}
+
+/// `claude …` (also `…/claude/versions/2.1.3`, the desktop app's), or node running its script.
+fn claude_command(command: &str) -> bool {
+    let command = command.to_lowercase();
+    let program = command.split_whitespace().next().unwrap_or_default();
+    command.contains("claude") || program.rsplit('/').next() == Some("node")
+}
+
+/// In a sandbox (scripts/sandbox, `ULTIRA_SANDBOX`), a sleeping stand-in it started for one of
+/// its sessions: started with the sandbox, for a session it registered as older.
+#[cfg(feature = "sandbox")]
+fn sandbox_standin(pid: u32, process: &Process) -> bool {
+    process.command.split_whitespace().next().is_some_and(|program| program.ends_with("sleep")) && sandbox_started(pid)
+}
+
+#[cfg(not(feature = "sandbox"))]
+fn sandbox_standin(_: u32, _: &Process) -> bool {
+    false
+}
+
+/// Whether a sandbox started `pid` as a session: its own (`pids.json`) or one the app
+/// registered for "Start agent" (`agent-pids`).
+#[cfg(feature = "sandbox")]
+pub fn sandbox_started(pid: u32) -> bool {
+    let Some(dir) = std::env::var_os("ULTIRA_SANDBOX").map(PathBuf::from) else { return false };
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let world: serde_json::Value = serde_json::from_str(&read("pids.json")).unwrap_or_default();
+    world["agents"].as_object().is_some_and(|a| a.values().any(|v| v.as_u64() == Some(u64::from(pid)))) || read("agent-pids").split_whitespace().any(|l| l == pid.to_string())
+}
+
+#[cfg(not(feature = "sandbox"))]
+pub fn sandbox_started(_: u32) -> bool {
+    false
 }
 
 /// `ps`'s elapsed time: `[[dd-]hh:]mm:ss`.
+#[cfg(any(test, not(target_os = "macos")))]
 fn elapsed(etime: &str) -> Option<Duration> {
     let (days, clock) = match etime.split_once('-') {
         Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
@@ -274,8 +398,7 @@ fn elapsed(etime: &str) -> Option<Duration> {
 pub(crate) fn terminate(pid: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
-        let command = std::process::Command::new("/bin/ps").args(["-o", "command=", "-p", &pid.to_string()]).output().map_err(|e| e.to_string())?;
-        if String::from_utf8_lossy(&command.stdout).contains(".app/Contents/MacOS/") {
+        if process(pid).is_some_and(|p| p.command.contains(".app/Contents/MacOS/")) {
             return Err("it runs as part of an app: close it there".into());
         }
         let pid = i32::try_from(pid).map_err(|e| e.to_string())?;
@@ -385,7 +508,8 @@ mod tests {
         let secs = |etime| elapsed(etime).map(|d| d.as_secs());
         assert_eq!([secs("00:07"), secs("05:07"), secs("01:02:03"), secs("2-01:02:03")], [Some(7), Some(307), Some(3723), Some(2 * 86_400 + 3723)]);
         assert_eq!([secs(""), secs("1-"), secs("x:01")], [None, None, None]);
-        let me = started(std::process::id()).unwrap();
-        assert!(me <= SystemTime::now());
+        let me = process(std::process::id()).unwrap();
+        assert!(me.started <= SystemTime::now() && me.started + Duration::from_secs(600) > SystemTime::now(), "started by this test run");
+        assert!(me.command.contains("ultira_agents"), "{}", me.command);
     }
 }

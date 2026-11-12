@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::*;
-use ultira_agents::{Agent, Focused, Start, Started, Target, Terminal};
+use ultira_agents::{Agent, Focused, NotEnded, Start, Started, Target, Terminal};
 
 fn dir() -> Option<PathBuf> {
     std::env::var_os("ULTIRA_SANDBOX").filter(|_| cfg!(feature = "screenshot")).map(PathBuf::from)
@@ -76,18 +76,13 @@ pub(crate) fn focus_agent(agent: &Agent) -> Result<Focused, String> {
 
 /// Ends an agent's session (its process). In a sandbox only a stand-in the sandbox started can
 /// end: its sleeping process stops, and its session file goes as Claude Code's own would.
-pub(crate) fn end_agent(sources: &ultira_agents::Agents, agent: &Agent) -> Result<(), String> {
+pub(crate) fn end_agent(sources: &ultira_agents::Agents, agent: &Agent) -> Result<(), NotEnded> {
     let pid = agent.pid.map_or("ended".to_string(), |p| format!("pid {p}"));
     if !intercept("agent-end", &format!("{} ({pid}) in {}", agent.title(), agent.cwd.display())) {
         return sources.end(agent);
     }
     let Some(dir) = dir() else { return Ok(()) };
-    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-    let world: serde_json::Value = serde_json::from_str(&read("pids.json")).unwrap_or_default();
-    let ours = |p: u32| {
-        world["agents"].as_object().is_some_and(|a| a.values().any(|v| v.as_u64() == Some(u64::from(p)))) || read("agent-pids").split_whitespace().any(|l| l == p.to_string())
-    };
-    let pid = agent.pid.filter(|p| ours(*p)).ok_or("not a session this sandbox started")?;
+    let pid = agent.pid.filter(|p| ultira_agents::sandbox_started(*p)).ok_or_else(|| NotEnded::refused("not a session this sandbox started"))?;
     sources.end(agent)?;
     if let Some(sessions) = dirs::home_dir().map(|h| h.join(".claude/sessions")).filter(|s| s.starts_with(&dir)) {
         let _ = std::fs::remove_file(sessions.join(format!("{pid}.json")));

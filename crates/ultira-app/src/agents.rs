@@ -2,7 +2,7 @@
 //! which need you, which stalled. Discovery lives in `ultira-agents`; this module keeps the
 //! list fresh (file watching + a slow timer for the stalled rule) and renders it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -212,6 +212,7 @@ impl Hub {
         let stalled = Duration::from_secs(u64::from(self.config.agents.stalled_minutes.max(1)) * 60);
         let ended: Vec<Agent> = self.agents.iter().filter(|a| a.state == State::Done).cloned().collect();
         let left: Vec<Agent> = self.agent_tracking.left_behind.clone();
+        let shown: Vec<Agent> = self.agents.iter().filter(|a| a.state != State::Done).cloned().collect();
         self.background(
             cx,
             move || {
@@ -228,16 +229,19 @@ impl Hub {
                 // A session whose folder went away (its worktree was removed) has nothing left
                 // to work in, even while it stays open.
                 let (live, gone): (Vec<Agent>, Vec<Agent>) = sources.list(stalled).into_iter().partition(|a| a.cwd.exists());
-                (live, gone, reread(ended), reread(left))
+                // Sessions shown as running whose processes still run them: one that exited may
+                // have left its number to another program.
+                let running: HashSet<String> = shown.iter().filter(|a| ultira_agents::runs(a)).map(|a| a.session_id.clone()).collect();
+                (live, gone, reread(ended), reread(left), running)
             },
-            |this, (live, gone, ended, left), cx| {
+            |this, (live, gone, ended, left, running), cx| {
                 this.agent_tracking.refreshing = false;
                 // Dismissed meanwhile: kept as they were until the next read.
                 let kept = std::mem::take(&mut this.agent_tracking.left_behind);
                 this.agent_tracking.left_behind =
                     kept.into_iter().map(|a| left.iter().find(|l| l.session_id == a.session_id).cloned().unwrap_or(a)).filter(left_work).collect();
                 this.agent_tracking.orphans = gone.clone();
-                let agents = this.merge_agents(live, gone, ended);
+                let agents = this.merge_agents(live, gone, ended, &running);
                 this.notify_agent_changes(&agents, cx);
                 if this.agents != agents {
                     this.agents = agents;
@@ -255,10 +259,11 @@ impl Hub {
     }
 
     /// Live sessions, then sessions that ended within a day (newest first). A session that
-    /// vanished since the last refresh, or lost its folder (`gone`), becomes Done.
-    fn merge_agents(&self, live: Vec<Agent>, gone: Vec<Agent>, ended: Vec<Agent>) -> Vec<Agent> {
+    /// vanished since the last refresh, or lost its folder (`gone`), becomes Done unless its
+    /// process still runs it (`running`, by id).
+    fn merge_agents(&self, live: Vec<Agent>, gone: Vec<Agent>, ended: Vec<Agent>, running: &HashSet<String>) -> Vec<Agent> {
         let now = SystemTime::now();
-        let gone_ids: std::collections::HashSet<String> = gone.iter().map(|a| a.session_id.clone()).collect();
+        let gone_ids: HashSet<String> = gone.iter().map(|a| a.session_id.clone()).collect();
         let gone = gone.into_iter().map(|mut a| {
             a.state = State::Done;
             a.status = FOLDER_GONE.into();
@@ -275,7 +280,7 @@ impl Hub {
                 continue;
             }
             // Only when the process is really gone: a session file read mid-rewrite can drop out once.
-            if prev.pid.is_some_and(ultira_agents::alive) {
+            if running.contains(&prev.session_id) {
                 continue;
             }
             let mut done = prev.clone();
@@ -290,11 +295,11 @@ impl Hub {
             .agents
             .iter()
             .filter(|a| a.state != State::Done && !live.iter().any(|l| l.session_id == a.session_id) && !gone_ids.contains(&a.session_id))
-            .filter(|a| !live_pid(a.pid) && a.pid.is_some_and(ultira_agents::alive))
+            .filter(|a| !live_pid(a.pid) && running.contains(&a.session_id))
             .cloned()
             .collect();
         let live: Vec<Agent> = live.into_iter().chain(missing).collect();
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         ended.retain(|a| {
             !live.iter().any(|l| l.session_id == a.session_id)
                 && !self.dismissed(a)

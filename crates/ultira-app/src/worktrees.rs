@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_agents::{Agent, State};
+use ultira_agents::{Agent, NotEnded, State};
 use ultira_git::Worktree;
 
 use crate::cleanup::{Removal, agent_doing, busy_refusal, worktree_name};
@@ -40,7 +40,12 @@ struct Tally {
     branches: usize,
     ended: usize,
     failed: Vec<String>,
+    /// Sessions that turned out to be over already: nothing was ended, nothing failed.
+    over: Vec<String>,
 }
+
+/// A session's title and id, and how ending it went.
+type Ending = (String, String, Result<(), NotEnded>);
 
 impl Hub {
     /// The Agents page, showing every worktree.
@@ -70,6 +75,31 @@ impl Hub {
     /// Sessions still running whose folder is gone, as of the last refresh.
     pub(crate) fn orphans(&self) -> Vec<&Agent> {
         self.agent_tracking.orphans.iter().filter(|a| a.pid.is_some_and(ultira_agents::alive)).collect()
+    }
+
+    /// A session whose process turned out to be over (it exited, or its number runs another
+    /// program now): off the lists right away, with nothing to end.
+    pub(crate) fn forget_session(&mut self, id: &str) {
+        self.agent_tracking.orphans.retain(|a| a.session_id != id);
+        if let Some(agent) = self.agents.iter_mut().find(|a| a.session_id == id) {
+            agent.state = State::Done;
+            agent.status = "ended".into();
+            agent.pid = None;
+        }
+    }
+
+    /// Notes how ending sessions went, and forgets those that were over already.
+    fn take_endings(&mut self, endings: Vec<Ending>, tally: &mut Tally) {
+        for (title, id, result) in endings {
+            match result {
+                Ok(()) => tally.ended += 1,
+                Err(e) if e.over => {
+                    self.forget_session(&id);
+                    tally.over.push(format!("“{title}” had ended already ({})", e.why));
+                }
+                Err(e) => tally.failed.push(format!("“{title}” not ended: {}", e.why)),
+            }
+        }
     }
 
     /// One project's worktrees the cleanup takes: finished, nobody at work inside, not kept.
@@ -165,8 +195,7 @@ impl Hub {
             move || {
                 let removed = ultira_git::remove_worktree(&job.repo, &job.path, job.delete_branch).map_err(|e| format!("{e:#}"));
                 // Only once its folder is gone: a worktree that stays keeps its session.
-                let ended: Vec<(String, Result<(), String>)> =
-                    if removed.is_ok() { job.agents.iter().map(|a| (a.title(), crate::sandbox::end_agent(&sources, a))).collect() } else { Vec::new() };
+                let ended: Vec<Ending> = if removed.is_ok() { job.agents.iter().map(|a| (a.title(), a.session_id.clone(), crate::sandbox::end_agent(&sources, a))).collect() } else { Vec::new() };
                 (job, removed, ended)
             },
             move |this, (job, removed, ended), cx| {
@@ -181,7 +210,7 @@ impl Hub {
                         tally.failed.push(format!("{}: {err}", job.name));
                     }
                 }
-                tally.count_ended(ended);
+                this.take_endings(ended, &mut tally);
                 this.refresh_projects(vec![job.repo], cx);
                 this.run_cleanup(jobs, orphans, tally, cx);
             },
@@ -193,10 +222,10 @@ impl Hub {
         let sources = self.agent_sources.clone();
         self.background(
             cx,
-            move || agents.iter().map(|a| (a.title(), crate::sandbox::end_agent(&sources, a))).collect::<Vec<_>>(),
+            move || agents.iter().map(|a| (a.title(), a.session_id.clone(), crate::sandbox::end_agent(&sources, a))).collect::<Vec<Ending>>(),
             move |this, results, cx| {
                 let mut tally = tally;
-                tally.count_ended(results);
+                this.take_endings(results, &mut tally);
                 let mut done = Vec::new();
                 if tally.removed > 0 {
                     done.push(format!("removed {}", ui::count(tally.removed, "worktree")));
@@ -213,6 +242,7 @@ impl Hub {
                     (true, false) => (ToastKind::Failed, format!("Nothing cleaned up. {}", tally.failed.join("; "))),
                     (false, false) => (ToastKind::Failed, format!("{done}. Left: {}", tally.failed.join("; "))),
                 };
+                let text = [text, tally.over.join("; ")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(". ");
                 this.toast(kind, text, None);
                 this.refresh_agents(cx);
             },
@@ -481,18 +511,6 @@ impl Hub {
                 )
                 .into_any_element(),
         )
-    }
-}
-
-impl Tally {
-    /// Sessions ended, by title: counted, or what stopped them noted.
-    fn count_ended(&mut self, results: Vec<(String, Result<(), String>)>) {
-        for (title, result) in results {
-            match result {
-                Ok(()) => self.ended += 1,
-                Err(err) => self.failed.push(format!("“{title}” not ended: {err}")),
-            }
-        }
     }
 }
 
