@@ -4,7 +4,9 @@
 //! `{"cmd":"click","x":..,"y":..,"button":"left|right","count":1|2,"mods":"cmd-shift"}`,
 //! `move`, `scroll` (`dy` > 0 scrolls the content down), `key` (`"combo":"cmd-k"`; punctuation
 //! as is or by name, `cmd-,` = `cmd-comma`),
-//! `type` (`"text"`), `wait` (`"ms"`), `shot` (`"path"`), `size`, `quit`.
+//! `type` (`"text"`), `wait` (`"ms"`), `shot` (`"path"`), `size`, `quit`, and `notification`
+//! (`"tag"`, `"action"`: a click on a logged notification, on one of its actions or, without
+//! one, on its body).
 //! Coordinates are window points; shots are saved at one pixel per point. Every frame is drawn on
 //! demand, so it works while the window is covered or the display sleeps.
 
@@ -44,11 +46,11 @@ pub(crate) fn start(window: &mut Window, cx: &mut Context<Hub>) {
             std::thread::spawn(move || serve(stream, tx));
         }
     });
-    cx.spawn_in(window, async move |_, cx| {
+    cx.spawn_in(window, async move |hub, cx| {
         loop {
             cx.background_executor().timer(Duration::from_millis(10)).await;
             while let Ok(call) = rx.try_recv() {
-                let answer = run(&call.request, cx).await.unwrap_or_else(|err| json!({ "ok": false, "error": err }));
+                let answer = run(&call.request, &hub, cx).await.unwrap_or_else(|err| json!({ "ok": false, "error": err }));
                 let _ = call.reply.send(answer);
             }
         }
@@ -169,7 +171,7 @@ fn char_stroke(c: char) -> Keystroke {
     }
 }
 
-async fn run(request: &Value, cx: &mut AsyncWindowContext) -> Result<Value, String> {
+async fn run(request: &Value, hub: &WeakEntity<Hub>, cx: &mut AsyncWindowContext) -> Result<Value, String> {
     let mods = modifiers(request["mods"].as_str().unwrap_or_default());
     match request["cmd"].as_str().unwrap_or_default() {
         "size" => cx
@@ -254,11 +256,17 @@ async fn run(request: &Value, cx: &mut AsyncWindowContext) -> Result<Value, Stri
             .map_err(|e| e.to_string())?;
             settle(cx).await
         }
+        "notification" => {
+            let tag = request["tag"].as_str().ok_or("missing \"tag\"")?.to_string();
+            let response = SystemNotificationResponse { tag: tag.into(), action_id: request["action"].as_str().map(|a| a.to_string().into()) };
+            hub.update(cx, |hub, cx| hub.on_notification(response, cx)).map_err(|e| e.to_string())?;
+            settle(cx).await
+        }
         "quit" => {
             cx.update(|_, cx| cx.quit()).map_err(|e| e.to_string())?;
             Ok(ok())
         }
-        other => Err(format!("unknown command {other:?} (click, move, scroll, key, type, wait, shot, size, quit)")),
+        other => Err(format!("unknown command {other:?} (click, move, scroll, key, type, wait, shot, size, quit, notification)")),
     }
 }
 

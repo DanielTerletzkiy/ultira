@@ -62,6 +62,7 @@ worktree; `SBX_ROOT` overrides). Names: `a-z0-9_-`, up to 32 characters, not `bi
 | `sbx ctl NAME ratelimit on\|off\|auto` | Bitbucket answers 429 to everything (`on`), never (`off`), or as the timeline says (`auto`). |
 | `sbx ctl NAME jira 401\|403\|429\|503\|slow\|off` | Jira answers every request like a revoked token (401), a captcha lock (403), a rate limit (429, `Retry-After: 120`) or an outage (503), or answers it 2 s late (`slow`), until `off`. |
 | `sbx ctl NAME ask AGENT [COMMAND…]` | A running session (world agent id like `a-pay311`, or a session id) shows a permission prompt to run COMMAND (default `npm test`), running the PermissionRequest hooks like Claude Code. |
+| `sbx ctl NAME notification ACTION\|click [TAG]` | Chooses ACTION (`allow`, `deny`, `reply`, `open`, `jira`, `ticket`…) on the latest logged notification that offers it, or clicks its body (`click`), as macOS hands it to the app; TAG picks the notification tagged so instead. Goes to the app's drive socket. |
 | `sbx env NAME` / `sbx path NAME` | The app's environment as `export` lines (to run it under a debugger), the sandbox folder. |
 
 Drive commands print the app's JSON reply; errors exit non-zero with a message (1: usage, 2: the
@@ -87,7 +88,8 @@ app/socket). The whole command may also be quoted as one argument: `sbx drive NA
 | also | `USER`, `LOGNAME`, `SHELL=/bin/zsh`, `LANG`/`LC_ALL=en_US.UTF-8`, `TMPDIR=SBX/tmp/`, `TERM`, `GIT_CONFIG_NOSYSTEM=1`, `RUST_BACKTRACE=1` (`RUST_LOG` passes through) |
 
 `actions.log` lines are `<rfc3339>\t<kind>\t<detail>`. The app writes kinds like `browser`,
-`notification`, `ide`, `agent`, `agent-end` (a session ended), `clipboard`, `terminal-focus` (a
+`notification` (`title — body · tag TAG · actions ID “Label”, …`), `notification-dismiss` (TAG: taken
+back, nothing can be done from it any more), `ide`, `agent`, `agent-end` (a session ended), `clipboard`, `terminal-focus` (a
 terminal agent's tab brought to the front), `terminal` (a terminal window opened in a folder),
 `finder` (Reveal in Finder), `terminal-input` (what Ultira would type into an agent's tab:
 `iTerm2 (ttys123) · session <id> · types “…”, then Return` or `· presses Esc`), `agent-stop` (a
@@ -331,7 +333,9 @@ using it (`sbx start` warns when it is more than 6 hours old).
 
 ## Notes and limits
 
-- Notifications never show on screen: read them with `sbx log NAME` (kind `notification`).
+- Notifications never show on screen: read them with `sbx log NAME` (kind `notification`), and
+  choose one of their actions with `sbx ctl NAME notification ACTION` (an agent's permission
+  request offers `allow` and `deny`, its turn `reply`, or `open` for a Claude app session).
 - The mock remembers everything in `SBX/state.json`; `sbx stop` + `sbx start` resumes (fired
   events stay fired, the stalled agent stays gone). `sbx new --force` starts over.
 - Ticket edits other than status and comments (assignee, fields), Bitbucket Data Center and Jira's

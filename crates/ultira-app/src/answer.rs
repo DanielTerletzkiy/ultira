@@ -4,9 +4,9 @@
 //! to interrupt it, or ending the session. [`Hub::answer_agent`] is the one way in, for the
 //! buttons on an agent's row and for notification actions alike. Where Ultira can't answer (the
 //! Claude app, a terminal that takes no typing, a prompt that never reached it) the row says so
-//! and offers the way there instead.
+//! and offers the way there instead, and so does its notification.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -21,6 +21,7 @@ use crate::confirm::Confirm;
 use crate::hook_setup::HookSetup;
 use crate::hub::{Hub, View};
 use crate::mcp::Reply;
+use crate::notify::{Link, action};
 use crate::settings::SettingsSection;
 use crate::theme::{AMBER, BORDER, RED, SURFACE, TEXT, TEXT_MUTED, c};
 use crate::toast::ToastKind;
@@ -33,6 +34,11 @@ const DENIED: &str = "The user denied this request in Ultira.";
 /// The nudge's first words, yours to change before it goes.
 const NUDGE_WORKING: &str = "Are you stuck? Say what you're waiting for.";
 const NUDGE_IDLE: &str = "You left uncommitted changes here: commit them, or tell me what's left to do.";
+/// The actions on an agent's notification (see [`Hub::agent_note`]).
+const ALLOW: &str = "allow";
+const DENY: &str = "deny";
+const REPLY: &str = "reply";
+const OPEN: &str = "open";
 
 /// An answer to an agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +68,10 @@ pub(crate) struct Ask {
 }
 
 impl Ask {
+    fn link(&self) -> Link {
+        Link::Ask { session: self.session_id.clone(), ask: self.id }
+    }
+
     /// What it asks to do ("run npm test"), in plain text: toasts and notifications show `code`
     /// marks as they are.
     pub(crate) fn step(&self) -> String {
@@ -100,6 +110,9 @@ pub(crate) struct Answering {
     /// Gives the page focus back once the text box is gone (sent, cancelled, its request
     /// answered elsewhere): its field had it, and with nothing focused no shortcut works.
     refocus: Option<Subscription>,
+    /// The session whose reply box a notification's Reply… asked for, opened at the next render:
+    /// focusing its field needs the window.
+    reply_asked: Option<String>,
 }
 
 impl Answering {
@@ -116,8 +129,8 @@ impl Hub {
             return;
         };
         match answer {
-            Answer::Allow(id) => self.decide(&agent, id, Verdict::Allow),
-            Answer::Deny(id, note) => self.decide(&agent, id, Verdict::Deny(note.unwrap_or_else(|| DENIED.into()))),
+            Answer::Allow(id) => self.decide(&agent, id, Verdict::Allow, cx),
+            Answer::Deny(id, note) => self.decide(&agent, id, Verdict::Deny(note.unwrap_or_else(|| DENIED.into())), cx),
             Answer::Reply(text) => self.type_into(agent, Keys::Reply(text), cx),
             Answer::Interrupt => self.type_into(agent, Keys::Interrupt, cx),
             Answer::Stop => self.stop_session(agent, cx),
@@ -144,6 +157,14 @@ impl Hub {
         self.answering.last_id += 1;
         let key = ultira_agents::call_key(tool, &input);
         self.answering.asks.push(Ask { id: self.answering.last_id, session_id: session_id.into(), tool: tool.into(), input, key, at: Instant::now(), reply });
+        // Its session shows the prompt already and notified without it: now it can be answered
+        // from the notification.
+        let shown = self.agents.iter().find(|a| a.session_id == session_id && a.state == State::NeedsInput).filter(|a| self.notifies_about(a));
+        if let (Some(agent), Some(ask)) = (shown, self.answering.asks.last()) {
+            let note = ask_note(agent, ask, self.agent_place(agent));
+            crate::sandbox::dismiss_notification(cx, &Link::Agent(session_id.into()).tag());
+            crate::sandbox::notify(cx, note);
+        }
         // A session Ultira doesn't list may be new, or no interactive one at all (`claude -p`
         // waits for its hooks): that one gets its answer, none, right away.
         if !self.agents.iter().any(|a| a.session_id == session_id) {
@@ -166,21 +187,26 @@ impl Hub {
 
     /// Lets go of requests answered in the session or gone with it: their hook ends without an
     /// answer, the prompt has had one.
-    pub(crate) fn release_answered_asks(&mut self) {
+    pub(crate) fn release_answered_asks(&mut self, cx: &mut App) {
         let agents = &self.agents;
-        self.answering.asks.retain(|ask| still_open(ask, agents.iter().find(|a| a.session_id == ask.session_id)));
+        let (open, released): (Vec<Ask>, Vec<Ask>) = std::mem::take(&mut self.answering.asks).into_iter().partition(|ask| still_open(ask, agents.iter().find(|a| a.session_id == ask.session_id)));
+        self.answering.asks = open;
+        for ask in released {
+            crate::sandbox::dismiss_notification(cx, &ask.link().tag());
+        }
         let closed = |id: &u64| !self.answering.asks.iter().any(|a| a.id == *id);
         if self.answering.composer.as_ref().is_some_and(|c| matches!(c.purpose, Purpose::DenyNote(id) if closed(&id))) {
             self.answering.composer = None;
         }
     }
 
-    fn decide(&mut self, agent: &Agent, id: u64, verdict: Verdict) {
+    fn decide(&mut self, agent: &Agent, id: u64, verdict: Verdict, cx: &mut App) {
         let Some(at) = self.answering.asks.iter().position(|a| a.id == id && a.session_id == agent.session_id) else {
             self.toast(ToastKind::Info, "That prompt was answered meanwhile, in its session", None);
             return;
         };
         let ask = self.answering.asks.remove(at);
+        crate::sandbox::dismiss_notification(cx, &ask.link().tag());
         if self.answering.composer.as_ref().is_some_and(|c| c.purpose == Purpose::DenyNote(id)) {
             self.answering.composer = None;
         }
@@ -250,6 +276,66 @@ impl Hub {
             }
             this.refresh_agents(cx);
         });
+    }
+
+    /// An agent's notification, with what can be done from it: Allow once and Deny on a permission
+    /// request Ultira holds, Reply… when it's your turn, or Open where Ultira can't type into the
+    /// session.
+    pub(crate) fn agent_note(&self, agent: &Agent, title: String) -> SystemNotification {
+        let place = self.agent_place(agent);
+        if let Some(ask) = self.current_ask(&agent.session_id).filter(|_| agent.state == State::NeedsInput) {
+            return ask_note(agent, ask, place);
+        }
+        // Plain text: a notification shows `code` marks as they are.
+        let said = agent.ask().map(|ask| ui::inline_code(&ask).0).or_else(|| agent.stalled_why(SystemTime::now()));
+        let actions = match agent.state {
+            State::YourTurn if agent.surface == Surface::Cli => vec![action(REPLY, "Reply…")],
+            State::YourTurn => vec![action(OPEN, "Open")],
+            _ => Vec::new(),
+        };
+        let body = [Some(agent.title()), said, Some(place)].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        SystemNotification { tag: Link::Agent(agent.session_id.clone()).tag().into(), title: title.into(), body: body.into(), actions }
+    }
+
+    /// An action on an agent's notification. Allow once and Deny answer the request it showed,
+    /// that one only, as its row's buttons do; Reply… opens the reply box on its row in Ultira.
+    /// What can't be done from the notification any more shows in Ultira, with why.
+    pub(crate) fn answer_from_notification(&mut self, link: Link, action: &str, cx: &mut Context<Self>) {
+        match (link, action) {
+            (Link::Ask { session, ask }, ALLOW | DENY) => {
+                let held = self.answering.asks.iter().any(|a| a.id == ask && a.session_id == session) && self.agents.iter().any(|a| a.session_id == session && a.state != State::Done);
+                let answer = if action == ALLOW { Answer::Allow(ask) } else { Answer::Deny(ask, None) };
+                self.answer_agent(&session, answer, cx);
+                if !held {
+                    cx.activate(true);
+                    self.follow(Link::Ask { session, ask }, cx);
+                }
+            }
+            (Link::Agent(id), REPLY) => {
+                cx.activate(true);
+                match self.agents.iter().find(|a| a.session_id == id && a.state != State::Done).cloned() {
+                    Some(agent) => {
+                        self.show_agent(&agent, cx);
+                        self.answering.reply_asked = Some(id);
+                    }
+                    None => self.toast(ToastKind::Failed, "That session has ended", None),
+                }
+            }
+            (link, _) => {
+                cx.activate(true);
+                self.follow(link, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the reply box a notification asked for (see [`Answering::reply_asked`]); after the
+    /// page took focus, so the box keeps it.
+    pub(crate) fn open_asked_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.answering.reply_asked.take() else { return };
+        if let Some(agent) = self.agents.iter().find(|a| a.session_id == id).cloned() {
+            self.open_answer_box(&agent, Purpose::Reply, window, cx);
+        }
     }
 
     /// Asks before ending a session: which one, where, and how to come back.
@@ -535,6 +621,23 @@ impl Hub {
     }
 }
 
+/// A notification's title for a permission request.
+pub(crate) fn permission_title(agent: &Agent) -> String {
+    format!("{} asks for your permission", agent.tool.name())
+}
+
+/// A permission request's notification: exactly what it would run, change or open, as its row
+/// shows it, since Allow once lets that go ahead.
+fn ask_note(agent: &Agent, ask: &Ask, place: String) -> SystemNotification {
+    let (about, detail) = request_lines(&ask.tool, &ask.input);
+    SystemNotification {
+        tag: ask.link().tag().into(),
+        title: permission_title(agent).into(),
+        body: [agent.title(), about, detail, place].join("\n").into(),
+        actions: vec![action(ALLOW, "Allow once"), action(DENY, "Deny")],
+    }
+}
+
 /// Whether the prompt behind `ask` is still up: its session waits on a permission and the call is
 /// still without a result (when the transcript shows calls at all). A fresh request may not show
 /// in the session's files yet; one older than the hook's timeout has no hook left to answer.
@@ -600,7 +703,8 @@ mod tests {
     use serde_json::Value;
     use ultira_agents::{Agent, State, Surface};
 
-    use super::{Ask, clip_lines, one_line, request_lines, still_open};
+    use super::{ALLOW, Ask, DENY, ask_note, clip_lines, one_line, request_lines, still_open};
+    use crate::notify::Link;
 
     fn agent(state: State, status: &str, open: Vec<u64>) -> Agent {
         Agent {
@@ -655,5 +759,18 @@ mod tests {
         assert_eq!(clip_lines("a\nb\nc", 2, 100), "a\nb…");
         assert_eq!(clip_lines("abcdef", 4, 3), "abc…");
         assert_eq!(one_line("  yes,\n go   ahead "), "yes, go ahead");
+    }
+
+    #[test]
+    fn a_request_is_answered_from_its_own_notification() {
+        let mut request = ask(7, Duration::ZERO);
+        request.input = serde_json::json!({ "command": "rm -rf build", "description": "Clean the build" });
+        let note = ask_note(&agent(State::NeedsInput, "waiting", vec![7]), &request, "web-shop".into());
+        // That request only, by its id: a newer one in the same session is another notification.
+        assert_eq!(Link::parse(&note.tag), Some(Link::Ask { session: "s1".into(), ask: 1 }));
+        let actions: Vec<&str> = note.actions.iter().map(|a| a.id.as_ref()).collect();
+        assert_eq!(actions, [ALLOW, DENY]);
+        // Exactly what Allow once lets it run.
+        assert!(note.body.contains("rm -rf build"), "{}", note.body);
     }
 }

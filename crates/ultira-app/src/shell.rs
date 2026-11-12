@@ -548,6 +548,7 @@ impl Render for Hub {
         self.record_page();
         self.refocus_on_page_change(window, cx);
         self.settle_composer(window, cx);
+        self.open_asked_reply(window, cx);
         self.time_toasts(cx);
         let page = match self.view {
             View::Home => self.render_home_page(cx),

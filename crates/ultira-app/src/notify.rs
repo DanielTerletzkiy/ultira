@@ -1,7 +1,8 @@
 //! Native notifications for what changed since the last check: new assignments, review requests,
 //! approvals, requested changes, builds, merges and comments. Every notification deep-links:
 //! clicking a ticket opens it in Ultira, PR notifications open the PR (or its ticket). A PR leaving
-//! your review queue is only logged, unless you have to know now ([`announced`]).
+//! your review queue is only logged, unless you have to know now ([`announced`]). An agent that
+//! asks or waits for you is answered from its notification (see `answer`).
 //!
 //! macOS only delivers notifications to apps launched from a bundle (`scripts/bundle-macos.sh`);
 //! under `cargo run` GPUI turns them into no-ops.
@@ -94,6 +95,8 @@ pub(crate) enum Link {
     Ticket(String),
     /// An AI agent session, by session id.
     Agent(String),
+    /// A permission request of an agent session (see [`crate::answer::Ask`]).
+    Ask { session: String, ask: u64 },
     Pr { url: String, ticket: Option<String> },
 }
 
@@ -102,6 +105,7 @@ impl Link {
         match self {
             Link::Ticket(key) => format!("ticket|{key}"),
             Link::Agent(id) => format!("agent|{id}"),
+            Link::Ask { session, ask } => format!("ask|{session}|{ask}"),
             Link::Pr { url, ticket } => format!("pr|{}|{url}", ticket.clone().unwrap_or_default()),
         }
     }
@@ -111,13 +115,14 @@ impl Link {
         match (parts.next()?, parts.next()?, parts.next()) {
             ("ticket", key, None) => Some(Link::Ticket(key.to_string())),
             ("agent", id, None) => Some(Link::Agent(id.to_string())),
+            ("ask", session, Some(ask)) => Some(Link::Ask { session: session.to_string(), ask: ask.parse().ok()? }),
             ("pr", ticket, Some(url)) => Some(Link::Pr { url: url.to_string(), ticket: (!ticket.is_empty()).then(|| ticket.to_string()) }),
             _ => None,
         }
     }
 }
 
-fn action(id: &str, label: &str) -> SystemNotificationAction {
+pub(crate) fn action(id: &str, label: &str) -> SystemNotificationAction {
     SystemNotificationAction { id: id.into(), label: label.into() }
 }
 
@@ -463,9 +468,10 @@ impl Hub {
     }
 
     /// Deep links: tickets and the PRs Ultira knows open in Ultira (a PR's ticket on request),
-    /// other PRs in the browser.
-    fn on_notification(&mut self, response: SystemNotificationResponse, cx: &mut Context<Self>) {
+    /// other PRs in the browser. An agent's notification answers it (see `answer`).
+    pub(crate) fn on_notification(&mut self, response: SystemNotificationResponse, cx: &mut Context<Self>) {
         match (Link::parse(&response.tag), response.action_id.as_deref()) {
+            (Some(link @ (Link::Ask { .. } | Link::Agent(_))), Some(action)) => self.answer_from_notification(link, action, cx),
             (Some(Link::Ticket(key)), Some("jira")) => {
                 if let Some(jira) = &self.jira {
                     crate::sandbox::open_url(cx, &jira.issue_url(&key));
@@ -499,6 +505,11 @@ impl Hub {
             }
             Link::Agent(id) => match self.agents.iter().find(|a| a.session_id == id).cloned() {
                 Some(agent) => self.open_agent(&agent, cx),
+                None => self.set_view(View::Home, cx),
+            },
+            // Where it can be answered: its row, with the request and its buttons.
+            Link::Ask { session, .. } => match self.agents.iter().find(|a| a.session_id == session).cloned() {
+                Some(agent) => self.show_agent(&agent, cx),
                 None => self.set_view(View::Home, cx),
             },
         }
@@ -577,9 +588,11 @@ mod tests {
             Link::Pr { url: "https://bitbucket.org/ws/r/pull-requests/7".into(), ticket: Some("ABC-1".into()) },
             Link::Pr { url: "https://github.com/o/r/pull/3".into(), ticket: None },
             Link::Agent("f0dd25de-5a36".into()),
+            Link::Ask { session: "f0dd25de-5a36".into(), ask: 7 },
         ] {
             assert_eq!(Link::parse(&link.tag()), Some(link));
         }
         assert_eq!(Link::parse("summary"), None);
+        assert_eq!(Link::parse("ask|f0dd25de-5a36|seven"), None);
     }
 }

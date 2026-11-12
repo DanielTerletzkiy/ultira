@@ -33,9 +33,20 @@ pub(crate) fn open_url(cx: &mut App, url: &str) {
     }
 }
 
+/// Shows a notification; in a sandbox, records it with its tag and actions, which
+/// `sbx ctl NAME notification` picks (see [`crate::drive`]).
 pub(crate) fn notify(cx: &mut App, note: SystemNotification) {
-    if !intercept("notification", &format!("{} — {}", note.title, note.body)) {
+    let actions = note.actions.iter().map(|a| format!("{} “{}”", a.id, a.label)).collect::<Vec<_>>().join(", ");
+    let actions = if actions.is_empty() { String::new() } else { format!(" · actions {actions}") };
+    if !intercept("notification", &format!("{} — {} · tag {}{actions}", note.title, note.body, note.tag)) {
         cx.show_system_notification(note);
+    }
+}
+
+/// Takes back a notification nothing can be done from any more.
+pub(crate) fn dismiss_notification(cx: &mut App, tag: &str) {
+    if !intercept("notification-dismiss", tag) {
+        cx.dismiss_system_notification(tag);
     }
 }
 

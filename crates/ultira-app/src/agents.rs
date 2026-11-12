@@ -19,7 +19,6 @@ use notify::{RecursiveMode, Watcher};
 use ultira_agents::{Agent, FOLDER_GONE, Focused, Started, State, Surface, Tool};
 
 use crate::hub::{Hub, View};
-use crate::notify::Link;
 use crate::theme::{AMBER, BLUE, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
 use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
@@ -332,7 +331,7 @@ impl Hub {
                     }
                     cx.notify();
                 }
-                this.release_answered_asks();
+                this.release_answered_asks(cx);
                 if std::mem::take(&mut this.agent_tracking.again) {
                     this.refresh_agents(cx);
                 }
@@ -395,7 +394,6 @@ impl Hub {
     /// Notifies about agents that started needing you, got stuck, finished a long turn, or ended
     /// with work left in their checkout. Only transitions seen live; nothing on first sight.
     fn notify_agent_changes(&mut self, agents: &[Agent], cx: &mut Context<Self>) {
-        let mode = self.config.agents.notify.clone();
         let mut notes = Vec::new();
         for agent in agents {
             let id = &agent.session_id;
@@ -410,17 +408,12 @@ impl Hub {
             if before.state == agent.state || (agent.state == State::Done && self.agent_tracking.ended_here.remove(id)) {
                 continue;
             }
-            let wanted = match mode.as_str() {
-                "all" => true,
-                "cli" => agent.surface == Surface::Cli,
-                _ => false,
-            };
-            if !wanted || !self.config.notifications {
+            if !self.notifies_about(agent) {
                 continue;
             }
             let tool = agent.tool.name();
             let title = match agent.state {
-                State::NeedsInput if agent.waiting_for.as_deref() == Some("permission prompt") => Some(format!("{tool} asks for your permission")),
+                State::NeedsInput if agent.waiting_for.as_deref() == Some("permission prompt") => Some(crate::answer::permission_title(agent)),
                 State::NeedsInput => Some(format!("{tool} needs you")),
                 // Not "finished": it asked you something and waits for the answer.
                 State::YourTurn => Some(format!("{tool} is waiting for your reply")),
@@ -435,23 +428,22 @@ impl Hub {
                 _ => None,
             };
             if let Some(title) = title {
-                notes.push(SystemNotification {
-                    tag: Link::Agent(id.clone()).tag().into(),
-                    title: title.into(),
-                    // Plain text: a notification shows `code` marks as they are.
-                    body: [Some(agent.title()), agent.ask().map(|ask| ui::inline_code(&ask).0).or_else(|| agent.stalled_why(SystemTime::now())), Some(self.agent_place(agent))]
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        .into(),
-                    actions: Vec::new(),
-                });
+                notes.push(self.agent_note(agent, title));
             }
         }
         for note in notes {
             crate::sandbox::notify(cx, note);
         }
+    }
+
+    /// Whether Settings › AI agents wants notifications about `agent`'s kind of session.
+    pub(crate) fn notifies_about(&self, agent: &Agent) -> bool {
+        let wanted = match self.config.agents.notify.as_str() {
+            "all" => true,
+            "cli" => agent.surface == Surface::Cli,
+            _ => false,
+        };
+        wanted && self.config.notifications
     }
 
     /// Hides ended, idle, asking or stalled agents until they do something new, with Undo. A live
@@ -594,11 +586,7 @@ impl Hub {
     /// bring up: the Agents page unfolds what it left.
     pub(crate) fn open_agent(&mut self, agent: &Agent, cx: &mut Context<Self>) {
         if agent.state == State::Done {
-            self.agents_page.filter = AgentFilter::All;
-            self.agents_page.project = None;
-            self.agents_page.worktrees = false;
-            self.agents_page.cursor = Some(agent.session_id.clone());
-            self.go_to(View::Agents, cx);
+            self.show_agent(agent, cx);
             if !self.unfolded(PAGE_PLACE, agent) {
                 self.toggle_agent_changes(PAGE_PLACE, agent, cx);
             }
@@ -614,6 +602,15 @@ impl Hub {
             }
             None => {}
         }
+    }
+
+    /// The agent's row on the Agents page, whatever filtered it out, with the cursor on it.
+    pub(crate) fn show_agent(&mut self, agent: &Agent, cx: &mut Context<Self>) {
+        self.agents_page.filter = AgentFilter::All;
+        self.agents_page.project = None;
+        self.agents_page.worktrees = false;
+        self.agents_page.cursor = Some(agent.session_id.clone());
+        self.go_to(View::Agents, cx);
     }
 
     /// Selects the terminal tab a CLI agent runs in. When the terminal can't be told which tab,

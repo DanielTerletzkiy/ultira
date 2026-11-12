@@ -12,6 +12,7 @@ socket. See README.md next to this script.
   sbx shot <name> [path]                 (same as: sbx drive <name> shot [path])
   sbx log <name> [-n N] [-f] [--mock|--app]
   sbx ctl <name> state | events | event NAME | ratelimit on|off|auto | jira 401|403|429|503|slow|off | log
+                 | ask AGENT [COMMAND…] | notification ACTION|click [TAG]
   sbx env <name> | sbx path <name>
 """
 
@@ -20,6 +21,7 @@ import datetime
 import json
 import os
 import pwd
+import re
 import shlex
 import shutil
 import signal
@@ -609,8 +611,43 @@ def cmd_log(args):
                 pass
 
 
+def logged_notifications(sbx):
+    """The notifications in actions.log, oldest first: (title and body, tag, action ids)."""
+    path = sbx / "actions.log"
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else []
+    found = []
+    for line in lines:
+        parts = line.split("\t", 2)
+        if len(parts) < 3 or parts[1] != "notification":
+            continue
+        m = re.search(r" · tag (\S+)(?: · actions (.*))?$", parts[2])
+        if m:
+            found.append((parts[2][:m.start()], m.group(1), re.findall(r"(\S+) “", m.group(2) or "")))
+    return found
+
+
+def ctl_notification(sbx, action, tag):
+    """Clicks a logged notification's ACTION (`click`: its body), as macOS would hand it to the app:
+    the latest that offers it, or the one tagged TAG."""
+    wanted = None if action == "click" else action
+    notes = [n for n in logged_notifications(sbx) if (tag is None or n[1] == tag) and (wanted is None or wanted in n[2])]
+    if not notes:
+        which = f"tagged {tag}" if tag else "logged"
+        die(f"no notification {which} offers {action!r} (sbx log {sbx.name} | grep notification)")
+    text, tag, _ = notes[-1]
+    try:
+        reply = drive(sbx, {"cmd": "notification", "tag": tag, "action": wanted})
+    except DriveError as err:
+        die(str(err), 2)
+    if not reply.get("ok"):
+        die(f"notification failed: {reply.get('error') or reply}", 2)
+    print(f"{action} on: {text} ({tag})")
+
+
 def cmd_ctl(args):
     sbx = sandbox(args.name)
+    if args.what == "notification" and args.arg:
+        return ctl_notification(sbx, args.arg, args.more[0] if args.more else None)
     port = pids_of(sbx).get("port")
     if not port or not running(sbx)["mock"]:
         die(f"the mock of {args.name} isn't running (sbx start {args.name})")
@@ -626,7 +663,8 @@ def cmd_ctl(args):
     elif what == "ask" and args.arg:
         url = "/__control/ask?" + urllib.parse.urlencode({"agent": args.arg, "command": " ".join(args.more)})
     else:
-        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto | jira 401|403|429|503|slow|off | ask AGENT [COMMAND…]")
+        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto | jira 401|403|429|503|slow|off | ask AGENT [COMMAND…]"
+            " | notification ACTION|click [TAG]")
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{url}", timeout=10) as resp:
             body = json.loads(resp.read().decode())
@@ -698,7 +736,8 @@ def main():
     p.add_argument("--app", action="store_true", help="the app's stdout/stderr instead")
     p.set_defaults(func=cmd_log)
 
-    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, jira 401|403|429|503|slow|off, ask AGENT [COMMAND…], log")
+    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, jira 401|403|429|503|slow|off, ask AGENT [COMMAND…], "
+                                   "notification ACTION|click [TAG], log")
     p.add_argument("name")
     p.add_argument("what")
     p.add_argument("arg", nargs="?")
