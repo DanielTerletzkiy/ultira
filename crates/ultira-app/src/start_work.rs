@@ -120,6 +120,13 @@ impl Hub {
         list
     }
 
+    /// The picked project while the filter shows it: a pick it hides isn't what you're looking at,
+    /// so the dialog's button waits.
+    pub(crate) fn visible_pick(&self, picker: &ProjectPicker, cx: &App) -> Option<usize> {
+        let query = picker.filter.read(cx).value();
+        picker.project.filter(|p| query.trim().is_empty() || self.ticket_projects(&picker.key, &query).contains(p))
+    }
+
     /// The picker's list, `shown` rows long: `row` says what each project would get, `pick`
     /// selects one. Enter in the filter picks the top match; once a match is picked, Enter goes
     /// on to the dialog's button.

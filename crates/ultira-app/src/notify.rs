@@ -295,6 +295,8 @@ impl Hub {
         let forges = self.forges.clone();
         let repos = self.repos(None);
         let previous: Vec<ultira_forge::PullRequest> = self.mine.pull_requests.iter().chain(&self.reviewing.pull_requests).cloned().collect();
+        // What an action from Ultira shows meanwhile is its effect, not fetched details to reuse.
+        let acting: std::collections::BTreeSet<String> = previous.iter().map(ultira_forge::PullRequest::identity).filter(|id| self.acting_on(id)).collect();
         // Only what was actually waiting for review carries over (never your own PRs from `mine`).
         let previous_reviewing: Vec<ultira_forge::PullRequest> = self.reviewing.pull_requests.clone();
         let mut me: Vec<String> = self.me.iter().map(|u| u.name.clone()).collect();
@@ -327,7 +329,9 @@ impl Hub {
                 let mut stale = std::collections::BTreeSet::new();
                 for pr in mine.pull_requests.iter_mut().chain(reviewing.pull_requests.iter_mut()) {
                     match previous.iter().find(|p| p.identity() == pr.identity()) {
-                        Some(earlier) if !full && earlier.updated == pr.updated && earlier.build.is_none_or(|b| b.state != ultira_forge::BuildState::Running) => {
+                        Some(earlier)
+                            if !full && !acting.contains(&pr.identity()) && earlier.updated == pr.updated && earlier.build.is_none_or(|b| b.state != ultira_forge::BuildState::Running) =>
+                        {
                             pr.reuse_details(earlier)
                         }
                         _ => {

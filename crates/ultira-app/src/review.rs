@@ -1,14 +1,14 @@
 //! Reviewing from Ultira: approve or take it back, request changes, comment and reply, decline,
 //! mark a draft ready, open its build. Each is a Hub method that keys, the preview, the row menu
 //! and the palette share. Its effect shows at once; when the provider refuses, it is undone and
-//! the refusal said plainly, and the PR is fetched again either way.
+//! the refusal said plainly, and that PR (only it) is fetched again either way.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_forge::{BuildState, Comment, Forges, PrState, Provider, PullRequest, ReasonNotPosted, Review, Reviewer, Standing};
+use ultira_forge::{BuildState, Comment, Forges, Found, PrState, Provider, PullRequest, ReasonNotPosted, Review, Reviewer, Standing};
 
 use crate::confirm::Confirm;
 use crate::hub::{Hub, View};
@@ -253,8 +253,37 @@ impl Hub {
                     }
                 }
             }
-            this.refresh_prs(cx);
+            this.refetch_pr(&pr, cx);
         });
+    }
+
+    /// The PR as the provider has it now, in place of what Ultira showed meanwhile, and its
+    /// comments: one PR, not every list, which would cost a call per PR against the provider's
+    /// rate limit.
+    fn refetch_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        let (forges, id) = (self.forges.clone(), pr.identity());
+        let mut found = Found { pull_requests: vec![PullRequest { details: false, ..pr.clone() }], ..Found::default() };
+        self.background(
+            cx,
+            move || {
+                forges.enrich(&mut found);
+                found.pull_requests.pop().filter(|pr| pr.details)
+            },
+            move |this, fresh, cx| {
+                // Another action on it shows its own effect until its own fetch.
+                if let Some(fresh) = fresh.filter(|_| !this.acting_on(&id)) {
+                    this.edit_pr(&id, |pr| *pr = fresh.clone());
+                }
+                this.refresh_pr(&id, cx);
+                cx.notify();
+            },
+        );
+    }
+
+    /// An action on the PR is on its way: what Ultira shows of its verdicts and state is the
+    /// action's effect, not the provider's word.
+    pub(crate) fn acting_on(&self, id: &str) -> bool {
+        self.review.busy.iter().any(|r| r.pr == id)
     }
 
     /// A comment of yours the provider took: listed until the next fetch has it, and, where

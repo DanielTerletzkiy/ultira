@@ -571,13 +571,17 @@ impl Hub {
             }
         }
         let open = chosen.as_ref().map(|hit| match &hit.target {
-            Target::Ticket(_) => "Open ticket",
-            Target::Pr(id) if self.pr_tab_of(id).is_some() => "Show in Pull requests",
-            Target::Pr(_) => "Open in browser",
-            Target::Project(_) => "Open project",
-            Target::Branch(..) => "Open project at branch",
-            Target::Agent(_) => "Go to agent",
-            Target::Action(_) => "Run",
+            Target::Ticket(_) => "Open ticket".to_string(),
+            Target::Pr(id) if self.pr_tab_of(id).is_some() => "Show in Pull requests".into(),
+            Target::Pr(_) => "Open in browser".into(),
+            Target::Project(_) => "Open project".into(),
+            Target::Branch(..) => "Open project at branch".into(),
+            // Where the session is, as its row's button says: Enter may leave Ultira.
+            Target::Agent(id) => match self.agents.iter().find(|a| a.session_id == *id) {
+                Some(agent) => self.jump(agent).map_or_else(|| "Show what it left".into(), |jump| self.jump_words(agent, &jump).2),
+                None => "Go to agent".into(),
+            },
+            Target::Action(_) => "Run".into(),
         });
         let in_ide = chosen.as_ref().and_then(|hit| self.ide_open(&hit.target));
         let hint = |keys: &'static str, text: String| h_flex().gap_1p5().child(ui::kbd(keys).flex_shrink_0()).child(div().min_w_0().truncate().child(text));
@@ -662,7 +666,7 @@ impl Hub {
                                 .text_size(px(12.))
                                 .text_color(c(TEXT_FAINT))
                                 .child(hint("↑↓", "Move".into()))
-                                .when_some(open, |el, open| el.child(hint("⏎", open.into())))
+                                .when_some(open, |el, open| el.child(hint("⏎", open)))
                                 // The longest hint: it gives way, so Esc stays in view.
                                 .when_some(in_ide, |el, text| el.child(hint("⌘⏎", text).min_w_0()))
                                 .child(div().flex_1())

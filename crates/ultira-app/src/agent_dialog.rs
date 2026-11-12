@@ -19,7 +19,7 @@ use crate::modal::{ModalElement, ModalFocus};
 use crate::start_work::{PickRow, ProjectPicker, TicketStart};
 use crate::theme::{self, AMBER, BORDER, CARD, RED, SIDEBAR, c};
 use crate::toast::ToastKind;
-use crate::ui;
+use crate::ui::{self, TooltipText};
 
 pub struct AgentDialog {
     start: TicketStart,
@@ -29,6 +29,8 @@ pub struct AgentDialog {
     pub(crate) picker: ProjectPicker,
     target: Target,
     prompt: Entity<TextareaState>,
+    /// The branch the first message names; picking another project names that one's instead.
+    named: String,
     pub(crate) busy: bool,
     error: Option<SharedString>,
     pub(crate) modal: ModalFocus,
@@ -57,6 +59,7 @@ impl Hub {
             picker,
             target: Target::from_id(&self.config.agents.launch),
             prompt: cx.new(|cx| TextareaState::new(window, cx).rows(4).default_value(prompt)),
+            named: branch,
             busy: false,
             error: None,
             modal,
@@ -99,10 +102,32 @@ impl Hub {
         status.branches.iter().filter(|b| ultira_git::branch_mentions(b, key)).find_map(|b| Some((self.agent_on_branch(project, b)?, b.clone())))
     }
 
-    /// Enter or the button: starts the agent, unless a start is running already.
+    /// The first message with `branch` where it names the branch it was written for (`` `x` ``),
+    /// so what you wrote around it stays.
+    fn message_for(dialog: &AgentDialog, branch: &str, cx: &App) -> String {
+        let text = dialog.prompt.read(cx).value().to_string();
+        if dialog.named == branch { text } else { text.replace(&format!("`{}`", dialog.named), &format!("`{branch}`")) }
+    }
+
+    /// Picks the project, and the first message names the branch the agent gets there.
+    fn pick_agent_project(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.agent_dialog.as_ref() else { return };
+        let branch = self.agent_branch(project, &dialog.start.ticket).0;
+        let text = Self::message_for(dialog, &branch, cx);
+        if text != dialog.prompt.read(cx).value().as_ref() {
+            dialog.prompt.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        if let Some(d) = self.agent_dialog.as_mut() {
+            d.picker.project = Some(project);
+            d.named = branch;
+        }
+    }
+
+    /// Enter or the button: starts the agent, unless a start is running already or the filter
+    /// hides the picked project.
     fn start_agent(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.agent_dialog.as_ref().filter(|d| !d.busy) else { return };
-        let Some(project) = dialog.picker.project else { return };
+        let Some(project) = self.visible_pick(&dialog.picker, cx) else { return };
         let issue = &dialog.issue;
         let key = dialog.start.ticket.key.clone();
         let (ticket, change) = (dialog.start.ticket.clone(), self.start_change(&dialog.start));
@@ -112,7 +137,8 @@ impl Hub {
         let base = p.status.as_ref().and_then(|s| s.default_branch.clone());
         let prs = self.prs_for_ticket(&key).pull_requests;
         let md = brief::ticket_brief(issue, &prs.iter().collect::<Vec<_>>(), Some(&brief::Where { branch: &branch, base: base.as_deref(), repo: &p.name }));
-        let prompt = dialog.prompt.read(cx).value().trim().to_string();
+        // Its branch may have changed since it was picked (an agent took the one it named).
+        let prompt = Self::message_for(dialog, &branch, cx).trim().to_string();
         let name = format!("{key} {}", ticket.summary);
         let target = dialog.target;
         let terminal = Terminal::from_id(&self.config.agents.terminal);
@@ -196,7 +222,7 @@ impl Hub {
         let dialog = self.agent_dialog.as_ref()?;
         let key = dialog.start.ticket.key.clone();
         let ticket = &dialog.start.ticket;
-        let selected = dialog.picker.project;
+        let selected = self.visible_pick(&dialog.picker, cx);
         let row = |i: usize| {
             let (branch, from) = self.agent_branch(i, ticket);
             let status = self.projects[i].status.as_ref();
@@ -213,12 +239,7 @@ impl Hub {
                 .map(|(a, _)| ui::dot_pill(format!("{} {}", a.tool.name(), a.state.label().to_lowercase()), crate::agents::state_hex(a.state)).into_any_element());
             PickRow { note, tip: None, flag }
         };
-        let pick = |this: &mut Hub, i: usize, _: &mut Window, _: &mut Context<Hub>| {
-            if let Some(d) = this.agent_dialog.as_mut() {
-                d.picker.project = Some(i);
-            }
-        };
-        let picker = self.render_project_picker("agent-project", &dialog.picker, 6, row, pick, cx);
+        let picker = self.render_project_picker("agent-project", &dialog.picker, 6, row, |this, i, window, cx| this.pick_agent_project(i, window, cx), cx);
         let occupied = selected.and_then(|i| {
             let (agent, busy) = self.agent_on_ticket(i, &key)?;
             Some(self.render_occupied(agent, &busy, &self.agent_branch(i, ticket).0, cx))
@@ -312,7 +333,8 @@ impl Hub {
                                 .child(ui::outline_button("cancel-agent", None, "Cancel").control().on_click(cx.listener(|this, _, _, cx| this.close_agent_dialog(cx))))
                                 .child(
                                     ui::accent_button("start-agent", Some(IconName::Play), if dialog.busy { "Starting…" } else { "Start agent" })
-                                        .when(dialog.busy || selected.is_none(), |el| el.opacity(0.5))
+                                        .when(dialog.busy || selected.is_none(), |el| el.opacity(0.5).cursor_default())
+                                        .when(selected.is_none(), |el| el.tooltip_text("Pick a project the filter shows"))
                                         .control()
                                         .on_click(cx.listener(|this, _, _, cx| this.start_agent(cx))),
                                 ),

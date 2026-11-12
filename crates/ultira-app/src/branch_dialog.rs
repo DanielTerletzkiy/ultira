@@ -83,7 +83,7 @@ impl Hub {
 
     fn create_branch(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.branch_dialog.as_ref() else { return };
-        let Some(project) = dialog.picker.project else { return };
+        let Some(project) = self.visible_pick(&dialog.picker, cx) else { return };
         let branch = self.typed_branch(dialog, cx).unwrap_or_else(|| self.suggested_branch(project, &dialog.start.ticket));
         if dialog.name.read(cx).value().trim().is_empty() || !ultira_git::valid_branch_name(&branch) {
             return;
@@ -104,7 +104,7 @@ impl Hub {
     pub(crate) fn render_branch_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.branch_dialog.as_ref()?;
         let ticket = &dialog.start.ticket;
-        let selected = dialog.picker.project;
+        let selected = self.visible_pick(&dialog.picker, cx);
         let typed = self.typed_branch(dialog, cx);
         let branch_in = |i: usize| typed.clone().unwrap_or_else(|| self.suggested_branch(i, ticket));
         let row = |i: usize| {
