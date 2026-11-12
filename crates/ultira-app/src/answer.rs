@@ -176,7 +176,8 @@ impl Hub {
             self.answering.composer = None;
         }
         let step = ultira_agents::describe_call(&ask.tool, &ask.input);
-        let step = step.strip_prefix("to ").unwrap_or(&step);
+        // A toast shows `code` marks as they are.
+        let step = ui::inline_code(step.strip_prefix("to ").unwrap_or(&step)).0;
         let text = match &verdict {
             Verdict::Allow => format!("Allowed: “{}” may {step}", agent.title()),
             Verdict::Deny(_) => format!("Denied: “{}” won't {step}", agent.title()),

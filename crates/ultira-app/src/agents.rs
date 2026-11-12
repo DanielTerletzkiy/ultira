@@ -438,7 +438,8 @@ impl Hub {
                 notes.push(SystemNotification {
                     tag: Link::Agent(id.clone()).tag().into(),
                     title: title.into(),
-                    body: [Some(agent.title()), agent.ask().or_else(|| agent.stalled_why(SystemTime::now())), Some(self.agent_place(agent))]
+                    // Plain text: a notification shows `code` marks as they are.
+                    body: [Some(agent.title()), agent.ask().map(|ask| ui::inline_code(&ask).0).or_else(|| agent.stalled_why(SystemTime::now())), Some(self.agent_place(agent))]
                         .into_iter()
                         .flatten()
                         .collect::<Vec<_>>()
