@@ -13,7 +13,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use ultira_git::{DeletedBranch, PullBlocker, PullPlan};
+use ultira_git::{DeletedBranch, Kept, PullBlocker, PullPlan};
 use ultira_ide::Catalog;
 
 use crate::hub::Hub;
@@ -69,7 +69,7 @@ enum Outcome {
     /// Left as it was, and why.
     Skipped(String),
     Failed(String),
-    /// Cancelled before its turn came.
+    /// Cancelled: before its turn came, or while it fetched.
     NotRun,
 }
 
@@ -112,8 +112,6 @@ pub(crate) struct Job {
     running: Vec<usize>,
     stop: Arc<AtomicBool>,
     finished: bool,
-    /// What a cleanup deleted, by repository, until Undo brings it back.
-    deleted: Vec<(PathBuf, Vec<DeletedBranch>)>,
     /// The footer line while it runs.
     footer: Option<String>,
 }
@@ -130,7 +128,7 @@ impl Job {
     /// "1 pulled · 4 up to date · 2 left alone".
     fn summary(&self) -> String {
         let changed = match self.kind {
-            Kind::Fetch => "with new commits",
+            Kind::Fetch => "behind",
             Kind::Pull => "pulled",
             Kind::Cleanup => "cleaned up",
         };
@@ -178,6 +176,9 @@ impl Ask {
 pub(crate) struct Bulk {
     pub(crate) job: Option<Job>,
     pub(crate) ask: Option<Ask>,
+    /// What cleanups deleted, by job and repository, until Undo brings it back. Apart from the
+    /// job: its toast still offers Undo once its panel is closed or the next run took its place.
+    deleted: Vec<(u64, PathBuf, Vec<DeletedBranch>)>,
     last_id: u64,
 }
 
@@ -186,7 +187,7 @@ impl Hub {
     /// pinned ticket's stay, that work is still going on.
     pub(crate) fn cleanup_branches(&self, index: usize) -> Vec<&str> {
         let pinned = |b: &str| self.context.as_ref().is_some_and(|t| ultira_git::branch_mentions(b, &t.key));
-        self.projects[index].merged.iter().map(String::as_str).filter(|b| !pinned(b)).collect()
+        self.projects[index].merged.iter().filter(|(b, kept)| kept.is_none() && !pinned(b)).map(|(b, _)| b.as_str()).collect()
     }
 
     /// Merged branches to delete or finished worktrees to remove.
@@ -197,26 +198,21 @@ impl Hub {
     /// Branches git counts as merged that Clean up leaves alone, with why: so the confirm never
     /// leaves you wondering where a branch went (or why it didn't).
     fn left_alone(&self, index: usize) -> Vec<(String, String)> {
-        let Some(status) = self.projects[index].status.as_ref() else { return Vec::new() };
-        let going = self.cleanup_branches(index);
-        let pinned = self.context.as_ref().map(|t| t.key.as_str()).filter(|key| status.branches.iter().any(|b| ultira_git::branch_mentions(b, key)));
-        let merged = |b: &&String| status.branch_info.get(*b).is_some_and(|i| i.merged) || self.projects[index].merged.contains(b);
-        status
-            .branches
+        let key = self.context.as_ref().map(|t| t.key.as_str());
+        self.projects[index]
+            .merged
             .iter()
-            .filter(merged)
-            .filter(|b| !going.contains(&b.as_str()))
-            .map(|b| {
-                let worktree = status.worktrees.iter().find(|w| !w.is_main && w.branch.as_ref() == Some(b));
-                let why = match (pinned, worktree) {
-                    _ if status.branch.as_ref() == Some(b) => "checked out".to_string(),
-                    (_, Some(w)) if w.missing => "its worktree's folder was deleted: remove that worktree first".into(),
-                    (_, Some(_)) => "checked out in a worktree".into(),
-                    (Some(key), _) if ultira_git::branch_mentions(b, key) => format!("you're working on {key}"),
-                    _ if status.branch_info.get(b).is_some_and(|i| i.behind > 0) => "origin's copy has commits it lacks".into(),
-                    _ => "no commits of its own yet".into(),
+            .filter_map(|(b, kept)| {
+                let why = match (kept, key.filter(|key| ultira_git::branch_mentions(b, key))) {
+                    (Some(Kept::CheckedOut), _) => "checked out".to_string(),
+                    (Some(Kept::InWorktree { missing: true }), _) => "its worktree's folder was deleted: remove that worktree first".into(),
+                    (Some(Kept::InWorktree { missing: false }), _) => "checked out in a worktree".into(),
+                    (_, Some(key)) => format!("you're working on {key}"),
+                    (Some(Kept::Behind), None) => "origin's copy has commits it lacks".into(),
+                    (Some(Kept::Empty), None) => "no commits of its own yet".into(),
+                    (None, None) => return None,
                 };
-                (b.clone(), why)
+                Some((b.clone(), why))
             })
             .collect()
     }
@@ -254,7 +250,6 @@ impl Hub {
             running: Vec::new(),
             stop: stop.clone(),
             finished: false,
-            deleted: Vec::new(),
             footer: None,
         });
         let progress = Arc::new(Progress::default());
@@ -301,7 +296,7 @@ impl Hub {
         for (i, report) in reports {
             job.running.retain(|r| *r != i);
             if !report.deleted.is_empty() {
-                job.deleted.push((job.repos[i].1.clone(), report.deleted));
+                self.bulk.deleted.push((job.id, job.repos[i].1.clone(), report.deleted));
             }
             job.repos[i].2 = Some(report.outcome);
             fresh.push(report.project);
@@ -349,13 +344,13 @@ impl Hub {
         let failed = job.count(|o| matches!(o, Outcome::Failed(_)));
         let cancelled = job.count(|o| matches!(o, Outcome::NotRun)) > 0;
         let kind = if cancelled { ToastKind::Info } else if failed > 0 { ToastKind::Failed } else { ToastKind::Done };
-        let deleted: usize = job.deleted.iter().map(|(_, d)| d.len()).sum();
+        let id = job.id;
+        let deleted: Vec<usize> = self.bulk.deleted.iter().filter(|d| d.0 == id).map(|d| d.2.len()).collect();
         let text = match job.kind {
-            Kind::Cleanup if deleted > 0 && failed == 0 => format!("Deleted {} in {}", branches(deleted), repositories(job.deleted.len())),
+            Kind::Cleanup if !deleted.is_empty() && failed == 0 => format!("Deleted {} in {}", branches(deleted.iter().sum()), repositories(deleted.len())),
             kind => format!("{}: {}", kind.title(), job.summary()),
         };
-        let id = job.id;
-        let undo = (deleted > 0).then(|| ToastAction::new("Undo", move |this, cx| this.undo_cleanup(id, cx)));
+        let undo = (!deleted.is_empty()).then(|| ToastAction::new("Undo", move |this, cx| this.undo_cleanup(id, cx)));
         self.toast(kind, text, undo);
     }
 
@@ -368,8 +363,7 @@ impl Hub {
 
     /// Brings back the branches job `id` deleted, tracking what they tracked.
     fn undo_cleanup(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(job) = self.bulk.job.as_mut().filter(|j| j.id == id) else { return };
-        let deleted = std::mem::take(&mut job.deleted);
+        let deleted: Vec<_> = self.bulk.deleted.extract_if(.., |d| d.0 == id).collect();
         if deleted.is_empty() {
             return;
         }
@@ -379,7 +373,7 @@ impl Hub {
             move || {
                 deleted
                     .into_iter()
-                    .map(|(repo, branches)| {
+                    .map(|(_, repo, branches)| {
                         let results: Vec<(String, Result<(), String>)> = branches.iter().map(|d| (d.name.clone(), ultira_git::restore_branch(&repo, d).map_err(|e| format!("{e:#}")))).collect();
                         (results, scan::project(&catalog, &repo))
                     })
@@ -506,7 +500,7 @@ impl Hub {
                 .when(can, |el| el.on_click(cx.listener(|this, _, _, cx| this.pull_all(cx)))),
             )
             .child(
-                action("clean-up", IconName::BrushCleaning, if to_clean > 0 { format!("Clean up {to_clean}") } else { "Clean up".into() }, busy_tip(clean_tip), can_clean)
+                action("clean-up", IconName::BrushCleaning, if to_clean > 0 { format!("Clean up {}", branches(to_clean)) } else { "Clean up".into() }, busy_tip(clean_tip), can_clean)
                     .when(can_clean, |el| el.on_click(cx.listener(|this, _, window, cx| this.ask_cleanup(window, cx)))),
             )
     }
@@ -558,7 +552,7 @@ impl Hub {
         let not_run = grouped(|o| matches!(o, Outcome::NotRun));
         let note = |id: &'static str, text: String| ui::truncated(text).id(id).h(px(24.)).text_size(px(13.)).text_color(c(TEXT_FAINT));
         let (done, id) = (job.done(), job.id);
-        let undo = job.finished && !job.deleted.is_empty();
+        let undo = job.finished && self.bulk.deleted.iter().any(|d| d.0 == id);
         Some(
             v_flex()
                 .flex_shrink_0()
@@ -618,7 +612,7 @@ impl Hub {
                             .pb_2()
                             .children(lines)
                             .when(!up_to_date.is_empty(), |el| el.child(note("job-up-to-date", format!("Up to date: {up_to_date}"))))
-                            .when(!not_run.is_empty(), |el| el.child(note("job-not-run", format!("Not started, cancelled: {not_run}")))),
+                            .when(!not_run.is_empty(), |el| el.child(note("job-not-run", format!("Cancelled: {not_run}")))),
                     )
                 })
                 .into_any_element(),
@@ -630,38 +624,40 @@ impl Hub {
         let cell = v_flex().w(px(180.)).flex_shrink_0().text_size(px(13.)).text_color(c(TEXT_MUTED));
         let Some(status) = self.projects[index].status.as_ref() else { return cell.child("—") };
         let merged = self.cleanup_branches(index);
-        // Remote branch deleted, yet not known to be merged and not a worktree's (that one shows
-        // with its worktree): squash-merged or dropped, for you to look at.
+        // Remote branch deleted, yet not all its commits are in the default branch, and not a
+        // worktree's (that one shows with its worktree): squash-merged or dropped, for you to
+        // look at.
         let held = |b: &str| status.branch.as_deref() == Some(b) || status.worktrees.iter().any(|w| w.branch.as_deref() == Some(b));
         let gone: Vec<&str> = status
             .branches
             .iter()
             .map(String::as_str)
-            .filter(|b| status.branch_info.get(*b).is_some_and(|i| i.upstream_gone && !i.merged) && !held(b) && !self.projects[index].merged.iter().any(|m| m == b))
+            .filter(|b| status.branch_info.get(*b).is_some_and(|i| i.upstream_gone) && !held(b) && !self.projects[index].merged.iter().any(|(m, _)| m == b))
             .collect();
         let linked = status.worktrees.iter().filter(|w| !w.is_main).count();
         let finished = self.finished_worktrees(index);
         let default = status.default_branch.as_deref().unwrap_or("the default branch");
         let part = |id: &'static str, text: String, hex: u32, tip: String| {
-            h_flex().gap_1().child(div().text_color(c(TEXT_FAINT)).child("·")).child(div().id((id, index)).text_color(c(hex)).child(text).tooltip_text(tip))
+            h_flex().flex_shrink_0().gap_1().child(div().text_color(c(TEXT_FAINT)).child("·")).child(div().id((id, index)).text_color(c(hex)).child(text).tooltip_text(tip))
         };
         cell.child(
             h_flex()
                 .gap_1()
-                .child(branches(status.branches.len()))
+                // Too long for the column: the count gets cut short, never what Clean up takes.
+                .child(ui::truncated(branches(status.branches.len())))
                 .when(!merged.is_empty(), |el| {
-                    let tip = format!("Merged into {default}, for Clean up to delete: {}", merged.join(", "));
+                    let tip = format!("Merged into {default}, for Clean up to delete: {}", name_list(&merged));
                     el.child(part("merged", format!("{} merged", merged.len()), VIOLET, tip))
                 })
                 .when(!gone.is_empty(), |el| {
-                    let tip = format!("Their remote branch was deleted, but {default} doesn't have all their commits (squash-merged or dropped): {}", gone.join(", "));
+                    let tip = format!("Their remote branch was deleted, but {default} doesn't have all their commits (squash-merged or dropped): {}", name_list(&gone));
                     el.child(part("gone", format!("{} gone", gone.len()), TEXT_MUTED, tip))
                 }),
         )
         .when(linked > 0, |el| {
             el.child(h_flex().gap_1().child(ui::count(linked, "worktree")).when(!finished.is_empty(), |el| {
                 let names: Vec<String> = finished.iter().map(|w| crate::cleanup::worktree_name(w)).collect();
-                el.child(part("finished", format!("{} finished", finished.len()), GREEN, format!("Finished, nothing uncommitted, for Clean up to remove: {}", names.join(", "))))
+                el.child(part("finished", format!("{} finished", finished.len()), GREEN, format!("Finished, nothing uncommitted, for Clean up to remove: {}", name_list(&names))))
             }))
         })
     }
@@ -867,8 +863,8 @@ fn pull(repo: &Repo, stop: &AtomicBool) -> Outcome {
 /// Deletes the branches the confirm named, if they still count as merged: git may have moved on
 /// since (a commit, a checkout).
 fn clean(repo: &Repo) -> (Outcome, Vec<DeletedBranch>) {
-    let still = match ultira_git::status(&repo.path) {
-        Ok(status) => ultira_git::merged_branches(&repo.path, &status),
+    let still: Vec<String> = match ultira_git::status(&repo.path) {
+        Ok(status) => ultira_git::merged_branches(&repo.path, &status).into_iter().filter_map(|(b, kept)| kept.is_none().then_some(b)).collect(),
         Err(err) => return (Outcome::Failed(format!("couldn't read its branches: {}", first_line(&err))), Vec::new()),
     };
     let (mut deleted, mut kept) = (Vec::new(), Vec::new());
@@ -884,9 +880,9 @@ fn clean(repo: &Repo) -> (Outcome, Vec<DeletedBranch>) {
     }
     let names: Vec<&str> = deleted.iter().map(|d| d.name.as_str()).collect();
     let outcome = match (names.is_empty(), kept.is_empty()) {
-        (false, true) => Outcome::Done(format!("deleted {}", names.join(", "))),
-        (false, false) => Outcome::Done(format!("deleted {}; kept {}", names.join(", "), kept.join(", "))),
-        (true, _) => Outcome::Skipped(format!("kept {}", kept.join(", "))),
+        (false, true) => Outcome::Done(format!("deleted {}", name_list(&names))),
+        (false, false) => Outcome::Done(format!("deleted {}; kept {}", name_list(&names), name_list(&kept))),
+        (true, _) => Outcome::Skipped(format!("kept {}", name_list(&kept))),
     };
     (outcome, deleted)
 }
@@ -909,6 +905,17 @@ fn first_line(err: &anyhow::Error) -> String {
     format!("{err:#}").lines().next().unwrap_or_default().to_string()
 }
 
+/// Names for a tooltip or a line: the first few, then how many more, so a repository with a
+/// hundred merged branches doesn't fill the window.
+fn name_list(names: &[impl AsRef<str>]) -> String {
+    const SHOWN: usize = 8;
+    let first: Vec<&str> = names.iter().take(SHOWN).map(AsRef::as_ref).collect();
+    match names.len().saturating_sub(SHOWN) {
+        0 => first.join(", "),
+        more => format!("{} +{more} more", first.join(", ")),
+    }
+}
+
 fn branches(n: usize) -> String {
     if n == 1 { "1 branch".into() } else { format!("{n} branches") }
 }
@@ -927,7 +934,7 @@ fn progress_bar(done: usize, total: usize) -> Div {
 mod tests {
     use ultira_git::PullBlocker;
 
-    use super::blocked;
+    use super::{blocked, name_list};
 
     #[test]
     fn a_pull_says_why_it_left_a_branch_alone() {
@@ -937,5 +944,12 @@ mod tests {
             "main and origin both moved on (1 commit here, 2 there): merge or rebase it yourself"
         );
         assert_eq!(blocked(PullBlocker::UpstreamGone, "OPS-9"), "OPS-9's remote branch was deleted");
+    }
+
+    #[test]
+    fn long_name_lists_are_cut_short() {
+        assert_eq!(name_list(&["PAY-1", "PAY-2"]), "PAY-1, PAY-2");
+        let many: Vec<String> = (1..=10).map(|n| format!("PAY-{n}")).collect();
+        assert_eq!(name_list(&many), "PAY-1, PAY-2, PAY-3, PAY-4, PAY-5, PAY-6, PAY-7, PAY-8 +2 more");
     }
 }

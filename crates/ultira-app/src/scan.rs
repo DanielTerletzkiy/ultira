@@ -13,9 +13,9 @@ pub struct Project {
     pub name: String,
     pub path: PathBuf,
     pub status: Option<RepoStatus>,
-    /// Branches a cleanup may delete: merged with commits of their own, checked out nowhere
-    /// (`ultira_git::merged_branches`).
-    pub merged: Vec<String>,
+    /// Branches whose commits are all in the default branch, with why a cleanup leaves one alone
+    /// (`None`: it may go), from `ultira_git::merged_branches`.
+    pub merged: Vec<(String, Option<ultira_git::Kept>)>,
     pub languages: Vec<Language>,
     /// IDE ids that opened this project (in Ultira or on their own), most recent first.
     pub used_by: Vec<String>,

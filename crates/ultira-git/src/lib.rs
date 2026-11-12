@@ -789,30 +789,47 @@ pub fn restore_branch(repo: &Path, deleted: &DeletedBranch) -> Result<()> {
     Ok(())
 }
 
-/// The local branches a cleanup may delete, most recently committed first: their own commits are
-/// all in the default branch (`origin`'s or the local one), and nothing has them checked out —
-/// not the main checkout, not a worktree, not even one whose folder was deleted (git still counts
-/// it). `git branch --merged` also lists a branch without commits of its own (one just created
-/// for a ticket or an agent, at a commit of the default branch's own line): that isn't merged,
-/// there was no work to land. Neither is one whose upstream has commits it lacks.
-pub fn merged_branches(repo: &Path, status: &RepoStatus) -> Vec<String> {
+/// Why [`merged_branches`] leaves alone a branch whose commits are all in the default branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// The main checkout has it, or is rebasing or bisecting it.
+    CheckedOut,
+    /// A linked worktree has it; `missing`: one whose folder was deleted by hand, which git still
+    /// counts until the worktree is removed.
+    InWorktree { missing: bool },
+    /// Its copy on origin has commits it lacks, made elsewhere since: not all its work is in.
+    Behind,
+    /// No commits of its own, like one just created for a ticket or an agent: there was no work
+    /// to land.
+    Empty,
+}
+
+/// The local branches whose commits are all in the default branch (`origin`'s or the local one),
+/// most recently committed first, each with why a cleanup leaves it alone (`None`: it may go).
+/// `git branch --merged` also lists a branch without commits of its own, at a commit of the
+/// default branch's own line: that isn't merged, there was no work to land. Neither is one whose
+/// copy on origin has commits it lacks; being behind the branch it started from is fine.
+pub fn merged_branches(repo: &Path, status: &RepoStatus) -> Vec<(String, Option<Kept>)> {
     let default = status.default_branch.as_deref();
     let in_base = in_default_branch(repo, default);
     let common = if in_base.is_empty() { None } else { git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok().map(|c| PathBuf::from(c.trim())) };
-    let held = |b: &str| {
-        status.branch.as_deref() == Some(b)
-            || status.worktrees.iter().any(|w| w.branch.as_deref() == Some(b))
-            || status.operation.as_ref().is_some_and(|op| op.branch.as_deref() == Some(b))
-    };
-    let behind = |b: &str| status.branch_info.get(b).is_some_and(|i| i.behind > 0);
+    let checked_out = |b: &str| status.branch.as_deref() == Some(b) || status.operation.as_ref().is_some_and(|op| op.branch.as_deref() == Some(b));
+    let behind_origin = |b: &str| status.branch_info.get(b).is_some_and(|i| i.behind > 0) && upstream(repo, b).is_some_and(|u| u == format!("origin/{b}"));
     status
         .branches
         .iter()
-        .filter(|b| {
-            let Some(base) = in_base.get(b.as_str()) else { return false };
-            default != Some(b.as_str()) && !held(b) && !behind(b) && (committed_on(common.as_deref(), b) || !on_first_parent_line(repo, base, b))
+        .filter(|b| default != Some(b.as_str()))
+        .filter_map(|b| {
+            let base = in_base.get(b.as_str())?;
+            let kept = match status.worktrees.iter().find(|w| !w.is_main && w.branch.as_deref() == Some(b)) {
+                _ if checked_out(b) => Some(Kept::CheckedOut),
+                Some(wt) => Some(Kept::InWorktree { missing: wt.missing }),
+                None if behind_origin(b) => Some(Kept::Behind),
+                None if !committed_on(common.as_deref(), b) && on_first_parent_line(repo, base, b) => Some(Kept::Empty),
+                None => None,
+            };
+            Some((b.clone(), kept))
         })
-        .cloned()
         .collect()
 }
 
@@ -1500,6 +1517,13 @@ mod tests {
         sh(&repo, &["worktree", "add", "-q", repo.with_file_name("wt6").to_str().unwrap(), "PAY-6-worktree"]);
         sh(&repo, &["worktree", "add", "-q", repo.with_file_name("wt7").to_str().unwrap(), "PAY-7-folder-gone"]);
         std::fs::remove_dir_all(repo.with_file_name("wt7")).unwrap();
+        // Started from origin's main, which it then tracks: behind it once main moves on, merged
+        // all the same.
+        sh(&repo, &["branch", "-q", "--track", "PAY-10-from-origin-main", "origin/main"]);
+        sh(&repo, &["switch", "-q", "PAY-10-from-origin-main"]);
+        commit(&repo, "PAY-10 work");
+        sh(&repo, &["switch", "-q", "main"]);
+        sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "-m", "merge", "PAY-10-from-origin-main"]);
         sh(&repo, &["push", "-q", "origin", "main"]);
         // Merged on the server while the local main is behind.
         let other = tmp.path().join("other");
@@ -1519,10 +1543,19 @@ mod tests {
         fetch(&repo).unwrap();
 
         let st = status(&repo).unwrap();
-        let mut merged = merged_branches(&repo, &st);
-        merged.sort();
-        assert_eq!(merged, ["PAY-2-merged", "PAY-3-fast-forwarded", "PAY-8-landed-on-origin"]);
-        for branch in &merged {
+        let merged = merged_branches(&repo, &st);
+        let kept = |branch: &str| merged.iter().find(|(b, _)| b == branch).map(|(_, kept)| *kept);
+        let mut deletable: Vec<&str> = merged.iter().filter(|(_, kept)| kept.is_none()).map(|(b, _)| b.as_str()).collect();
+        deletable.sort();
+        assert_eq!(deletable, ["PAY-10-from-origin-main", "PAY-2-merged", "PAY-3-fast-forwarded", "PAY-8-landed-on-origin"]);
+        assert_eq!(kept("PAY-1-new"), Some(Some(Kept::Empty)));
+        assert_eq!(kept("PAY-4-open"), None, "not merged at all");
+        assert_eq!(kept("PAY-5-here"), Some(Some(Kept::CheckedOut)));
+        assert_eq!(kept("PAY-6-worktree"), Some(Some(Kept::InWorktree { missing: false })));
+        assert_eq!(kept("PAY-7-folder-gone"), Some(Some(Kept::InWorktree { missing: true })));
+        assert_eq!(kept("PAY-9-elsewhere"), Some(Some(Kept::Behind)));
+        assert_eq!(kept("main"), None, "the default branch is no candidate");
+        for branch in deletable {
             delete_branch(&repo, branch).unwrap();
         }
         assert!(status(&repo).unwrap().branches.contains(&"PAY-1-new".to_string()), "the fresh branch stays");
@@ -1569,9 +1602,11 @@ mod tests {
     #[test]
     fn a_cancelled_fetch_stops_at_once() {
         let (_tmp, repo) = fixture();
-        // A remote that never answers, through a helper git starts.
+        // A remote that never answers, through a helper git starts. Its own, as test runs in
+        // other checkouts may look for theirs meanwhile.
+        let helper = format!("sleep 37.{}", std::process::id());
         sh(&repo, &["config", "protocol.ext.allow", "always"]);
-        sh(&repo, &["remote", "add", "origin", "ext::sleep 37"]);
+        sh(&repo, &["remote", "add", "origin", &format!("ext::{helper}")]);
         let stop = AtomicBool::new(false);
         let started = Instant::now();
         std::thread::scope(|s| {
@@ -1582,7 +1617,7 @@ mod tests {
             assert_eq!(fetch_until(&repo, &stop).unwrap_err().to_string(), "cancelled");
         });
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
-        let helper_left = || Command::new("pgrep").args(["-f", "sleep 37$"]).output().is_ok_and(|out| out.status.success());
+        let helper_left = || Command::new("pgrep").args(["-f", &format!("{helper}$")]).output().is_ok_and(|out| out.status.success());
         let gone = Instant::now() + Duration::from_secs(2);
         while helper_left() && Instant::now() < gone {
             std::thread::sleep(Duration::from_millis(50));
