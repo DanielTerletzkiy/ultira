@@ -53,6 +53,8 @@ pub struct Catalog {
     usage_languages: HashMap<PathBuf, Option<Language>>,
     /// The IDE a project always opens in, whatever opened it last.
     defaults: HashMap<PathBuf, String>,
+    /// When a project was last opened somewhere besides an IDE (a terminal, Finder).
+    visits: HashMap<PathBuf, SystemTime>,
 }
 
 impl Catalog {
@@ -72,7 +74,7 @@ impl Catalog {
             .iter()
             .map(|u| (u.project.clone(), detect_languages(&u.project).first().copied()))
             .collect();
-        Catalog { installed, usage, usage_languages, defaults: HashMap::new() }
+        Catalog { installed, usage, usage_languages, defaults: HashMap::new(), visits: HashMap::new() }
     }
 
     /// Records an opening the IDEs' own stores don't have (yet), such as one through Ultira.
@@ -80,6 +82,20 @@ impl Catalog {
         let language = detect_languages(&usage.project).first().copied();
         self.usage_languages.entry(usage.project.clone()).or_insert(language);
         self.usage.push(usage);
+    }
+
+    /// Records `project` opened somewhere besides an IDE at `at`: it counts as using it, but no
+    /// IDE comes of it.
+    pub fn add_visit(&mut self, project: PathBuf, at: SystemTime) {
+        let last = self.visits.entry(project).or_insert(at);
+        *last = (*last).max(at);
+    }
+
+    /// When `project`, or a folder inside it, was last opened: in an IDE or elsewhere.
+    pub fn last_opened(&self, project: &Path) -> Option<SystemTime> {
+        let ides = self.usage.iter().filter(|u| u.project.starts_with(project)).filter_map(|u| u.last_opened);
+        let visits = self.visits.iter().filter(|(path, _)| path.starts_with(project)).map(|(_, at)| *at);
+        ides.chain(visits).max()
     }
 
     /// Makes `project` always open in `ide`; `None` goes back to the last used one.

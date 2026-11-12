@@ -86,6 +86,8 @@ pub struct ProjectPrefs {
     pub hidden: Vec<String>,
     /// The IDE each project (by path) last opened in through Ultira, and when.
     pub opened: BTreeMap<String, Opened>,
+    /// When Ultira last opened each project (by path) in a terminal or Finder, Unix seconds.
+    pub visited: BTreeMap<String, u64>,
     /// The IDE a project (by path) always opens in ("Set as default").
     pub default_ide: BTreeMap<String, String>,
 }

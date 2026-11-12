@@ -73,7 +73,7 @@ struct Shortcut {
     scope: Scope,
 }
 
-const LISTS: &[&str] = &["home", "tickets", "pulls", "projects", "agents"];
+const LISTS: &[&str] = &["home", "tickets", "pulls", "projects"];
 /// Pages with a row cursor: the lists, and a project's branches.
 const ROWS: &[&str] = &["home", "tickets", "pulls", "projects", "project", "agents"];
 /// Lists with a filter box of their own.
@@ -113,6 +113,8 @@ fn table() -> Vec<Shortcut> {
         s!("k", "K", Prev, Scope::Pages(ROWS), "Previous row"),
         s!("up", "↑", Prev, Scope::Pages(ROWS), "Previous row"),
         s!("enter", "⏎", OpenSelected, Scope::Pages(LISTS), "Open the selected row"),
+        // Leaves Ultira for the agent's app or terminal: the sheet says so, like the row's button.
+        s!("enter", "⏎", OpenSelected, Scope::Pages(&["agents"]), "Bring the selected agent to the front"),
         s!("enter", "⏎", SwitchBranch, Scope::Pages(&["project"]), "Switch to the selected branch (no IDE)"),
         s!("o", "O", OpenInIde, Scope::Pages(&["projects", "project"]), "Open in the preferred IDE"),
         s!("1", "1", TabReview, Scope::Pages(&["pulls"]), "Needs your review"),
@@ -467,9 +469,9 @@ impl Hub {
                     self.preview_pr(id, cx);
                 }
             }
-            // Like a click on the row.
+            // Like the row's jump button; an ended session has none and unfolds what it left.
             View::Agents => match self.agent_cursor().cloned() {
-                Some(agent) if agent.state == ultira_agents::State::Done => self.toggle_agent_changes(&agent, cx),
+                Some(agent) if agent.state == ultira_agents::State::Done => self.toggle_agent_changes(crate::agents::PAGE_PLACE, &agent, cx),
                 Some(agent) => self.open_agent(&agent, cx),
                 None => {}
             },

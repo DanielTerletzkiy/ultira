@@ -53,7 +53,42 @@ pub fn card_header(title: impl Into<SharedString>, subtitle: impl Into<SharedStr
 /// One line that ends in "…" when it doesn't fit; only then does hovering show the whole text.
 pub fn truncated(text: impl Into<SharedString>) -> Div {
     let text: SharedString = text.into();
-    let line = StyledText::new(text.clone());
+    truncated_line(text.clone(), StyledText::new(text))
+}
+
+/// Like [`truncated`], with the `code` ranges (see [`inline_code`]) shaded as code. Same font:
+/// the "…" is placed by the line's own font, so another one would run past the edge.
+pub fn truncated_code(text: impl Into<SharedString>, code: Vec<std::ops::Range<usize>>) -> Div {
+    let text: SharedString = text.into();
+    let shade = HighlightStyle { background_color: Some(tint(TEXT, 0.1)), ..Default::default() };
+    let line = StyledText::new(text.clone()).with_highlights(code.into_iter().map(|range| (range, shade)));
+    truncated_line(text, line)
+}
+
+/// Markdown's `inline code` in a line: the text without its backticks, and where the code is.
+/// An unclosed backtick runs to the end: the line was cut short inside it.
+pub fn inline_code(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut plain = String::with_capacity(text.len());
+    let mut code = Vec::new();
+    let mut open = None;
+    for ch in text.chars() {
+        if ch != '`' {
+            plain.push(ch);
+        } else if let Some(start) = open.take() {
+            if plain.len() > start {
+                code.push(start..plain.len());
+            }
+        } else {
+            open = Some(plain.len());
+        }
+    }
+    if let Some(start) = open.filter(|&start| plain.len() > start) {
+        code.push(start..plain.len());
+    }
+    (plain, code)
+}
+
+fn truncated_line(text: SharedString, line: StyledText) -> Div {
     // What was laid out: the text cut short with "…", or all of it.
     let shown = line.layout().clone();
     let full = text.clone();
@@ -304,18 +339,22 @@ fn icon_button_frame(id: impl Into<ElementId>) -> Stateful<Div> {
 
 /// Borderless icon button for dense rows.
 pub fn ghost_icon(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(30.))
-        .flex_shrink_0()
-        .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_color(c(TEXT_MUTED))
-        .hover(|el| el.bg(c(HOVER)).text_color(c(TEXT)))
-        .child(Icon::new(icon).small())
+    ghost_frame(id).hover(|el| el.bg(c(HOVER)).text_color(c(TEXT))).child(Icon::new(icon).small())
+}
+
+/// [`ghost_icon`] for an action that deletes something: red under the pointer.
+pub fn danger_icon(id: impl Into<ElementId>, icon: IconName) -> Stateful<Div> {
+    ghost_frame(id).hover(|el| el.bg(tint(theme::RED, 0.14)).text_color(c(theme::RED))).child(Icon::new(icon).small())
+}
+
+fn ghost_frame(id: impl Into<ElementId>) -> Stateful<Div> {
+    div().id(id).size(px(30.)).flex_shrink_0().rounded(px(6.)).flex().items_center().justify_center().cursor_pointer().text_color(c(TEXT_MUTED))
+}
+
+/// A fixed place for one of a row's action buttons, empty when the row hasn't that action, so
+/// each action sits in the same column on every row.
+pub fn action_slot(button: Option<impl IntoElement>) -> Div {
+    div().w(px(30.)).flex_shrink_0().children(button)
 }
 
 /// An accent check box, for a toggle row that handles the click itself.
@@ -464,11 +503,24 @@ pub fn warning_banner(errors: &[String], carried: bool) -> Div {
 mod tests {
     use std::time::Duration;
 
-    use super::since;
+    use super::{inline_code, since};
 
     #[test]
     fn ages_read_naturally() {
         let ago = |secs| since(Duration::from_secs(secs));
         assert_eq!([ago(2), ago(12), ago(150), ago(7300)], ["just now", "12 s ago", "2 min ago", "2 h ago"]);
+    }
+
+    #[test]
+    fn backticks_mark_code_and_go() {
+        let code = |text| {
+            let (plain, code) = inline_code(text);
+            (plain, code.into_iter().map(|range| (range.start, range.end)).collect::<Vec<_>>())
+        };
+        assert_eq!(code("Asks to run `go test ./...`"), ("Asks to run go test ./...".into(), vec![(12, 25)]));
+        assert_eq!(code("`a` or `b`, not ``"), ("a or b, not ".into(), vec![(0, 1), (5, 6)]));
+        assert_eq!(code("no code"), ("no code".into(), vec![]));
+        // Cut short inside the code: the rest of the line is code.
+        assert_eq!(code("filters on `nspowner = 'app…"), ("filters on nspowner = 'app…".into(), vec![(11, 29)]));
     }
 }

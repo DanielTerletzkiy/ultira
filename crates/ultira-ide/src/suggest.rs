@@ -254,4 +254,19 @@ mod tests {
         catalog.set_default(p.path(), None);
         assert_eq!(catalog.preferred(p.path()).unwrap().0.id, "zed");
     }
+
+    #[test]
+    fn visits_count_as_use_but_pick_no_ide() {
+        let p = project_with(&["Cargo.toml"]);
+        let mut catalog = Catalog::new(vec![ide("RR"), ide("zed")], vec![]);
+        let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        assert_eq!(catalog.last_opened(p.path()), None);
+        catalog.add_usage(Usage { project: p.path().join("sub"), ide_id: "zed".into(), last_opened: Some(at(10)) });
+        assert_eq!(catalog.last_opened(p.path()), Some(at(10)));
+        catalog.add_visit(p.path().to_path_buf(), at(30));
+        catalog.add_visit(p.path().to_path_buf(), at(20));
+        assert_eq!(catalog.last_opened(p.path()), Some(at(30)));
+        assert_eq!(catalog.preferred(p.path()).unwrap().0.id, "zed");
+        assert_eq!(catalog.used_by(p.path()).len(), 1);
+    }
 }

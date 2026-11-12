@@ -731,12 +731,12 @@ impl Hub {
         let (index, branch) = match self.checkout_target(pr) {
             Ok(target) => target,
             Err(why) => {
-                self.toast(ToastKind::Failed, format!("Can't check out #{}: {why}", pr.number), None);
+                self.toast_about(pr.repo.clone(), ToastKind::Failed, format!("Can't check out #{}: {why}", pr.number), None);
                 return;
             }
         };
         let project = &self.projects[index];
-        let (repo, ide) = (project.path.clone(), project.preferred.as_ref().map(|(id, _)| id.clone()));
+        let (repo, ide, name) = (project.path.clone(), project.preferred.as_ref().map(|(id, _)| id.clone()), project.name.clone());
         let catalog = self.catalog.clone();
         // An agent's checkout never changes under it: no fast-forward there.
         let held: Vec<PathBuf> = self.agents.iter().filter(|a| a.state != State::Done).map(|a| a.cwd.clone()).collect();
@@ -761,12 +761,12 @@ impl Hub {
                         };
                         let open = ToastAction::new("Reveal", move |_, cx| crate::sandbox::reveal(cx, &path));
                         match ide.and_then(|ide| this.launch_ide(&ide, opened.checkout.path())) {
-                            Some(Ok(ide)) => this.toast(ToastKind::Done, format!("{branch}: {place} · opening in {ide}"), Some(open)),
-                            Some(Err(err)) => this.toast(ToastKind::Failed, format!("{branch}: {place}. {err}"), Some(open)),
-                            None => this.toast(ToastKind::Done, format!("{branch}: {place}"), Some(open)),
+                            Some(Ok(ide)) => this.toast_about(&name, ToastKind::Done, format!("{branch}: {place} · opening in {ide}"), Some(open)),
+                            Some(Err(err)) => this.toast_about(&name, ToastKind::Failed, format!("{branch}: {place}. {err}"), Some(open)),
+                            None => this.toast_about(&name, ToastKind::Done, format!("{branch}: {place}"), Some(open)),
                         }
                     }
-                    Err(err) => this.toast(ToastKind::Failed, format!("Couldn't check out {branch}: {err}"), None),
+                    Err(err) => this.toast_about(&name, ToastKind::Failed, format!("Couldn't check out {branch}: {err}"), None),
                 }
             },
         );
@@ -785,16 +785,16 @@ impl Hub {
 
     pub(crate) fn approve_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
         if let Err(why) = self.can_approve(pr) {
-            self.toast(ToastKind::Failed, format!("Can't approve #{}: {why}", pr.number), None);
+            self.toast_about(pr.repo.clone(), ToastKind::Failed, format!("Can't approve #{}: {why}", pr.number), None);
             return;
         }
         let forges = self.forges.clone();
         let target = pr.clone();
-        let label = format!("#{} {}", pr.number, pr.title);
+        let (label, repo) = (format!("#{} {}", pr.number, pr.title), pr.repo.clone());
         self.background(cx, move || forges.approve(&target).map_err(|e| write_hint(&e, target.provider)), move |this, result, cx| {
             match result {
-                Ok(()) => this.toast(ToastKind::Done, format!("Approved {label}"), None),
-                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't approve {label}: {err}"), None),
+                Ok(()) => this.toast_about(repo, ToastKind::Done, format!("Approved {label}"), None),
+                Err(err) => this.toast_about(repo, ToastKind::Failed, format!("Couldn't approve {label}: {err}"), None),
             }
             this.load_pr_overview(cx);
         });
@@ -819,7 +819,7 @@ impl Hub {
     /// pushed would be left out, so then it offers to push them first.
     pub(crate) fn merge_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
         if pr.standing() != Standing::Ready {
-            self.toast(ToastKind::Failed, format!("#{} isn't ready to merge: {}", pr.number, standing_note(pr, &self.me_names())), None);
+            self.toast_about(pr.repo.clone(), ToastKind::Failed, format!("#{} isn't ready to merge: {}", pr.number, standing_note(pr, &self.me_names())), None);
             cx.notify();
             return;
         }
@@ -884,7 +884,7 @@ impl Hub {
 
     fn merge_now(&mut self, pr: PullRequest, strategy: MergeStrategy, cx: &mut Context<Self>) {
         let forges = self.forges.clone();
-        let label = format!("#{} {}", pr.number, pr.title);
+        let (label, repo) = (format!("#{} {}", pr.number, pr.title), pr.repo.clone());
         let into = pr.target_branch.as_deref().map(|t| format!(" into {t}")).unwrap_or_default();
         let done = format!("Merged {label}{into} ({})", strategy.label);
         let busy = format!("Merging {label}…");
@@ -892,8 +892,8 @@ impl Hub {
         self.background(cx, move || forges.merge(&pr, &strategy).map_err(|e| write_hint(&e, pr.provider)), move |this, result, cx| {
             this.settle_message(&busy);
             match result {
-                Ok(()) => this.toast(ToastKind::Done, done, None),
-                Err(err) => this.toast(ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
+                Ok(()) => this.toast_about(repo, ToastKind::Done, done, None),
+                Err(err) => this.toast_about(repo, ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
             }
             this.load_pr_overview(cx);
             this.load_prs(cx);

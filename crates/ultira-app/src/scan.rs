@@ -22,8 +22,9 @@ pub struct Project {
     pub ides: Vec<Suggestion>,
     /// Every other installed IDE.
     pub other_ides: Vec<String>,
-    /// When an IDE last opened it, through Ultira or on its own. The git index changing only
-    /// counts for projects no IDE ever opened: any git command (yours or a tool's) touches it.
+    /// When it was last opened: in an IDE (through Ultira or on its own), or by Ultira in a
+    /// terminal or Finder. Nothing else counts: git commands (yours, a tool's) and changing the
+    /// list (hiding, rescanning) aren't using it.
     pub last_used: Option<SystemTime>,
     /// How many IDE history entries point at it (subfolders, worktrees and Ultira's own included).
     pub ide_uses: usize,
@@ -109,6 +110,9 @@ fn catalog(prefs: &ProjectPrefs) -> Catalog {
     for (path, ide) in &prefs.default_ide {
         catalog.set_default(Path::new(path), Some(ide.clone()));
     }
+    for (path, at) in &prefs.visited {
+        catalog.add_visit(PathBuf::from(path), UNIX_EPOCH + Duration::from_secs(*at));
+    }
     catalog
 }
 
@@ -192,8 +196,7 @@ impl Project {
             self.other_ides = others;
         }
 
-        let usage: Vec<_> = catalog.usage.iter().filter(|u| u.project.starts_with(path)).collect();
-        self.ide_uses = usage.len();
-        self.last_used = usage.iter().filter_map(|u| u.last_opened).max().or_else(|| std::fs::metadata(path.join(".git/index")).and_then(|m| m.modified()).ok());
+        self.ide_uses = catalog.usage.iter().filter(|u| u.project.starts_with(path)).count();
+        self.last_used = catalog.last_opened(path);
     }
 }

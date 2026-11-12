@@ -147,31 +147,37 @@ impl Hub {
     /// Push while commits wait for it, and Create PR unless an open, draft or merged one exists
     /// or the branch is merged or its remote branch gone.
     pub(crate) fn branch_actions(&self, id: &str, n: usize, project: usize, branch: &str, cx: &mut Context<Self>) -> Div {
+        h_flex().children(self.push_button(id, n, project, branch, cx)).children(self.create_pr_button(id, n, project, branch, cx))
+    }
+
+    /// Push, while the branch has commits its upstream lacks.
+    pub(crate) fn push_button(&self, id: &str, n: usize, project: usize, branch: &str, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let ahead = self.to_push(project, branch);
+        let push_branch = branch.to_string();
+        (ahead > 0).then(|| {
+            ui::ghost_icon(SharedString::from(format!("{id}-push-{n}")), IconName::CloudUpload)
+                .tooltip_text(format!("Push {ahead} commit{} to origin", if ahead == 1 { "" } else { "s" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.push_branch(project, push_branch.clone(), cx);
+                }))
+        })
+    }
+
+    /// Create PR, unless an open, draft or merged one exists or the branch is merged or its
+    /// remote branch gone.
+    pub(crate) fn create_pr_button(&self, id: &str, n: usize, project: usize, branch: &str, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let gone = self.projects[project].status.as_ref().and_then(|s| s.branch_info.get(branch)).is_some_and(|i| i.upstream_gone);
         let creatable = !gone && !self.branch_finished(project, branch) && self.pr_for_branch(project, branch).is_none_or(|pr| pr.state == PrState::Declined);
-        let (push_branch, pr_branch) = (branch.to_string(), branch.to_string());
-        h_flex()
-            .when(ahead > 0, |el| {
-                el.child(
-                    ui::ghost_icon(SharedString::from(format!("{id}-push-{n}")), IconName::CloudUpload)
-                        .tooltip_text(format!("Push {ahead} commit{} to origin", if ahead == 1 { "" } else { "s" }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.push_branch(project, push_branch.clone(), cx);
-                        })),
-                )
-            })
-            .when(creatable, |el| {
-                el.child(
-                    ui::ghost_icon(SharedString::from(format!("{id}-create-pr-{n}")), IconName::GitPullRequestCreate)
-                        .tooltip_text("Create pull request")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.open_pr_dialog(project, pr_branch.clone(), window, cx);
-                        })),
-                )
-            })
+        let pr_branch = branch.to_string();
+        creatable.then(|| {
+            ui::ghost_icon(SharedString::from(format!("{id}-create-pr-{n}")), IconName::GitPullRequestCreate)
+                .tooltip_text("Create pull request")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_pr_dialog(project, pr_branch.clone(), window, cx);
+                }))
+        })
     }
 
     /// Where `branch` lives in the project, and what opening it (`open`: in the IDE) or switching

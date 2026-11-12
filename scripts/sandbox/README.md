@@ -285,6 +285,7 @@ using it (`sbx start` warns when it is more than 6 hours old).
   approve/merge, Bitbucket Data Center and Jira's own UI (`/browse/…`) aren't modeled.
 - Don't move a sandbox folder: worktrees and configs contain absolute paths.
 - To look at a sandbox's repos by hand, use `HOME=SBX/home GIT_OPTIONAL_LOCKS=0 git …` (as Ultira
-  does): a plain `git status` rewrites `.git/index`, and Ultira takes the index time as the
-  project's "last used" time.
+  does): a plain `git status` rewrites `.git/index`. Ultira's "Last used" never comes from git:
+  only from the IDE histories and Ultira's own opens (IDE, terminal, Finder), so data-pipeline and
+  mobile-app, which no IDE opened, show "—" until you open them.
 - Several sandboxes can run at once (own port, sockets, processes).

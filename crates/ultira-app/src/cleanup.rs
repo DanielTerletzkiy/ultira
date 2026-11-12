@@ -165,7 +165,7 @@ impl Hub {
         self.removals.insert(path.clone(), Removal::Running);
         cx.notify();
         let key = path.clone();
-        let repo = self.projects[project].path.clone();
+        let (repo, name) = (self.projects[project].path.clone(), self.projects[project].name.clone());
         let shown = crate::projects::short_home(&path);
         self.background(
             cx,
@@ -185,7 +185,7 @@ impl Hub {
                     (Ok(_), None) => (ToastKind::Done, format!("Removed the worktree {shown}")),
                     (Err(err), _) => (ToastKind::Failed, format!("Couldn't remove {shown}: {err}")),
                 };
-                this.toast(kind, text, None);
+                this.toast_about(name, kind, text, None);
                 this.refresh_projects(vec![repo.clone()], cx);
                 // An agent still in there has nothing left to work in.
                 this.refresh_agents(cx);

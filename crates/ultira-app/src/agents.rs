@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::{Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use notify::{RecursiveMode, Watcher};
@@ -31,6 +32,13 @@ pub(crate) const LAUNCH_CHOICES: &[(&str, &str)] = &[("desktop", "Desktop app"),
 pub(crate) const TERMINALS: &[(&str, &str)] = &[("iterm2", "iTerm2"), ("terminal", "Terminal"), ("ghostty", "Ghostty"), ("warp", "Warp"), ("wezterm", "WezTerm")];
 pub(crate) const NOTIFY_CHOICES: &[(&str, &str)] = &[("off", "Off"), ("cli", "Terminal agents"), ("all", "All agents")];
 const HOME_ROWS: usize = 6;
+/// Where agent rows are listed; each place unfolds its own rows (see [`AgentsPage`]).
+pub(crate) const HOME_PLACE: &str = "home-agent";
+pub(crate) const PAGE_PLACE: &str = "agents-page";
+pub(crate) const PROJECT_PLACE: &str = "project-agent";
+const LEFT_PLACE: &str = "left";
+/// The jump button's width on roomy rows, so the state column lines up whatever it says.
+const JUMP_WIDTH: f32 = 112.;
 /// Ended sessions stay listed (as Done) this long, so you see what they left behind.
 const DONE_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 /// A finished turn is only worth a notification after working at least this long.
@@ -119,8 +127,53 @@ impl AgentFilter {
     }
 }
 
-/// The Agents page's filters and keyboard cursor, and the agent whose changes are unfolded
-/// (wherever its row is).
+/// How many agents each filter keeps, counted in one place: the page header, the sidebar, the
+/// rail badge and Home all show these, so they agree.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentCounts {
+    filters: [usize; AgentFilter::ALL.len()],
+    /// Of those needing you, the ones that stalled.
+    stalled: usize,
+}
+
+impl AgentCounts {
+    pub(crate) fn of<'a>(agents: impl IntoIterator<Item = &'a Agent>) -> Self {
+        let mut counts = AgentCounts::default();
+        for agent in agents {
+            for (n, filter) in counts.filters.iter_mut().zip(AgentFilter::ALL) {
+                *n += usize::from(filter.matches(agent));
+            }
+            counts.stalled += usize::from(agent.state == State::Stalled);
+        }
+        counts
+    }
+
+    pub(crate) fn get(&self, filter: AgentFilter) -> usize {
+        AgentFilter::ALL.iter().position(|f| *f == filter).map_or(0, |i| self.filters[i])
+    }
+
+    /// "2 need you (1 stalled) · 1 working · 1 ended", in the sidebar's words.
+    pub(crate) fn summary(&self) -> String {
+        let parts: Vec<String> = AgentFilter::ALL
+            .into_iter()
+            .filter(|f| *f != AgentFilter::All)
+            .filter_map(|filter| {
+                let n = self.get(filter);
+                (n > 0).then(|| match filter {
+                    AgentFilter::NeedsYou => {
+                        let stalled = if self.stalled > 0 { format!(" ({} stalled)", self.stalled) } else { String::new() };
+                        format!("{n} {}{stalled}", if n == 1 { "needs you" } else { "need you" })
+                    }
+                    _ => format!("{n} {}", filter.label().to_lowercase()),
+                })
+            })
+            .collect();
+        if parts.is_empty() { "none running".into() } else { parts.join(" · ") }
+    }
+}
+
+/// The Agents page's filters and keyboard cursor, and, per place agents are listed (Home, this
+/// page, a ticket's or a project's), the one agent whose changes are unfolded there.
 #[derive(Default)]
 pub(crate) struct AgentsPage {
     pub(crate) filter: AgentFilter,
@@ -128,9 +181,24 @@ pub(crate) struct AgentsPage {
     pub(crate) project: Option<PathBuf>,
     /// Session id under the keyboard cursor.
     pub(crate) cursor: Option<String>,
-    /// Session id, and its changes once read.
-    changes: Option<(String, Option<Changes>)>,
+    /// By place, the unfolded session's id and its changes once read.
+    unfolded: HashMap<&'static str, (String, Option<Changes>)>,
 }
+
+/// Where bringing an agent to the front takes you, named on its row before anyone clicks.
+pub(crate) enum Jump {
+    /// The desktop app, through its link to the session.
+    App(String),
+    /// The terminal tab it runs in, with the terminal app's name when Ultira found it.
+    Terminal(Option<&'static str>),
+    /// A desktop session the app gave no link: the ticket it works on…
+    Ticket(String),
+    /// …else its project.
+    Project(usize),
+}
+
+/// What an agent row's ⋯ menu item does with the session.
+type MenuAction = Rc<dyn Fn(&mut Hub, &Agent, &mut Context<Hub>)>;
 
 /// What an agent's checkout holds that isn't on the server.
 struct Changes {
@@ -155,6 +223,8 @@ pub(crate) struct AgentTracking {
     /// Dismissed sessions that left uncommitted or unpushed work: their project page keeps
     /// listing them until the checkout is clean.
     left_behind: Vec<Agent>,
+    /// The terminal app each terminal session (by pid) runs in, looked up once per session.
+    terminals: HashMap<u32, Option<&'static str>>,
 }
 
 impl Hub {
@@ -206,6 +276,7 @@ impl Hub {
         let stalled = Duration::from_secs(u64::from(self.config.agents.stalled_minutes.max(1)) * 60);
         let ended: Vec<Agent> = self.agents.iter().filter(|a| a.state == State::Done).cloned().collect();
         let left: Vec<Agent> = self.agent_tracking.left_behind.clone();
+        let known: Vec<u32> = self.agent_tracking.terminals.keys().copied().collect();
         self.background(
             cx,
             move || {
@@ -221,16 +292,21 @@ impl Hub {
                 };
                 // A session whose folder went away (its worktree was removed) has nothing left
                 // to work in, even while it stays open.
-                let (live, gone) = sources.list(stalled).into_iter().partition(|a| a.cwd.exists());
-                (live, gone, reread(ended), reread(left))
+                let (live, gone): (Vec<Agent>, Vec<Agent>) = sources.list(stalled).into_iter().partition(|a| a.cwd.exists());
+                let new: Vec<u32> = live.iter().filter(|a| a.surface == Surface::Cli).filter_map(|a| a.pid).filter(|pid| !known.contains(pid)).collect();
+                let terminals = if new.is_empty() { Vec::new() } else { ultira_agents::terminal_apps(&new) };
+                (live, gone, reread(ended), reread(left), terminals)
             },
-            |this, (live, gone, ended, left), cx| {
+            |this, (live, gone, ended, left, terminals), cx| {
                 this.agent_tracking.refreshing = false;
                 // Dismissed meanwhile: kept as they were until the next read.
                 let kept = std::mem::take(&mut this.agent_tracking.left_behind);
                 this.agent_tracking.left_behind =
                     kept.into_iter().map(|a| left.iter().find(|l| l.session_id == a.session_id).cloned().unwrap_or(a)).filter(left_work).collect();
                 let agents = this.merge_agents(live, gone, ended);
+                let tracking = &mut this.agent_tracking;
+                tracking.terminals.extend(terminals);
+                tracking.terminals.retain(|pid, _| agents.iter().any(|a| a.pid == Some(*pid)));
                 this.notify_agent_changes(&agents, cx);
                 if this.agents != agents {
                     this.agents = agents;
@@ -445,31 +521,66 @@ impl Hub {
     }
 
     pub(crate) fn agents_needing_you(&self) -> Vec<&Agent> {
-        // Done sessions are history, never "needs you".
-        self.shown_agents().filter(|a| matches!(a.state, State::NeedsInput | State::Stalled)).collect()
+        self.shown_agents().filter(|a| AgentFilter::NeedsYou.matches(a)).collect()
     }
 
-    /// Brings the session to the front: the desktop app's own link, or the terminal tab it runs
-    /// in. An ended session has nothing to bring up: the Agents page unfolds what it left.
+    /// The counts of every agent listed (all but the dismissed ones).
+    pub(crate) fn agent_counts(&self) -> AgentCounts {
+        AgentCounts::of(self.shown_agents())
+    }
+
+    /// Where bringing the session to the front goes. An ended one has nothing to bring up.
+    pub(crate) fn jump(&self, agent: &Agent) -> Option<Jump> {
+        if agent.state == State::Done {
+            return None;
+        }
+        if let Some(url) = agent.open_url() {
+            return Some(Jump::App(url));
+        }
+        if agent.surface == Surface::Cli {
+            return Some(Jump::Terminal(agent.pid.and_then(|pid| self.agent_tracking.terminals.get(&pid).copied().flatten())));
+        }
+        // A desktop session the app gave no id: where it works is the closest.
+        match agent.issue_key() {
+            Some(key) => Some(Jump::Ticket(key)),
+            None => self.agent_project(agent).map(Jump::Project),
+        }
+    }
+
+    /// The jump's icon, its name on a row ("Claude app", "iTerm") and what it does.
+    pub(crate) fn jump_words(&self, agent: &Agent, jump: &Jump) -> (IconName, String, String) {
+        let tool = agent.tool.name();
+        match jump {
+            Jump::App(_) => (IconName::AppWindow, format!("{tool} app"), format!("Open the session in the {tool} app")),
+            Jump::Terminal(Some(app)) => (IconName::SquareTerminal, app.to_string(), format!("Bring its {app} tab to the front")),
+            Jump::Terminal(None) => (IconName::SquareTerminal, "Terminal".into(), "Bring its terminal tab to the front".into()),
+            Jump::Ticket(key) => (IconName::Ticket, key.clone(), format!("Open {key}, where it works")),
+            Jump::Project(i) => (IconName::FolderGit2, "Project".into(), format!("Open {}, where it works", self.projects[*i].name)),
+        }
+    }
+
+    /// Brings the session to the front (see [`Hub::jump`]). An ended session has nothing to
+    /// bring up: the Agents page unfolds what it left.
     pub(crate) fn open_agent(&mut self, agent: &Agent, cx: &mut Context<Self>) {
         if agent.state == State::Done {
             self.agents_page.filter = AgentFilter::All;
             self.agents_page.project = None;
             self.agents_page.cursor = Some(agent.session_id.clone());
             self.go_to(View::Agents, cx);
-            if !self.agents_page.changes.as_ref().is_some_and(|(id, _)| *id == agent.session_id) {
-                self.toggle_agent_changes(agent, cx);
+            if !self.unfolded(PAGE_PLACE, agent) {
+                self.toggle_agent_changes(PAGE_PLACE, agent, cx);
             }
-        } else if let Some(url) = agent.open_url() {
-            crate::sandbox::open_url(cx, &url);
-        } else if agent.surface == Surface::Cli {
-            self.focus_terminal(agent, cx);
-        } else if let Some(key) = agent.issue_key() {
-            // A desktop session the app gave no id: where it works is the closest.
-            self.open_ticket(key, cx);
-        } else if let Some(index) = self.agent_project(agent) {
-            self.set_view(View::Projects, cx);
-            self.open_project(index, cx);
+            return;
+        }
+        match self.jump(agent) {
+            Some(Jump::App(url)) => crate::sandbox::open_url(cx, &url),
+            Some(Jump::Terminal(_)) => self.focus_terminal(agent, cx),
+            Some(Jump::Ticket(key)) => self.open_ticket(key, cx),
+            Some(Jump::Project(index)) => {
+                self.set_view(View::Projects, cx);
+                self.open_project(index, cx);
+            }
+            None => {}
         }
     }
 
@@ -509,21 +620,26 @@ impl Hub {
         });
     }
 
-    /// Unfolds (or folds) the files an agent's checkout has uncommitted and the commits it
-    /// didn't push.
-    pub(crate) fn toggle_agent_changes(&mut self, agent: &Agent, cx: &mut Context<Self>) {
-        if self.agents_page.changes.as_ref().is_some_and(|(id, _)| *id == agent.session_id) {
-            self.agents_page.changes = None;
+    /// Whether the agent's changes are unfolded at `place`.
+    fn unfolded(&self, place: &str, agent: &Agent) -> bool {
+        self.agents_page.unfolded.get(place).is_some_and(|(id, _)| *id == agent.session_id)
+    }
+
+    /// Unfolds (or folds) at `place` the files an agent's checkout has uncommitted and the
+    /// commits it didn't push. Other places keep theirs as they are.
+    pub(crate) fn toggle_agent_changes(&mut self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) {
+        if self.unfolded(place, agent) {
+            self.agents_page.unfolded.remove(place);
             cx.notify();
             return;
         }
         let (id, cwd) = (agent.session_id.clone(), agent.cwd.clone());
-        self.agents_page.changes = Some((id.clone(), None));
+        self.agents_page.unfolded.insert(place, (id.clone(), None));
         self.background(
             cx,
             move || Changes { files: ultira_git::changed_files(&cwd), commits: ultira_git::unpushed_commits(&cwd) },
             move |this, changes, _| {
-                if let Some((open, slot)) = this.agents_page.changes.as_mut()
+                if let Some((open, slot)) = this.agents_page.unfolded.get_mut(place)
                     && *open == id
                 {
                     *slot = Some(changes);
@@ -553,41 +669,40 @@ impl Hub {
     }
 
     /// An agent: what it is, where it works, what it asks or said last, how it's doing. A click
-    /// brings it to the front (an ended one unfolds what it left), ⋯ has the rest.
+    /// unfolds what it changed (here only, see [`AgentsPage`]); the button next to ⋯ names where
+    /// the session is and brings it to the front; ⋯ has the rest.
     pub(crate) fn render_agent(&self, place: &'static str, agent: &Agent, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         let hex = state_hex(agent.state);
         let target = agent.clone();
-        let done = agent.state == State::Done;
         let since = agent.last_activity.map(crate::tickets::ago_time).unwrap_or_default();
         let left = outcome(agent).filter(|_| matches!(agent.state, State::Done | State::Idle | State::Stalled));
         let said = match agent.ask() {
-            Some(ask) => Some((ask, AMBER)),
-            None => agent.last_message.as_ref().map(|m| (format!("“{m}”"), TEXT_MUTED)),
-        };
-        let click = match (&agent.surface, agent.open_url()) {
-            _ if done => "click to see what it left".to_string(),
-            (_, Some(_)) => format!("click to open it in the {} desktop app", agent.tool.name()),
-            (Surface::Cli, _) => "click to bring its terminal to the front".to_string(),
-            _ => "click to see where it works".to_string(),
+            Some(ask) => Some(said_line(&ask, false).text_color(c(AMBER))),
+            None => agent.last_message.as_ref().map(|m| said_line(m, true).text_color(c(TEXT_MUTED))),
         };
         let row = ui::table_row(SharedString::from(format!("{place}-{}", agent.session_id)), selected)
             .min_h(px(54.))
             .py_2()
             .on_click(cx.listener(move |this, _, _, cx| {
-                if target.state == State::Done {
-                    this.toggle_agent_changes(&target, cx);
-                } else {
-                    this.open_agent(&target, cx);
+                if place == PAGE_PLACE {
+                    this.agents_page.cursor = Some(target.session_id.clone());
                 }
+                this.toggle_agent_changes(place, &target, cx);
             }))
-            .child(ui::icon_tile(tool_icon(agent.tool), hex, 32.))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .child(Icon::new(if self.unfolded(place, agent) { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall().text_color(c(TEXT_FAINT)))
+                    .child(ui::icon_tile(tool_icon(agent.tool), hex, 32.)),
+            )
             .child(
                 v_flex()
                     .id(SharedString::from(format!("{place}-about-{}", agent.session_id)))
                     .flex_1()
                     .min_w_0()
-                    // Not on the whole row: it would cover the ⋯ menu.
-                    .tooltip_text(format!("{}\n{}\n{} · {} · {click}", agent.title(), self.agent_place(agent), agent.tool.name(), agent.doing()))
+                    // Not on the whole row: it would cover the buttons.
+                    .tooltip_text(format!("{}\n{}\n{} · {}\nClick to see what it changed", agent.title(), self.agent_place(agent), agent.tool.name(), agent.doing()))
                     .child(div().text_size(px(15.)).font_medium().truncate().child(agent.title()))
                     // What it left comes first: the place may be cut, that mustn't be.
                     .child(
@@ -598,7 +713,7 @@ impl Hub {
                             .when_some(left, |el, (text, hex)| el.child(div().flex_shrink_0().text_color(c(hex)).child(text)).child(div().text_color(c(TEXT_FAINT)).child("·")))
                             .child(div().min_w_0().text_color(c(TEXT_FAINT)).truncate().child(self.agent_place(agent))),
                     )
-                    .when_some(said, |el, (text, hex)| el.child(ui::truncated(text).text_size(px(13.)).text_color(c(hex)))),
+                    .when_some(said, |el, said| el.child(said.text_size(px(13.)))),
             )
             .child(
                 v_flex()
@@ -608,15 +723,35 @@ impl Hub {
                     .child(ui::dot_pill(agent.state.label(), hex))
                     .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(since)),
             )
-            .child(self.agent_menu(place, agent, cx));
-        v_flex().flex_shrink_0().child(row).when_some(self.render_agent_changes(agent, cx), |el, changes| el.child(changes)).into_any_element()
+            .child(h_flex().flex_shrink_0().gap_1().child(self.jump_button(place, agent, cx)).child(self.agent_menu(place, agent, cx)));
+        v_flex().flex_shrink_0().child(row).when_some(self.render_agent_changes(place, agent, cx), |el, changes| el.child(changes)).into_any_element()
+    }
+
+    /// The button that brings the session to the front, named after where it is ("Claude app",
+    /// "iTerm"); narrow lists show its icon alone. Enter does the same on the Agents page. Its
+    /// place stays empty for an ended session.
+    fn jump_button(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> Div {
+        let roomy = matches!(place, PAGE_PLACE | PROJECT_PLACE);
+        let button = self.jump(agent).map(|jump| {
+            let (icon, name, what) = self.jump_words(agent, &jump);
+            let id = SharedString::from(format!("{place}-jump-{}", agent.session_id));
+            let button = if roomy { ui::outline_button(id, Some(icon), name).w_full().h(px(28.)).px_2().justify_center().text_size(px(13.)) } else { ui::ghost_icon(id, icon) };
+            let button = if place == PAGE_PLACE { button.tooltip_key(what, "⏎") } else { button.tooltip_text(what) };
+            let target = agent.clone();
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_agent(&target, cx);
+            }))
+        });
+        if roomy { div().w(px(JUMP_WIDTH)).flex_shrink_0().children(button) } else { ui::action_slot(button) }
     }
 
     /// ⋯ on an agent's row: everything that can be done with the session.
     fn agent_menu(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = cx.entity().downgrade();
+        let unfolded = self.unfolded(place, agent);
+        let jump = self.jump(agent).map(|jump| self.jump_words(agent, &jump));
         let agent = agent.clone();
-        let unfolded = self.agents_page.changes.as_ref().is_some_and(|(id, _)| *id == agent.session_id);
         let id = SharedString::from(format!("{place}-menu-{}", agent.session_id));
         div()
             .id(id.clone())
@@ -624,32 +759,33 @@ impl Hub {
             // The row's own click must not fire under the menu.
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(Button::new(id).ghost().small().icon(IconName::Ellipsis).tooltip("More").dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let item = |label: &'static str, icon: IconName, run: fn(&mut Hub, &Agent, &mut Context<Hub>)| {
+                let item = |label: SharedString, icon: IconName, run: MenuAction| {
                     let (hub, agent) = (hub.clone(), agent.clone());
                     PopupMenuItem::new(label).icon(icon).on_click(move |_, _, cx| {
                         hub.update(cx, |this, cx| run(this, &agent, cx)).ok();
                     })
                 };
                 let mut menu = menu;
-                if agent.state != State::Done {
-                    menu = menu.item(item("Bring to front", IconName::AppWindow, Hub::open_agent));
-                } else if agent.status != FOLDER_GONE {
-                    menu = menu.item(item("Resume in a new terminal", IconName::SquareTerminal, Hub::resume_in_terminal));
+                if let Some((icon, _, what)) = &jump {
+                    menu = menu.item(item(what.clone().into(), *icon, Rc::new(Hub::open_agent)));
+                } else if agent.state == State::Done && agent.status != FOLDER_GONE {
+                    menu = menu.item(item("Resume in a new terminal".into(), IconName::SquareTerminal, Rc::new(Hub::resume_in_terminal)));
                 }
+                let toggle = Rc::new(move |this: &mut Hub, agent: &Agent, cx: &mut Context<Hub>| this.toggle_agent_changes(place, agent, cx));
                 menu = menu
-                    .item(item("Copy resume command", IconName::Copy, Hub::copy_resume_command))
-                    .item(item(if unfolded { "Hide changes" } else { "Show changes" }, IconName::FileDiff, Hub::toggle_agent_changes));
+                    .item(item("Copy resume command".into(), IconName::Copy, Rc::new(Hub::copy_resume_command)))
+                    .item(item(if unfolded { "Hide changes" } else { "Show changes" }.into(), IconName::FileDiff, toggle));
                 if matches!(agent.state, State::Done | State::Idle | State::Stalled) {
-                    menu = menu.separator().item(item("Dismiss", IconName::X, |this, agent, cx| this.dismiss_agents(vec![agent.clone()], cx)));
+                    menu = menu.separator().item(item("Dismiss".into(), IconName::X, Rc::new(|this: &mut Hub, agent: &Agent, cx: &mut Context<Hub>| this.dismiss_agents(vec![agent.clone()], cx))));
                 }
                 menu
             }))
     }
 
-    /// The unfolded changes under an agent's row: uncommitted files, unpushed commits.
-    fn render_agent_changes(&self, agent: &Agent, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The unfolded changes under an agent's row at `place`: uncommitted files, unpushed commits.
+    fn render_agent_changes(&self, place: &str, agent: &Agent, cx: &mut Context<Self>) -> Option<AnyElement> {
         const SHOWN: usize = 12;
-        let (id, changes) = self.agents_page.changes.as_ref()?;
+        let (id, changes) = self.agents_page.unfolded.get(place)?;
         if *id != agent.session_id {
             return None;
         }
@@ -688,7 +824,8 @@ impl Hub {
         Some(
             v_flex()
                 .flex_shrink_0()
-                .pl(px(72.))
+                // Under the text: past the chevron, the tile and the gaps.
+                .pl(px(88.))
                 .pr_5()
                 .pb_3()
                 .gap_2()
@@ -705,25 +842,13 @@ impl Hub {
         )
     }
 
-    fn agent_counts(agents: &[&Agent]) -> String {
-        let count = |s: State| agents.iter().filter(|a| a.state == s).count();
-        let mut parts = Vec::new();
-        for state in [State::NeedsInput, State::Stalled, State::Working, State::Idle, State::Done] {
-            let n = count(state);
-            if n > 0 {
-                parts.push(format!("{n} {}", state.label().to_lowercase()));
-            }
-        }
-        if parts.is_empty() { "none running".into() } else { parts.join(" · ") }
-    }
-
     /// Home: every running agent, most urgent first.
     pub(crate) fn render_home_agents(&self, cx: &mut Context<Self>) -> AnyElement {
         let all: Vec<&Agent> = self.shown_agents().collect();
-        let rows: Vec<AnyElement> = all.iter().take(HOME_ROWS).map(|a| self.render_agent("home-agent", a, false, cx)).collect();
+        let rows: Vec<AnyElement> = all.iter().take(HOME_ROWS).map(|a| self.render_agent(HOME_PLACE, a, false, cx)).collect();
         ui::card()
             .flex_shrink_0()
-            .child(ui::card_header("Agents", Self::agent_counts(&all)).when(!all.is_empty(), |el| {
+            .child(ui::card_header("Agents", self.agent_counts().summary()).when(!all.is_empty(), |el| {
                 el.child(
                     ui::outline_button("all-agents", None, "View all")
                         .tooltip_key("Every agent, with filters", "⌘5")
@@ -766,7 +891,7 @@ impl Hub {
         let all: Vec<&Agent> = self.shown_agents().collect();
         let listed = self.listed_agents();
         let ended: Vec<Agent> = listed.iter().filter(|a| a.state == State::Done).map(|a| (*a).clone()).collect();
-        let header = crate::shell::page_header("Agents", Self::agent_counts(&all)).when(!ended.is_empty(), |el| {
+        let header = crate::shell::page_header("Agents", self.agent_counts().summary()).when(!ended.is_empty(), |el| {
             el.child(
                 ui::outline_button("dismiss-ended", Some(IconName::X), format!("Dismiss {} ended", ended.len()))
                     .tooltip_text("Hide the sessions that ended. What they left uncommitted or unpushed stays listed on their project's page.")
@@ -774,7 +899,7 @@ impl Hub {
             )
         });
         let cursor = self.agents_page.cursor.as_deref();
-        let rows: Vec<AnyElement> = listed.iter().map(|a| self.render_agent("agents-page", a, cursor == Some(a.session_id.as_str()), cx)).collect();
+        let rows: Vec<AnyElement> = listed.iter().map(|a| self.render_agent(PAGE_PLACE, a, cursor == Some(a.session_id.as_str()), cx)).collect();
         let card = ui::card().map(|el| {
             if self.agent_sources.is_empty() {
                 el.child(ui::empty(IconName::Bot, "No agent tools found", "Claude Code sessions show up here as soon as it runs."))
@@ -799,11 +924,11 @@ impl Hub {
     /// The Agents page's sidebar: by state, then by project.
     pub(crate) fn render_agent_filters(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let all: Vec<&Agent> = self.shown_agents().collect();
+        let counts = self.agent_counts();
         let mut out = vec![ui::section_label("Show").into_any_element()];
         for filter in AgentFilter::ALL {
-            let n = all.iter().filter(|a| filter.matches(a)).count();
             out.push(
-                ui::nav_item(SharedString::from(format!("agent-filter-{filter:?}")), filter.icon(), filter.label(), Some(n), self.agents_page.filter == filter)
+                ui::nav_item(SharedString::from(format!("agent-filter-{filter:?}")), filter.icon(), filter.label(), Some(counts.get(filter)), self.agents_page.filter == filter)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.agents_page.filter = filter;
                         cx.notify();
@@ -844,7 +969,7 @@ impl Hub {
                 .id(SharedString::from(format!("{place}-agent-{key}")))
                 .flex_shrink_0()
                 .tooltip_text(format!("{}: {}", agent.tool.name(), agent.ask().unwrap_or_else(|| agent.doing())))
-                .child(gpui_kit::component::Icon::new(tool_icon(agent.tool)).xsmall().text_color(c(state_hex(agent.state)))),
+                .child(Icon::new(tool_icon(agent.tool)).xsmall().text_color(c(state_hex(agent.state)))),
         )
     }
 
@@ -859,10 +984,11 @@ impl Hub {
             .map(|agent| {
                 let (target, forget) = (agent.clone(), agent.session_id.clone());
                 let what = outcome(agent).map(|(t, _)| t).unwrap_or_default();
+                let chevron = if self.unfolded(LEFT_PLACE, agent) { IconName::ChevronDown } else { IconName::ChevronRight };
                 let row = ui::table_row(SharedString::from(format!("left-{}", agent.session_id)), false)
                     .tooltip_text("Click to see the files and commits")
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_agent_changes(&target, cx)))
-                    .child(ui::icon_tile(tool_icon(agent.tool), AMBER, 32.))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_agent_changes(LEFT_PLACE, &target, cx)))
+                    .child(h_flex().flex_shrink_0().gap_2().child(Icon::new(chevron).xsmall().text_color(c(TEXT_FAINT))).child(ui::icon_tile(tool_icon(agent.tool), AMBER, 32.)))
                     .child(
                         v_flex()
                             .flex_1()
@@ -880,7 +1006,7 @@ impl Hub {
                                 cx.notify();
                             })),
                     );
-                v_flex().flex_shrink_0().child(row).when_some(self.render_agent_changes(agent, cx), |el, changes| el.child(changes)).into_any_element()
+                v_flex().flex_shrink_0().child(row).when_some(self.render_agent_changes(LEFT_PLACE, agent, cx), |el, changes| el.child(changes)).into_any_element()
             })
             .collect();
         Some(ui::card().flex_shrink_0().child(ui::card_header("Left behind", "Dismissed sessions whose work isn't committed or pushed yet")).children(rows).into_any_element())
@@ -930,7 +1056,7 @@ impl Hub {
         let rows: Vec<AnyElement> = agents.iter().map(|a| self.render_agent(id, a, false, cx)).collect();
         ui::card()
             .flex_shrink_0()
-            .child(ui::card_header("Agents", Self::agent_counts(&agents)).when(can_start, |el| {
+            .child(ui::card_header("Agents", AgentCounts::of(agents.iter().copied()).summary()).when(can_start, |el| {
                 el.child(
                     ui::accent_button("start-agent-open", Some(IconName::Play), "Start agent")
                         .tooltip_key("Start an agent on this ticket", "A")
@@ -1075,6 +1201,17 @@ fn file_change(line: &str) -> (&'static str, &str) {
     (what, path)
 }
 
+/// What an agent asks or said last (`quoted`), on one line, with its `inline code` shown as code.
+fn said_line(text: &str, quoted: bool) -> Div {
+    let (plain, code) = ui::inline_code(text);
+    if !quoted {
+        return ui::truncated_code(plain, code);
+    }
+    let open = "“";
+    let code = code.into_iter().map(|range| range.start + open.len()..range.end + open.len()).collect();
+    ui::truncated_code(format!("{open}{plain}”"), code)
+}
+
 fn tool_icon(tool: Tool) -> IconName {
     match tool {
         Tool::Claude => IconName::Bot,
@@ -1123,7 +1260,36 @@ pub(crate) fn demo_agents(hub: &Hub) -> Vec<Agent> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::in_main_checkout;
+    use ultira_agents::{Agent, State, Surface, Tool};
+
+    use super::{AgentCounts, AgentFilter, in_main_checkout};
+
+    #[test]
+    fn every_count_says_the_same_about_who_needs_you() {
+        let agent = |state: State| Agent {
+            tool: Tool::Claude,
+            session_id: format!("{state:?}"),
+            pid: None,
+            cwd: "/p/app".into(),
+            name: None,
+            state,
+            status: String::new(),
+            surface: Surface::Cli,
+            started: None,
+            last_activity: None,
+            branch: None,
+            dirty_files: None,
+            ahead: None,
+            pending: None,
+            last_message: None,
+        };
+        let agents = [agent(State::NeedsInput), agent(State::Stalled), agent(State::Working), agent(State::Done)];
+        let counts = AgentCounts::of(&agents);
+        assert_eq!((counts.get(AgentFilter::All), counts.get(AgentFilter::NeedsYou), counts.get(AgentFilter::Idle)), (4, 2, 0));
+        assert_eq!(counts.summary(), "2 need you (1 stalled) · 1 working · 1 ended");
+        assert_eq!(AgentCounts::of(&agents[..1]).summary(), "1 needs you");
+        assert_eq!(AgentCounts::default().summary(), "none running");
+    }
 
     #[test]
     fn status_lines_read_as_words() {
