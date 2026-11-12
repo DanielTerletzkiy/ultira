@@ -28,8 +28,25 @@ const ACTIONS_WIDTH: f32 = 5. * 30. + 4. * ACTIONS_GAP;
 pub(crate) struct Deleted {
     repo: PathBuf,
     branch: DeletedBranch,
-    /// Its place among the listed branches when it went.
+    /// Its place among the rows shown when it went, deleted ones included.
     row: usize,
+    /// Undo was clicked: it is on its way back.
+    restoring: bool,
+}
+
+/// A row of a project page's branch list.
+enum Row<'a> {
+    Branch(&'a str),
+    Deleted(&'a Deleted),
+}
+
+impl Row<'_> {
+    fn name(&self) -> &str {
+        match self {
+            Row::Branch(branch) => branch,
+            Row::Deleted(gone) => &gone.branch.name,
+        }
+    }
 }
 
 /// The branches a project page lists: the current one, then the default one, then the most
@@ -41,17 +58,36 @@ pub(crate) fn listed_branches(status: &RepoStatus) -> Vec<&str> {
     branches
 }
 
+/// Puts deleted rows back among `rows`, each at the place it had among the rows shown when it
+/// went: in that order, so each lands exactly there.
+fn put_back<T>(rows: &mut Vec<T>, mut deleted: Vec<(usize, T)>) {
+    deleted.sort_by_key(|(row, _)| *row);
+    for (row, gone) in deleted {
+        rows.insert(row.min(rows.len()), gone);
+    }
+}
+
 impl Hub {
+    /// The listed branches with the ones deleted from the page back in the rows they had.
+    fn branch_rows<'a>(&'a self, index: usize, status: &'a RepoStatus) -> Vec<Row<'a>> {
+        let mut rows: Vec<Row> = listed_branches(status).into_iter().map(Row::Branch).collect();
+        let repo = &self.projects[index].path;
+        put_back(&mut rows, self.deleted_branches.iter().filter(|d| d.repo == *repo && !status.branches.contains(&d.branch.name)).map(|d| (d.row, Row::Deleted(d))).collect());
+        rows
+    }
+
     pub(crate) fn render_branches(&self, index: usize, status: &RepoStatus, cx: &mut Context<Self>) -> Div {
         let merged = self.merged_branches(index);
-        let mut rows: Vec<AnyElement> = listed_branches(status).into_iter().enumerate().map(|(i, branch)| self.render_branch(index, status, i, branch, cx)).collect();
-        let repo = &self.projects[index].path;
-        let mut deleted: Vec<&Deleted> = self.deleted_branches.iter().filter(|d| d.repo == *repo && !status.branches.contains(&d.branch.name)).collect();
-        // In the order they were listed, so each goes back exactly where it was.
-        deleted.sort_by_key(|d| d.row);
-        for (n, gone) in deleted.into_iter().enumerate() {
-            rows.insert(gone.row.min(rows.len()), self.render_deleted_branch(n, gone, cx));
-        }
+        // Ids by row shown: when a branch above is deleted, the rows below keep theirs.
+        let rows: Vec<AnyElement> = self
+            .branch_rows(index, status)
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| match row {
+                Row::Branch(branch) => self.render_branch(index, status, i, branch, cx),
+                Row::Deleted(gone) => self.render_deleted_branch(i, gone, cx),
+            })
+            .collect();
         let hidden = status.branches.len().saturating_sub(MAX_BRANCHES);
         ui::card()
             .flex_shrink_0()
@@ -156,6 +192,15 @@ impl Hub {
     fn render_deleted_branch(&self, n: usize, gone: &Deleted, cx: &mut Context<Self>) -> AnyElement {
         let name = gone.branch.name.clone();
         let (repo, branch) = (gone.repo.clone(), gone.branch.clone());
+        let undo = div()
+            .id(("undo-delete-branch", n))
+            .font_semibold()
+            .text_color(c(theme::accent()))
+            .cursor_pointer()
+            .hover(|el| el.underline())
+            .tooltip_text(format!("Bring {name} back at the same commit, tracking what it tracked"))
+            .on_click(cx.listener(move |this, _, _, cx| this.restore_branches(repo.clone(), vec![branch.clone()], cx)))
+            .child("Undo");
         ui::table_row(("deleted-branch", n), false)
             .min_h(px(48.))
             .py_1()
@@ -173,18 +218,8 @@ impl Hub {
                     .w(px(300.))
                     .gap_2()
                     .text_size(px(13.))
-                    .child(div().text_color(c(TEXT_FAINT)).child("deleted"))
-                    .child(
-                        div()
-                            .id(("undo-delete-branch", n))
-                            .font_semibold()
-                            .text_color(c(theme::accent()))
-                            .cursor_pointer()
-                            .hover(|el| el.underline())
-                            .tooltip_text(format!("Bring {name} back at the same commit, tracking what it tracked"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.restore_branches(repo.clone(), vec![branch.clone()], cx)))
-                            .child("Undo"),
-                    ),
+                    .child(div().text_color(c(TEXT_FAINT)).child(if gone.restoring { "deleted · restoring…" } else { "deleted" }))
+                    .when(!gone.restoring, |el| el.child(undo)),
             )
             .child(div().w(px(ACTIONS_WIDTH)))
             .into_any_element()
@@ -276,7 +311,7 @@ impl Hub {
     /// says why. Undo brings the deleted ones back.
     pub(crate) fn delete_branches(&mut self, index: usize, branches: Vec<String>, cx: &mut Context<Self>) {
         let (repo, name) = (self.projects[index].path.clone(), self.projects[index].name.clone());
-        let listed: Vec<String> = self.projects[index].status.as_ref().map(|s| listed_branches(s).into_iter().map(str::to_string).collect()).unwrap_or_default();
+        let shown: Vec<String> = self.projects[index].status.as_ref().map(|s| self.branch_rows(index, s).iter().map(|row| row.name().to_string()).collect()).unwrap_or_default();
         let busy = format!("Deleting {}…", if branches.len() == 1 { branches[0].clone() } else { format!("{} branches", branches.len()) });
         self.set_message(busy.clone());
         let work_repo = repo.clone();
@@ -290,8 +325,8 @@ impl Hub {
                     match result {
                         Ok(gone) => {
                             this.deleted_branches.retain(|d| d.repo != repo || d.branch.name != gone.name);
-                            if let Some(row) = listed.iter().position(|b| *b == gone.name) {
-                                this.deleted_branches.push(Deleted { repo: repo.clone(), branch: gone.clone(), row });
+                            if let Some(row) = shown.iter().position(|b| *b == gone.name) {
+                                this.deleted_branches.push(Deleted { repo: repo.clone(), branch: gone.clone(), row, restoring: false });
                             }
                             deleted.push(gone);
                         }
@@ -314,6 +349,21 @@ impl Hub {
     }
 
     fn restore_branches(&mut self, repo: PathBuf, deleted: Vec<DeletedBranch>, cx: &mut Context<Self>) {
+        // Once per branch, however often Undo is clicked (on its row, on the toast).
+        let deleted: Vec<DeletedBranch> = deleted
+            .into_iter()
+            .filter(|branch| match self.deleted_branches.iter_mut().find(|d| d.repo == repo && d.branch.name == branch.name) {
+                Some(gone) if gone.restoring => false,
+                Some(gone) => {
+                    gone.restoring = true;
+                    true
+                }
+                None => true,
+            })
+            .collect();
+        if deleted.is_empty() {
+            return;
+        }
         let (work_repo, name) = (repo.clone(), self.project_name(&repo));
         self.background(
             cx,
@@ -324,7 +374,12 @@ impl Hub {
                         // Its deleted row stays until the refresh lists the branch again, so the
                         // page doesn't shrink and grow back in between.
                         Ok(()) => this.toast_about(&name, ToastKind::Done, format!("Restored the branch {branch}"), None),
-                        Err(err) => this.toast_about(&name, ToastKind::Failed, format!("Couldn't restore {branch}: {err}"), None),
+                        Err(err) => {
+                            if let Some(gone) = this.deleted_branches.iter_mut().find(|d| d.repo == repo && d.branch.name == branch) {
+                                gone.restoring = false;
+                            }
+                            this.toast_about(&name, ToastKind::Failed, format!("Couldn't restore {branch}: {err}"), None);
+                        }
                     }
                 }
                 this.refresh_projects(vec![repo], cx);
@@ -353,5 +408,22 @@ impl Hub {
         if let (Some(index), Some(branch)) = (self.selected, self.branch_cursor.clone()) {
             self.switch_branch(index, branch, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::put_back;
+
+    #[test]
+    fn deleted_branches_keep_their_rows() {
+        // a b c d e shown; b goes, then d, whose row counts b's (still shown above it).
+        let mut rows = vec!["a", "c", "d", "e"];
+        put_back(&mut rows, vec![(1, "b")]);
+        assert_eq!(rows, ["a", "b", "c", "d", "e"]);
+        let d = rows.iter().position(|r| *r == "d").unwrap();
+        let mut rows = vec!["a", "c", "e"];
+        put_back(&mut rows, vec![(d, "d"), (1, "b")]);
+        assert_eq!(rows, ["a", "b", "c", "d", "e"], "c stays where it was, d's row stays d's");
     }
 }

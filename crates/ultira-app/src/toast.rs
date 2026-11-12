@@ -1,6 +1,6 @@
 //! Toasts: what an action did (PR opened, worktree removed, comment added), in full text at the
-//! bottom left, with a link to the result. They fade after a few seconds; the footer they sit
-//! over only says what is running.
+//! bottom left, with a link to the result. They fade after a few seconds; the footer under them
+//! only says what is running.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -20,8 +20,10 @@ const SHOWN_LONGER: Duration = Duration::from_secs(9);
 /// More would cover the sidebar; the oldest make way.
 const MAX: usize = 4;
 /// Over the rail and sidebar (72 + 256 px) with a margin, never reaching the page: a toast can't
-/// cover a row's buttons there.
+/// cover a row's buttons there. Above the sidebar's footer (65 px high): what still runs, Refresh
+/// and the rail's Settings stay in sight.
 const MARGIN: f32 = 12.;
+const FOOTER: f32 = 65.;
 const WIDTH: f32 = 72. + 256. - 2. * MARGIN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +126,7 @@ impl Hub {
             v_flex()
                 .absolute()
                 .left(px(MARGIN))
-                .bottom(px(MARGIN))
+                .bottom(px(FOOTER + MARGIN))
                 .gap_2()
                 .children(self.toasts.shown.iter().map(|toast| {
                     let id = toast.id;
