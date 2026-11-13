@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::http::{self, Call, encode};
 use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
 
-const API: &str = "https://api.github.com";
+pub(crate) const API: &str = "https://api.github.com";
 /// The most a list request may ask GitHub for.
 const PAGE: u64 = 100;
 /// Pages of a PR's reviews Ultira reads at most.
@@ -20,6 +20,10 @@ pub struct GitHub {
 impl GitHub {
     pub fn new(token: &str) -> Self {
         GitHub { auth: format!("Bearer {}", token.trim()), agent: http::agent() }
+    }
+
+    pub(crate) fn auth_header(&self) -> &str {
+        &self.auth
     }
 
     /// Reuses the GitHub CLI's login, if `gh` is installed and authenticated.

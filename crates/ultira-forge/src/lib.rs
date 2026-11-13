@@ -5,11 +5,13 @@
 
 mod bitbucket_cloud;
 mod bitbucket_server;
+pub mod changes;
 pub mod dev_status;
 mod github;
 mod http;
 mod remote;
 mod review;
+pub mod timeline;
 
 use std::sync::Arc;
 
