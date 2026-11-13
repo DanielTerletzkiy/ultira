@@ -1671,24 +1671,24 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide
         .collect();
     let (title_tickets, detail_tickets) = if wide { (tickets, None) } else { (None, tickets) };
     // Whole parts only: "#12 · shop-api" rather than "#12 · shop-a…"; the first ends in "…" when
-    // even it doesn't fit, and hovering shows them all.
-    let full = details.join("  ·  ");
-    let parts = details.into_iter().enumerate().map(|(i, part)| if i == 0 { ui::truncated(part).flex_shrink(1.).into_any_element() } else { div().flex_shrink_0().child(format!("  ·  {part}")).into_any_element() });
-    let details = ui::whole_parts(("pr-details", index), parts, 21.5).tooltip_text(full).text_size(px(13.)).text_color(c(TEXT_FAINT));
+    // even it doesn't fit, and hovering shows them all when some are cut.
+    let details = ui::whole_parts(("pr-details", index), details, "  ·  ", 21.5).text_size(px(13.)).text_color(c(TEXT_FAINT));
     let (label, hex) = badge(pr, review);
+    let lines = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(h_flex().min_w_0().gap_2().child(details.flex_1()).children(detail_tickets))
+        .child(pr_facts(pr, me, review, !wide).flex_wrap().h(px(20.)));
+    let title = h_flex().min_w_0().gap_2().child(ui::truncated(pr.title.clone()).flex_shrink(1.).text_size(px(15.)).font_medium().text_color(c(TEXT))).children(title_tickets);
+    // Narrow (Home, beside the side panel): the badge sits beside the lines under the title, so
+    // the title has the row's whole width.
+    let (pill, lines) = if wide { (Some(ui::pill(label, hex)), lines) } else { (None, h_flex().flex_1().min_w_0().gap_2().child(lines).child(ui::pill(label, hex))) };
     ui::table_row(("pr", index), false)
         .py_2()
         .child(ui::icon_tile(pr_icon(pr.state), pr_hex(pr.state), 34.))
         .child(div().id(("pr-author", index)).child(ui::avatar_img(&pr.author, pr.author_avatar.as_deref(), 26.)).tooltip_text(format!("{} – author", pr.author)))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(h_flex().min_w_0().gap_2().child(ui::truncated(pr.title.clone()).flex_shrink(1.).text_size(px(15.)).font_medium().text_color(c(TEXT))).children(title_tickets))
-                .child(h_flex().min_w_0().gap_2().child(details.flex_1()).children(detail_tickets))
-                .child(pr_facts(pr, me, review, !wide).flex_wrap().h(px(20.))),
-        )
+        .child(v_flex().flex_1().min_w_0().gap(px(2.)).child(title).child(lines))
         .when(wide, |el| {
             el.child(h_flex().gap_1().children(pr.reviewers.iter().take(5).enumerate().map(|(i, r)| {
                 let ring = match r.review {
@@ -1703,7 +1703,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide
                     .tooltip_text(format!("{}{you} – {}", r.name, verdict_label(r.review).0.to_lowercase()))
             })))
         })
-        .child(ui::pill(label, hex))
+        .children(pill)
 }
 
 /// The heading of one review-queue group, with how many it holds.
