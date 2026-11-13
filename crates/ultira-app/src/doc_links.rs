@@ -57,14 +57,29 @@ impl Hub {
     /// Asks Jira which projects it has, once connected.
     pub(crate) fn load_jira_projects(&mut self, cx: &mut Context<Self>) {
         let Some(jira) = self.jira.clone() else { return };
-        self.background(cx, move || jira.project_keys(), |this, keys, _| this.jira_projects = keys);
+        self.background(cx, move || jira.project_keys(), |this, keys, cx| {
+            this.jira_projects = keys;
+            // Keys in PR descriptions count from now on.
+            this.load_pr_tickets(cx);
+        });
+    }
+
+    /// Tickets Ultira has loaded, newest answer last (so it wins when collected into a map).
+    pub(crate) fn loaded_tickets(&self) -> impl Iterator<Item = &ultira_atlassian::IssueSummary> {
+        self.linked.known().chain(&self.issues).chain(&self.assigned).chain(&self.context).chain(self.issue.iter().map(|i| &i.summary))
+    }
+
+    /// Project keys that make an `ABC-1` in text a ticket: the Jira site's, and those of tickets
+    /// already loaded (before the site's list comes). Empty while nothing is known.
+    pub(crate) fn jira_project_keys(&self) -> HashSet<String> {
+        let loaded = self.loaded_tickets().filter_map(|i| Some(i.key.rsplit_once('-')?.0.to_string()));
+        self.jira_projects.iter().cloned().chain(loaded).collect()
     }
 
     pub(crate) fn doc_links(&self, cx: &Context<Self>) -> Links {
         let browse = self.jira.as_ref().map(|j| j.issue_url("")).unwrap_or_default();
-        let loaded = self.context.iter().chain(&self.assigned).chain(&self.issues).chain(self.issue.iter().map(|i| &i.summary));
-        let tickets: HashMap<String, (String, String)> = loaded.map(|i| (i.key.clone(), (i.summary.clone(), i.status.name.clone()))).collect();
-        let projects = self.jira_projects.iter().cloned().chain(tickets.keys().filter_map(|k| Some(k.rsplit_once('-')?.0.to_string()))).collect();
+        let tickets: HashMap<String, (String, String)> = self.loaded_tickets().map(|i| (i.key.clone(), (i.summary.clone(), i.status.name.clone()))).collect();
+        let projects = self.jira_project_keys();
         let prs = self
             .known_prs()
             .map(|pr| {
@@ -176,17 +191,10 @@ fn refs(text: &str) -> Vec<(Range<usize>, Ref)> {
     let mut out: Vec<(Range<usize>, Ref)> = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i].is_ascii_uppercase() && (i == 0 || !word(i - 1)) {
-            let mut j = i + 1;
-            while b.get(j).is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_') {
-                j += 1;
-            }
-            let end = digits_from(j + 1);
-            if j - i >= 2 && b.get(j) == Some(&b'-') && end > j + 1 && !word(end) {
-                out.push((i..end, Ref::Key(text[i..end].to_string())));
-                i = end;
-                continue;
-            }
+        if let Some(end) = ultira_git::key_at(text, i) {
+            out.push((i..end, Ref::Key(text[i..end].to_string())));
+            i = end;
+            continue;
         }
         if b[i] == b'#' {
             let end = digits_from(i + 1);

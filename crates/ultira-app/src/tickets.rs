@@ -188,7 +188,8 @@ impl Hub {
         let Some(jira) = self.jira.clone() else { return };
         let busy = format!("{key} → {name}…");
         self.set_message(busy.clone());
-        let previous = self.current_issue().filter(|i| i.summary.key == key).map(|i| i.summary.status.name.clone());
+        // Wherever it is moved from (its page, a PR's ticket chip), the newest status Ultira has.
+        let previous = self.loaded_tickets().filter(|i| i.key == key).last().map(|i| i.status.name.clone());
         let k = key.clone();
         // Undo is the workflow's way back to the status it had, when there is one.
         let work = move || {
@@ -208,6 +209,7 @@ impl Hub {
                 }
                 Err(err) => this.toast(ToastKind::Failed, format!("Couldn't move {key} to {name}: {err:#}"), None),
             }
+            this.ticket_moved(&key, cx);
             // Undo runs from wherever you are now: re-read the ticket, never open it again.
             if this.selected_issue.as_deref() == Some(key.as_str()) {
                 this.select_issue(key, cx);

@@ -138,6 +138,8 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         repo: repo_from_url(&url).unwrap_or_else(|| v["repositoryName"].as_str().unwrap_or_default().into()),
         number: number.parse().ok()?,
         title: v["name"].as_str().unwrap_or_default().into(),
+        description: String::new(),
+        linked_issues: Vec::new(),
         state,
         author: v["author"]["name"].as_str().unwrap_or_default().into(),
         author_avatar: v["author"]["avatar"].as_str().map(str::to_string),

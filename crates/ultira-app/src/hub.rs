@@ -141,6 +141,8 @@ pub struct Hub {
     pub(crate) issue_loading: Option<String>,
     pub(crate) transitions: Vec<Transition>,
     pub(crate) status_menu: crate::status_select::StatusMenu,
+    /// Tickets the loaded PRs name, looked up for their chips (see `pr_tickets`).
+    pub(crate) linked: crate::pr_tickets::LinkedTickets,
     /// The root view's focus: page shortcuts apply while it (not a text field) has focus.
     pub(crate) focus: FocusHandle,
     /// Page the focus was last placed for (see `refocus_on_page_change`).
@@ -351,6 +353,7 @@ impl Hub {
             issue_loading: None,
             transitions: Vec::new(),
             status_menu: crate::status_select::StatusMenu::new(cx),
+            linked: Default::default(),
             focus: cx.focus_handle(),
             focused_page: "",
             shortcuts_open: false,

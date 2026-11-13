@@ -58,6 +58,7 @@ actions!(
         DeclinePr,
         ReadyForReview,
         OpenBuild,
+        OpenPrTicket,
         MergePr,
         ConfirmDialog,
         ZoomIn,
@@ -156,6 +157,7 @@ fn table() -> Vec<Shortcut> {
         s!("m", "M", MergePr, Scope::Pages(&["pulls"]), "Merge it when it's ready (asks first)"),
         s!("d", "D", DeclinePr, Scope::Pages(&["pulls"]), "Decline it, or close it on GitHub (asks first)"),
         s!("b", "B", OpenBuild, Scope::Pages(&["pulls"]), "Open its build (the failing one first) to re-run it"),
+        s!("t", "T", OpenPrTicket, Scope::Pages(&["pulls"]), "Open its Jira ticket (the first it names)"),
         s!("w", "W", PinTicket, Scope::Pages(&["home", "tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
         s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),
         s!("a", "A", StartAgent, Scope::Pages(&["ticket"]), "Start an agent on this ticket"),
@@ -337,6 +339,7 @@ impl Hub {
             .on_action(cx.listener(|this, _: &MergePr, _, cx| this.on_pr_target(Hub::merge_pr, cx)))
             .on_action(cx.listener(|this, _: &DeclinePr, _, cx| this.on_pr_target(Hub::decline_pr, cx)))
             .on_action(cx.listener(|this, _: &OpenBuild, _, cx| this.on_pr_target(Hub::open_build, cx)))
+            .on_action(cx.listener(|this, _: &OpenPrTicket, _, cx| this.open_pr_ticket(cx)))
     }
 
     /// Runs a PR action on the previewed PR, else the one under the cursor.

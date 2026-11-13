@@ -538,6 +538,7 @@ impl Hub {
                 this.mark_synced(true);
                 this.recheck_logins(cx);
                 this.fetch_avatars(cx);
+                this.load_pr_tickets(cx);
                 // The first full load is the baseline later checks are compared with.
                 if this.watch.is_none() {
                     this.check_for_changes(true, cx);
@@ -604,6 +605,7 @@ impl Hub {
                 // A teammate's PR on the Ticket tab is in no other list that refreshes it.
                 this.refresh_preview(cx);
                 this.fetch_avatars(cx);
+                this.load_pr_tickets(cx);
             },
         );
     }
@@ -694,6 +696,7 @@ impl Hub {
         let Some(pr) = self.pr_by_id(&id).cloned() else { return };
         self.pr_preview = Some(id);
         self.activity.mark_read(|e| e.tag.ends_with(&pr.url));
+        self.want_pr_tickets(&pr, cx);
         self.load_comments(pr, false, cx);
         cx.notify();
     }
@@ -1230,7 +1233,7 @@ impl Hub {
                 let (selected, previewed) = (cursor.as_deref() == Some(id.as_str()), preview.is_some_and(|p| p.identity() == id));
                 let review = queues[i].or_else(|| self.review_of(pr));
                 rows.push(
-                    pr_row(i, pr, review, preview.is_none(), &me)
+                    pr_row(i, pr, review, preview.is_none(), &me, self.render_row_tickets(&format!("pr-row-{i}"), pr, preview.is_some(), cx))
                         .when(selected || previewed, ui::selected_row)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pr_cursor = Some(id.clone());
@@ -1393,10 +1396,11 @@ impl Hub {
                         cx.notify();
                     }))),
             )
-            .child(div().px_5().pt_2().text_size(px(16.)).font_semibold().child(pr.title.clone()))
+            .child(div().px_5().pt_2().text_size(px(16.)).font_semibold().child(self.render_pr_title("preview-title", pr, cx)))
             .when(!branches.is_empty(), |el| {
                 el.child(h_flex().px_5().pt_1().gap_1().child(ui::truncated(branches).text_size(px(13.)).text_color(c(TEXT_FAINT))).child(copy))
             })
+            .children(self.render_pr_tickets("preview", pr, cx).map(|row| div().px_5().pt_2().child(row)))
             .child(
                 h_flex()
                     .px_5()
@@ -1432,6 +1436,7 @@ impl Hub {
                             .dropdown_menu_with_anchor(Anchor::TopRight, self.pr_menu(pr, cx)),
                     ),
             )
+            .children(self.render_pr_description("preview-description", pr, cx).map(|text| v_flex().child(section("Description".into())).child(div().px_5().py_1().child(text))))
             .child(section(format!("Reviewers · {}", pr.reviewers.len())))
             .when(pr.reviewers.is_empty(), |el| el.child(div().px_5().py_1().child(ui::faint(if pr.details { "Nobody asked yet" } else { "Not loaded yet" }))))
             .children(pr.reviewers.iter().map(|r| {
@@ -1588,7 +1593,8 @@ impl Hub {
 /// A PR row: state tile, title + details, reviewers, where it stands (for you, when it is one of
 /// your review requests: `review`). `me`: your names, so your own reviews read "you". The caller
 /// decides what a click does.
-pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide: bool, me: &[String]) -> Stateful<Div> {
+/// `tickets`: the chips of the tickets it names (see `pr_tickets`), after the title.
+pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide: bool, me: &[String], tickets: Option<AnyElement>) -> Stateful<Div> {
     let branches = match (&pr.source_branch, &pr.target_branch) {
         (Some(s), Some(t)) if wide => Some(format!("{s} → {t}")),
         _ => None,
@@ -1608,7 +1614,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(ui::truncated(pr.title.clone()).text_size(px(15.)).font_medium().text_color(c(TEXT)))
+                .child(h_flex().min_w_0().gap_2().child(ui::truncated(pr.title.clone()).flex_shrink(1.).text_size(px(15.)).font_medium().text_color(c(TEXT))).children(tickets))
                 .child(ui::truncated(details.join("  ·  ")).text_size(px(13.)).text_color(c(TEXT_FAINT)))
                 .child(pr_facts(pr, me, review, !wide)),
         )
@@ -2011,6 +2017,8 @@ mod tests {
             repo: "acme/web-shop".into(),
             number: 87,
             title: "SHOP-142 Coupon codes".into(),
+            description: String::new(),
+            linked_issues: Vec::new(),
             state: PrState::Open,
             author: "Alex Kim".into(),
             author_avatar: None,

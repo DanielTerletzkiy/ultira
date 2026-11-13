@@ -41,9 +41,17 @@ struct Option_ {
     hex: u32,
 }
 
+/// Where a ticket in `current` can go, to-do first and done last (Jira's order within each): the
+/// order of the status menu, and of a ticket chip's menu (see `pr_tickets`).
+pub(crate) fn ordered_moves(current: &str, transitions: &[Transition]) -> Vec<Transition> {
+    let mut moves: Vec<Transition> = transitions.iter().filter(|t| t.to.name != current).cloned().collect();
+    moves.sort_by_key(|t| rank(t.to.category));
+    moves
+}
+
 /// "Send back" when the transition's name says more than the target status ("Review" for
 /// "In Review" doesn't).
-fn via(t: &Transition) -> Option<String> {
+pub(crate) fn via(t: &Transition) -> Option<String> {
     (!t.to.name.to_lowercase().contains(&t.name.to_lowercase())).then(|| t.name.clone())
 }
 
@@ -99,15 +107,7 @@ impl Hub {
     /// Where the open ticket can be moved, to-do first and done last (Jira's order within each).
     fn status_options(&self) -> Vec<Option_> {
         let Some(issue) = self.current_issue() else { return vec![] };
-        let current = &issue.summary.status.name;
-        let mut options: Vec<Option_> = self
-            .transitions
-            .iter()
-            .filter(|t| &t.to.name != current)
-            .map(|t| Option_ { transition: t.clone(), hex: theme::status_hex(t.to.category) })
-            .collect();
-        options.sort_by_key(|o| rank(o.transition.to.category));
-        options
+        ordered_moves(&issue.summary.status.name, &self.transitions).into_iter().map(|t| Option_ { hex: theme::status_hex(t.to.category), transition: t }).collect()
     }
 
     /// Where the open ticket can be moved, in the menu's order.

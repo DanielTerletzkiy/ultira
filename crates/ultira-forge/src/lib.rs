@@ -66,6 +66,10 @@ pub struct PullRequest {
     pub repo: String,
     pub number: u64,
     pub title: String,
+    /// The PR's description as written (Markdown); empty when the provider didn't send it.
+    pub description: String,
+    /// Tickets the provider itself links to the PR (Bitbucket Data Center's Jira integration).
+    pub linked_issues: Vec<String>,
     pub state: PrState,
     pub author: String,
     pub author_avatar: Option<String>,
@@ -319,9 +323,9 @@ fn head_moved() -> anyhow::Error {
 }
 
 impl PullRequest {
-    /// Whether the PR belongs to `issue_key` by branch or title, matching whole keys only.
+    /// Whether the PR belongs to `issue_key` by branch, title or description, matching whole keys only.
     pub fn mentions(&self, issue_key: &str) -> bool {
-        [Some(self.title.as_str()), self.source_branch.as_deref()]
+        [Some(self.title.as_str()), self.source_branch.as_deref(), Some(self.description.as_str())]
             .into_iter()
             .flatten()
             .any(|text| mentions_key(text, issue_key))
@@ -763,6 +767,8 @@ mod tests {
             // The trailing number of the URL, like real PR links.
             number: url.trim_end_matches('/').rsplit(['/', '?']).find_map(|p| p.parse().ok()).unwrap_or(1),
             title: "ABC-12 fix".into(),
+            description: String::new(),
+            linked_issues: Vec::new(),
             state,
             author: "me".into(),
             author_avatar: None,

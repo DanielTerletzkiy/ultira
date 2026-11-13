@@ -60,6 +60,8 @@ impl GitHub {
             repo: repo.full_name(),
             number: v["number"].as_u64().context("no number in response")?,
             title: v["title"].as_str().unwrap_or_default().into(),
+            description: v["body"].as_str().unwrap_or_default().into(),
+            linked_issues: Vec::new(),
             state: if pr.draft { PrState::Draft } else { PrState::Open },
             author: v["user"]["login"].as_str().unwrap_or_default().into(),
             author_avatar: v["user"]["avatar_url"].as_str().map(str::to_string),
@@ -101,6 +103,9 @@ impl GitHub {
         }
         pr.source_branch = v["head"]["ref"].as_str().map(str::to_string);
         pr.target_branch = v["base"]["ref"].as_str().map(str::to_string);
+        if let Some(body) = v["body"].as_str() {
+            pr.description = body.into();
+        }
         // A deleted fork leaves `head.repo` null: still not origin's branch.
         pr.from_fork = v["head"]["repo"]["full_name"].as_str() != v["base"]["repo"]["full_name"].as_str();
         let reviews = self.reviews(pr)?;
@@ -408,6 +413,8 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
         repo: v["repository_url"].as_str()?.trim_start_matches("https://api.github.com/repos/").into(),
         number: v["number"].as_u64()?,
         title: v["title"].as_str().unwrap_or_default().into(),
+        description: v["body"].as_str().unwrap_or_default().into(),
+        linked_issues: Vec::new(),
         state,
         author: v["user"]["login"].as_str().unwrap_or_default().into(),
         author_avatar: v["user"]["avatar_url"].as_str().map(str::to_string),

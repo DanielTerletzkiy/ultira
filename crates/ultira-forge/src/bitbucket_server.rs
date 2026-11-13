@@ -74,6 +74,9 @@ impl BitbucketServer {
         let v = self.get(&Self::pr_path(pr))?;
         if let Some(full) = parse_pr(&v) {
             pr.state = full.state;
+            if !full.description.is_empty() {
+                pr.description = full.description;
+            }
             if !full.updated.is_empty() {
                 pr.updated = full.updated;
             }
@@ -85,6 +88,11 @@ impl BitbucketServer {
         let resolved = v["properties"]["resolvedTaskCount"].as_u64().unwrap_or(0) as u32;
         if open + resolved > 0 {
             pr.tasks = Some(Tasks { open, total: open + resolved });
+        }
+        // The tickets Bitbucket's Jira integration links to it; a server without it just says 404.
+        let jira = Self::pr_path(pr).replacen("/rest/api/latest/", "/rest/jira/1.0/", 1);
+        if let Ok(issues) = self.get(&format!("{jira}/issues")) {
+            pr.linked_issues = linked_issues(&issues);
         }
         pr.head = v["fromRef"]["latestCommit"].as_str().map(str::to_string);
         if let Some(commit) = &pr.head {
@@ -266,6 +274,11 @@ fn user_slug(users: &Value, name: &str) -> Option<String> {
     user["slug"].as_str().map(str::to_string)
 }
 
+/// `FFMTF-2065` from the Jira integration's `[{ "key": "FFMTF-2065", "url": … }]`.
+fn linked_issues(issues: &Value) -> Vec<String> {
+    issues.as_array().into_iter().flatten().filter_map(|i| i["key"].as_str().map(str::to_string)).collect()
+}
+
 fn parse_page(page: &Value) -> Vec<PullRequest> {
     page["values"].as_array().into_iter().flatten().filter_map(parse_pr).collect()
 }
@@ -289,6 +302,8 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         repo: format!("{}/{}", repo["project"]["key"].as_str().unwrap_or_default(), repo["slug"].as_str().unwrap_or_default()),
         number: v["id"].as_u64()?,
         title: v["title"].as_str().unwrap_or_default().into(),
+        description: v["description"].as_str().unwrap_or_default().into(),
+        linked_issues: Vec::new(),
         state,
         author: v["author"]["user"]["displayName"].as_str().unwrap_or_default().into(),
         author_avatar: v["author"]["user"]["links"]["self"][0]["href"].as_str().map(|href| format!("{href}/avatar.png?s=64")),
@@ -325,6 +340,13 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_tickets_jira_links() {
+        let issues = serde_json::json!([{ "key": "FFMTF-2065", "url": "https://jira/browse/FFMTF-2065" }, { "url": "no key" }, { "key": "PAY-1" }]);
+        assert_eq!(linked_issues(&issues), ["FFMTF-2065", "PAY-1"]);
+        assert!(linked_issues(&serde_json::json!({ "errors": [] })).is_empty());
+    }
 
     #[test]
     fn parses_dashboard_page() {
