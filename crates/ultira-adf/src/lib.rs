@@ -8,8 +8,10 @@ use std::ops::Range;
 
 use serde_json::{Value, json};
 
+mod from_markdown;
 mod markdown;
 
+pub use from_markdown::from_markdown;
 pub use markdown::to_markdown;
 
 #[derive(Debug, Clone, PartialEq)]

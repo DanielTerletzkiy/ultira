@@ -1317,6 +1317,19 @@ class Mock:
                 raise bb_error(404, "You may not have access to this repository or it no longer exists in this workspace. If you think this repository exists and you have access, make sure you are authenticated.")
             if rest == "":
                 return 200, self.project(self.bb_repo_json(repo), fields), {}
+            # What a PR changes (the PR page).
+            m = re.fullmatch(r"/pullrequests/(\d+)/(diff|diffstat|commits)", rest)
+            if m and method == "GET":
+                pr = self.state["prs"].get(f"{repo}#{m.group(1)}")
+                if not pr:
+                    raise bb_error(404, "Pull request not found")
+                if m.group(2) == "diff":
+                    # Bitbucket redirects to the repository's diff of the two commits; the text is the same.
+                    bare, base_sha, head_sha = self.bb_shas(pr)
+                    return 200, self.diff_text(bare, base_sha, head_sha).encode("utf-8"), {"Content-Type": "text/plain; charset=utf-8"}
+                if m.group(2) == "diffstat":
+                    return 200, self.project(self.paginate(self.bb_diffstat(pr), query, base, path, raw_query, 500, cap=500), fields), {}
+                return 200, self.project(self.paginate(self.bb_commits(pr), query, base, path, raw_query, 10, cap=100), fields), {}
             if rest == "/pullrequests" and method == "GET":
                 prs = [p for p in self.state["prs"].values() if p["repo"] == repo]
                 q = (query.get("q") or [None])[0]
@@ -1344,6 +1357,8 @@ class Mock:
                     return 200, self.project(self.paginate([self.bb_status_json(pr, s) for s in pr["statuses"]], query, base, path, raw_query, 10, cap=100), fields), {}
                 if sub == "/comments" and method == "POST":
                     return 201, self.bb_comment(pr, data), {}
+                if sub == "/activity" and method == "GET":
+                    return 200, self.project(self.paginate(self.bb_activity(pr), query, base, path, raw_query, 10, cap=50), fields), {}
                 if sub == "/comments":
                     comments = self.bb_comments(pr)
                     if (query.get("sort") or [""])[0] == "-created_on":
@@ -1551,6 +1566,8 @@ class Mock:
             if parent:
                 comment["parent"] = {"id": parent, "links": {"html": {"href": f"https://bitbucket.org/acme/{pr['repo']}/pull-requests/{pr['id']}#comment-{parent}"}}}
             out.append(comment)
+        out += self.bb_inline_comments(pr, pr["id"] * 1000 + 500)
+        out.sort(key=lambda c: parse(c["created_on"]))
         return out
 
     def bb_task_json(self, pr, n, t):
@@ -1571,6 +1588,207 @@ class Mock:
                 "url": f"https://bitbucket.org/acme/{repo}/pipelines/results/{number.group(1) if number else 1}",
                 "created_on": bitbucket_time(parse(pr["created"])), "updated_on": bitbucket_time(parse(s.get("updated") or pr["updated"])),
                 "commit": {"type": "commit", "hash": sha}, "links": {"commit": {"href": f"{BB_API}/repositories/acme/{repo}/commit/{sha}"}}}
+
+    # ---------------------------------------------------------------- what a PR changes (from the bare repos)
+    def pr_shas(self, bare, target, head, merge_commit=None):
+        """(base, head) of what a PR changes: a merged one its merge commit against its first parent,
+        an open (or declined) one its head against the merge base with its target branch."""
+        if merge_commit:
+            code, out = self.git(bare, "rev-parse", "--verify", "--quiet", f"{merge_commit}^1")
+            if code == 0 and out.strip():
+                return out.strip(), merge_commit
+        target_sha = self.branch_sha(bare, target)
+        if not head or not target_sha:
+            return None, None
+        code, out = self.git(bare, "merge-base", target_sha, head)
+        return (out.strip() if code == 0 and out.strip() else target_sha), head
+
+    def bb_shas(self, pr):
+        bare = self.world["bitbucket"]["repos"][pr["repo"]]["bare"]
+        head = (self.branch_sha(bare, pr["source"]) if pr["state"] == "OPEN" else None) or pr.get("source_commit")
+        return (bare, *self.pr_shas(bare, pr["destination"], head, pr.get("merge_commit") if pr["state"] == "MERGED" else None))
+
+    def gh_shas(self, pr):
+        bare = self.world["github"]["repos"][pr["repo"]]["bare"]
+        return (bare, *self.pr_shas(bare, pr["base"], self.gh_head_sha(pr), pr.get("merge_commit") if pr.get("merged") else None))
+
+    def diff_text(self, bare, base, head):
+        if not base or not head:
+            return ""
+        return self.cached(("diff", str(bare), base, head), 60, lambda: self.git(bare, "diff", "--no-color", "-M", base, head)[1])
+
+    def diff_files(self, bare, base, head):
+        """[{status, path, old, added, removed, binary}] of a diff (`git diff --name-status/--numstat -M`)."""
+        if not base or not head:
+            return []
+
+        def compute():
+            _, names = self.git(bare, "diff", "--name-status", "-M", "-z", base, head)
+            _, nums = self.git(bare, "diff", "--numstat", "-M", "-z", base, head)
+            files, tokens = [], names.split("\0")
+            i = 0
+            while i < len(tokens) and tokens[i]:
+                status = tokens[i][0]
+                if status in "RC":
+                    files.append({"status": status, "old": tokens[i + 1], "path": tokens[i + 2]})
+                    i += 3
+                else:
+                    files.append({"status": status, "old": None, "path": tokens[i + 1]})
+                    i += 2
+            counts, tokens = {}, nums.split("\0")
+            i = 0
+            while i < len(tokens) and tokens[i]:
+                added, removed, path = tokens[i].split("\t", 2)
+                if path == "":  # a rename: old and new path follow
+                    path = tokens[i + 2]
+                    i += 3
+                else:
+                    i += 1
+                counts[path] = (added, removed)
+            for f in files:
+                added, removed = counts.get(f["path"], ("0", "0"))
+                f["binary"] = added == "-"
+                f["added"], f["removed"] = (0, 0) if f["binary"] else (int(added), int(removed))
+            return files
+        return self.cached(("files", str(bare), base, head), 60, compute)
+
+    @staticmethod
+    def file_patches(text):
+        """{path: patch from its first hunk} of a git diff."""
+        out = {}
+        for section in re.split(r"(?m)^(?=diff --git )", text):
+            if not section.startswith("diff --git "):
+                continue
+            m = re.search(r"(?m)^\+\+\+ b/(.*)$", section) or re.search(r"(?m)^rename to (.*)$", section) or re.search(r" b/(.*)$", section.splitlines()[0])
+            hunk = section.find("\n@@")
+            out[m.group(1)] = section[hunk + 1:] if hunk >= 0 else ""
+        return out
+
+    @staticmethod
+    def added_line(patch, nth=1):
+        """The new-side number of the `nth` added line of a patch, or None."""
+        new, seen = 0, 0
+        for line in patch.splitlines():
+            m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", line)
+            if m:
+                new = int(m.group(1))
+                continue
+            if line.startswith("+"):
+                seen += 1
+                if seen == nth:
+                    return new
+                new += 1
+            elif line.startswith(" ") or line == "":
+                new += 1
+        return None
+
+    def log_commits(self, bare, base, head):
+        """[(sha, author name, ISO date, subject)] of base..head, oldest first."""
+        if not base or not head:
+            return []
+        _, out = self.git(bare, "log", "--reverse", "--format=%H%x1f%an%x1f%aI%x1f%s%x1e", f"{base}..{head}")
+        return [tuple(rec.strip("\n").split("\x1f")) for rec in out.split("\x1e") if rec.strip()]
+
+    def bb_inline_comments(self, pr, first_id):
+        """The world's comments on diff lines (`inline`: who, path, text, nth added line, replies), each
+        on the nth added line of its file in the PR's diff, at fixed times like `thread`."""
+        bare, base, head = self.bb_shas(pr)
+        patches = self.file_patches(self.diff_text(bare, base, head))
+        start, end = parse(pr["created"]), parse(pr.get("commented") or pr["updated"])
+        out, n = [], 0
+        for k, (who, path, text, nth, replies) in enumerate(pr.get("inline") or []):
+            line = self.added_line(patches.get(path, ""), nth)
+            root = None
+            for j, (author, words) in enumerate([(who, text), *replies]):
+                n += 1
+                at = start + (end - start) * (0.3 + 0.1 * k + 0.03 * j)
+                cid = first_id + n
+                comment = {"id": cid, "type": "pullrequest_comment", "created_on": bitbucket_time(at), "updated_on": bitbucket_time(at),
+                           "content": {"type": "rendered", "raw": words, "markup": "markdown", "html": f"<p>{words}</p>"},
+                           "user": self.bb_user(author), "deleted": False, "pending": False,
+                           "inline": {"path": path, "to": line, "from": None},
+                           "links": {"html": {"href": f"https://bitbucket.org/acme/{pr['repo']}/pull-requests/{pr['id']}#comment-{cid}"}}}
+                if root:
+                    comment["parent"] = {"id": root}
+                root = root or cid
+                out.append(comment)
+        return out
+
+    def bb_diffstat(self, pr):
+        bare, base, head = self.bb_shas(pr)
+        status = {"A": "added", "D": "removed", "M": "modified", "R": "renamed", "C": "added"}
+        return [{"type": "diffstat", "status": status.get(f["status"], "modified"), "lines_added": f["added"], "lines_removed": f["removed"],
+                 "old": {"path": f["old"] or f["path"], "type": "commit_file"} if f["status"] != "A" else None,
+                 "new": {"path": f["path"], "type": "commit_file"} if f["status"] != "D" else None}
+                for f in self.diff_files(bare, base, head)]
+
+    def bb_commits(self, pr):
+        bare, base, head = self.bb_shas(pr)
+        out = []
+        for sha, name, date, subject in reversed(self.log_commits(bare, base, head)):
+            who = self.person_by_name(name)
+            email = self.people[who]["email"] if who else "unknown@acme.dev"
+            out.append({"type": "commit", "hash": sha, "date": date, "message": subject + "\n",
+                        "author": {"type": "author", "raw": f"{name} <{email}>", **({"user": self.bb_user(who)} if who else {})},
+                        "links": {"html": {"href": f"https://bitbucket.org/acme/{pr['repo']}/commits/{sha}"}}})
+        return out
+
+    def bb_activity(self, pr):
+        """The PR's activity, newest first: opened, verdicts, comments, merged or declined."""
+        ref = {"type": "pullrequest", "id": pr["id"], "title": pr["title"]}
+        items = [(parse(pr["created"]), {"update": {"state": "OPEN", "date": bitbucket_time(parse(pr["created"])), "author": self.bb_user(pr["author"]),
+                                                    "title": pr["title"], "description": pr.get("description") or "", "reason": ""}})]
+        for r in pr["reviewers"]:
+            if r["state"] in ("approved", "changes_requested") and r.get("at"):
+                key = "approval" if r["state"] == "approved" else "changes_requested"
+                items.append((parse(r["at"]), {key: {"date": bitbucket_time(parse(r["at"])), "user": self.bb_user(r["user"]), "pullrequest": ref}}))
+        for c in self.bb_comments(pr):
+            items.append((parse(c["created_on"]), {"comment": c}))
+        if pr["state"] in ("MERGED", "DECLINED"):
+            at = parse(pr.get("closed") or pr["updated"])
+            items.append((at, {"update": {"state": pr["state"], "date": bitbucket_time(at), "author": self.bb_user(pr.get("closed_by") or pr["author"]),
+                                          "title": pr["title"], "reason": pr.get("reason") or ""}}))
+        items.sort(key=lambda item: item[0], reverse=True)
+        return [{**item, "pull_request": ref} for _, item in items]
+
+    def gh_files(self, pr):
+        bare, base, head = self.gh_shas(pr)
+        patches = self.file_patches(self.diff_text(bare, base, head))
+        status = {"A": "added", "D": "removed", "M": "modified", "R": "renamed", "C": "copied"}
+        out = []
+        for f in self.diff_files(bare, base, head):
+            item = {"sha": head, "filename": f["path"], "status": status.get(f["status"], "modified"), "additions": f["added"], "deletions": f["removed"],
+                    "changes": f["added"] + f["removed"], "blob_url": f"https://github.com/{pr['repo']}/blob/{head}/{f['path']}"}
+            if f["old"]:
+                item["previous_filename"] = f["old"]
+            if not f["binary"] and patches.get(f["path"]):
+                item["patch"] = patches[f["path"]].rstrip("\n")
+            out.append(item)
+        return out
+
+    def gh_timeline(self, pr):
+        """The issue timeline: commits, conversation comments, reviews, merged or closed."""
+        full = pr["repo"]
+        bare, base, head = self.gh_shas(pr)
+        items = []
+        for sha, name, date, subject in self.log_commits(bare, base, head):
+            items.append((parse(date), {"event": "committed", "sha": sha, "node_id": f"C_{sha[:12]}", "message": subject,
+                                        "author": {"name": name, "email": "", "date": date}, "committer": {"name": name, "email": "", "date": date},
+                                        "html_url": f"https://github.com/{full}/commit/{sha}"}))
+        for c in self.gh_comments(pr):
+            items.append((parse(c["created_at"]), {**c, "event": "commented", "actor": c["user"]}))
+        for n, r in enumerate(pr.get("reviews") or [], 1):
+            review = self.gh_review_json(pr, r, n)
+            items.append((parse(review["submitted_at"]), {**review, "event": "reviewed"}))
+        if pr.get("closed"):
+            at = parse(pr["closed"])
+            actor = self.gh_user(pr.get("closed_by") or pr["author"])
+            if pr.get("merged"):
+                items.append((at, {"event": "merged", "actor": actor, "created_at": github_time(at), "commit_id": pr.get("merge_commit")}))
+            items.append((at, {"event": "closed", "actor": actor, "created_at": github_time(at)}))
+        items.sort(key=lambda item: item[0])
+        return [item for _, item in items]
+
 
     def bb_page(self, prs, query, base, path, raw_query, fields):
         states = [s.upper() for s in query.get("state", [])] or ["OPEN"]
@@ -1721,13 +1939,15 @@ class Mock:
                     state = (query.get("state") or ["open"])[0]
                     prs = [p for p in self.state["gh_prs"].values() if p["repo"] == full and (state == "all" or p["state"] == state)]
                     return 200, [self.gh_pr_json(p) for p in sorted(prs, key=lambda p: -p["number"])], {}
-                m2 = re.fullmatch(r"/pulls/(\d+)(?:/(reviews|merge|comments)(?:/(\d+)/(dismissals|replies))?)?", rest)
+                m2 = re.fullmatch(r"/pulls/(\d+)(?:/(reviews|merge|comments|files)(?:/(\d+)/(dismissals|replies))?)?", rest)
                 if m2:
                     pr = self.state["gh_prs"].get(f"{full}#{m2.group(1)}")
                     if not pr:
                         raise gh_error(404, "Not Found")
                     sub, item, action = m2.group(2), m2.group(3), m2.group(4)
                     data = body if isinstance(body, dict) else {}
+                    if sub == "files" and method == "GET":
+                        return self.gh_page(self.gh_files(pr), query, f"{GH_API}/repos/{full}/pulls/{pr['number']}/files")
                     if sub == "merge" and method == "PUT":
                         return 200, self.gh_merge(full, pr, data), {}
                     if sub == "merge":
@@ -1754,13 +1974,15 @@ class Mock:
                     if not sub:
                         return 200, self.gh_pr_json(pr), {}
                     raise gh_error(404, "Not Found")
-                m2 = re.fullmatch(r"/issues/(\d+)(/comments)?", rest)
+                m2 = re.fullmatch(r"/issues/(\d+)(/comments|/timeline)?", rest)
                 if m2:
                     pr = self.state["gh_prs"].get(f"{full}#{m2.group(1)}")
                     if not pr:
                         raise gh_error(404, "Not Found")
                     if not m2.group(2):
                         return 200, self.gh_issue_json(pr), {}
+                    if m2.group(2) == "/timeline":
+                        return self.gh_page(self.gh_timeline(pr), query, f"{GH_API}/repos/{full}/issues/{pr['number']}/timeline")
                     return self.gh_page(self.gh_comments(pr), query, f"{GH_API}/repos/{full}/issues/{pr['number']}/comments")
                 m2 = re.fullmatch(r"/commits/([0-9a-f]{7,40})/check-runs", rest)
                 if m2:
@@ -1862,11 +2084,13 @@ class Mock:
         rows = [(who, path, text, start + (end - start) * (n + 1) / (len(said) + 1), None) for n, (who, path, text) in enumerate(said)]
         rows += [(who, path, text, parse(at), reply_to) for who, path, text, at, reply_to in pr.get("review_added") or []]
         sha = self.gh_head_sha(pr)
+        bare, base, head = self.gh_shas(pr)
+        patches = self.file_patches(self.diff_text(bare, base, head))
         out = []
         for n, (who, path, text, at, reply_to) in enumerate(rows, 1):
             cid = 2500000000 + pr["number"] * 1000 + n
             comment = {"id": cid, "node_id": f"PRRC_kwDO{cid}", "pull_request_review_id": 3100000 + pr["number"] * 100 + n, "diff_hunk": "@@ -1,4 +1,6 @@",
-                       "path": path, "position": 1, "line": 1, "side": "RIGHT", "commit_id": sha, "original_commit_id": sha, "user": self.gh_user(who),
+                       "path": path, "position": 1, "line": self.added_line(patches.get(path, "")) or 1, "side": "RIGHT", "commit_id": sha, "original_commit_id": sha, "user": self.gh_user(who),
                        "body": text, "created_at": github_time(at), "updated_at": github_time(at), "author_association": "OWNER" if who == me else "CONTRIBUTOR",
                        "html_url": f"https://github.com/{full}/pull/{pr['number']}#discussion_r{cid}", "pull_request_url": f"{GH_API}/repos/{full}/pulls/{pr['number']}"}
             if reply_to:

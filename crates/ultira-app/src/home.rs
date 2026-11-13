@@ -171,7 +171,7 @@ impl Hub {
             .size_full()
             .child(header)
             .child(
-                page_body("home-page").children(setup).child(stats).child(
+                page_body("home-page").track_scroll(&self.pr_page.home_scroll).children(setup).child(stats).child(
                     h_flex()
                         .flex_shrink_0()
                         .items_start()
@@ -450,7 +450,9 @@ impl Hub {
                 } else {
                     el.children(rows.iter().take(HOME_ROWS).enumerate().map(|(i, pr)| {
                         let target = pr.identity();
-                        pr_row(1000 + i, pr, self.review_of(pr), false, &me).on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
+                        pr_row(1000 + i, pr, self.review_of(pr), false, &me).on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            this.click_pr_row(target.clone(), event.click_count(), true, window, cx);
+                        }))
                     }))
                 }
             })

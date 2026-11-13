@@ -29,6 +29,7 @@ mod palette;
 mod people_picker;
 mod progress;
 mod projects;
+mod pr_page;
 mod pulls;
 mod review;
 mod sandbox;

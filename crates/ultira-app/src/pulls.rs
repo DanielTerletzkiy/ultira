@@ -765,6 +765,10 @@ impl Hub {
     /// What a PR action applies to: the previewed PR, else the one under the cursor while the
     /// list shows it (a filter, Hide drafts or the search may have hidden its row since).
     pub(crate) fn pr_target(&self, cx: &App) -> Option<PullRequest> {
+        // On its own page, the page's PR.
+        if self.pr_page.open.is_some() {
+            return self.page_pr();
+        }
         if let Some(pr) = self.pr_preview.as_deref().and_then(|id| self.pr_by_id(id)) {
             return Some(pr.clone());
         }
@@ -994,6 +998,7 @@ impl Hub {
             this.settle_message(&busy);
             match result {
                 Ok(()) => {
+                    this.pr_page_changed(&id, cx);
                     this.closed_here.insert(id);
                     let wrap_up = this.merged_here(merged, cx);
                     this.toast_about(repo, ToastKind::Done, done, wrap_up);
@@ -1232,9 +1237,11 @@ impl Hub {
                 rows.push(
                     pr_row(i, pr, review, preview.is_none(), &me)
                         .when(selected || previewed, ui::selected_row)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.pr_cursor = Some(id.clone());
-                            this.preview_pr(id.clone(), cx);
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if this.click_pr_row(id.clone(), event.click_count(), false, window, cx) {
+                                this.pr_cursor = Some(id.clone());
+                                this.preview_pr(id.clone(), cx);
+                            }
                         }))
                         .context_menu(self.pr_menu(pr, cx))
                         .into_any_element(),
@@ -1292,7 +1299,7 @@ impl Hub {
             .child(
                 page_body("prs-page")
                     .child(stats)
-                    .child(h_flex().flex_1().min_h_0().items_stretch().gap_5().child(v_flex().id("prs-list").flex_1().min_w_0().overflow_y_scroll().child(table)).children(preview)),
+                    .child(h_flex().flex_1().min_h_0().items_stretch().gap_5().child(v_flex().id("prs-list").flex_1().min_w_0().overflow_y_scroll().track_scroll(&self.pr_page.prs_scroll).child(table)).children(preview)),
             )
             .into_any_element()
     }
@@ -1413,6 +1420,12 @@ impl Hub {
                     .pt_2()
                     .gap_2()
                     .flex_wrap()
+                    .child({
+                        let id = pr.identity();
+                        ui::outline_button("preview-page", Some(IconName::Maximize2), "Open PR page")
+                            .tooltip_key("Its changes and timeline, on a page of its own", "⏎")
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_pr_page(&id, cx)))
+                    })
                     .child(act(ui::outline_button("preview-checkout", Some(IconName::GitBranch), "Check out"), Hub::checkout_pr, cx).tooltip_key(
                         match self.checkout_target(pr) {
                             Ok(_) if self.checkout_opens_in_place(pr) => "Open the branch in the IDE where it's checked out".to_string(),
@@ -1467,7 +1480,7 @@ impl Hub {
     }
 
     /// A PR row's right-click menu: what the preview pane offers, without opening it.
-    fn pr_menu(&self, pr: &PullRequest, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    pub(crate) fn pr_menu(&self, pr: &PullRequest, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let hub = cx.entity().downgrade();
         let pr = pr.clone();
         let checkout = self.checkout_target(&pr).map(|_| ());

@@ -156,6 +156,8 @@ pub struct Hub {
     /// Verdicts and comments on their way, and the composer under the preview.
     pub(crate) review: crate::review::ReviewState,
     pub(crate) pr_sort: crate::pulls::PrSort,
+    /// A pull request's own page, open over the view you were on (see `pr_page`).
+    pub(crate) pr_page: crate::pr_page::PrPages,
     /// A dialog, the cheat sheet or a dropdown is open (adds `Modal` to the key context).
     pub(crate) modal_open: bool,
     /// The panel of the overlay that holds focus (see `modal`).
@@ -360,6 +362,7 @@ impl Hub {
             pr_comments: HashMap::new(),
             review: Default::default(),
             pr_sort: crate::pulls::PrSort::Updated,
+            pr_page: Default::default(),
             modal_open: false,
             held: None,
             comment,
@@ -638,6 +641,7 @@ impl Hub {
             self.check_mcp_registration(cx);
         }
         self.view = view;
+        self.pr_page.open = None;
         self.settings.error = None;
         // Not while Jira rests: every visit would ask again (see `jira_resting`); refresh still does.
         if view == View::Tickets && self.issues.is_empty() && self.jira.is_some() && !self.jira_resting() {

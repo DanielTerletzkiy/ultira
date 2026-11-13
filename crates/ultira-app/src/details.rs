@@ -80,7 +80,10 @@ impl Hub {
             .when(prs.is_empty(), |el| el.child(div().px_5().pb_4().child(ui::faint(if looking { "Looking for pull requests…" } else { "None linked yet" }))))
             .children(prs.iter().enumerate().map(|(i, pr)| {
                 let target = pr.identity();
-                compact_pr(i, pr, self.review_of(pr), &me).on_click(cx.listener(move |this, _, window, cx| this.open_pr(&target, Some(window), cx)))
+                // A double-click opens its page; a click its side panel, unless a second follows.
+                compact_pr(i, pr, self.review_of(pr), &me).on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.click_pr_row(target.clone(), event.click_count(), true, window, cx);
+                }))
             }));
 
         let agents = self.render_agents_panel(crate::agents::TICKET_PLACE, self.agents_for_ticket(&s.key), true, cx);

@@ -59,6 +59,9 @@ actions!(
         ReadyForReview,
         OpenBuild,
         MergePr,
+        OpenPrPage,
+        ShowChanges,
+        ShowTimeline,
         ConfirmDialog,
         ZoomIn,
         ZoomOut,
@@ -87,9 +90,11 @@ struct Shortcut {
     scope: Scope,
 }
 
-const LISTS: &[&str] = &["home", "tickets", "pulls", "projects"];
-/// Pages with a row cursor: the lists, and a project's branches.
-const ROWS: &[&str] = &["home", "tickets", "pulls", "projects", "project", "agents"];
+const LISTS: &[&str] = &["home", "tickets", "projects"];
+/// Pages with a row cursor: the lists, a project's branches and a PR page's files.
+const ROWS: &[&str] = &["home", "tickets", "pulls", "projects", "project", "agents", "pr"];
+/// Where a pull request's keys act: the list's selected or previewed PR, or the open page's.
+const PR: &[&str] = &["pulls", "pr"];
 /// Lists with a filter box of their own.
 const FILTERED: &[&str] = &["tickets", "pulls", "projects"];
 
@@ -135,6 +140,7 @@ fn table() -> Vec<Shortcut> {
         s!("k", "K", Prev, Scope::Pages(ROWS), "Previous row"),
         s!("up", "↑", Prev, Scope::Pages(ROWS), "Previous row"),
         s!("enter", "⏎", OpenSelected, Scope::Pages(LISTS), "Open the selected row"),
+        s!("enter", "⏎", OpenPrPage, Scope::Pages(&["pulls"]), "Open the selected pull request's page: its changes and timeline"),
         // Leaves Ultira for the agent's app or terminal: the sheet says so, like the row's button.
         s!("enter", "⏎", OpenSelected, Scope::Pages(&["agents"]), "Bring the selected agent to the front"),
         s!("enter", "⏎", SwitchBranch, Scope::Pages(&["project"]), "Switch to the selected branch (no IDE)"),
@@ -145,17 +151,19 @@ fn table() -> Vec<Shortcut> {
         s!("f", "F", NextFilter, Scope::Pages(&["pulls"]), "Next quick filter"),
         s!("space", "Space", TogglePreview, Scope::Pages(&["pulls"]), "Preview the selected pull request (or close it)"),
         s!("space", "Space", TogglePreview, Scope::Pages(&["agents"]), "Peek at the selected agent's recent activity (or close it)"),
-        s!("o", "O", OpenInBrowser, Scope::Pages(&["pulls"]), "Open it in Bitbucket or GitHub"),
-        s!("c", "C", CheckOutPr, Scope::Pages(&["pulls"]), "Check its branch out and open the IDE (asks before making a new folder)"),
-        s!("y", "Y", CopyBranch, Scope::Pages(&["pulls"]), "Copy its branch name"),
-        s!("a", "A", ApprovePr, Scope::Pages(&["pulls"]), "Approve it"),
-        s!("u", "U", UnapprovePr, Scope::Pages(&["pulls"]), "Take back your approval or change request"),
-        s!("r", "R", RequestChanges, Scope::Pages(&["pulls"]), "Request changes, saying what"),
-        s!("w", "W", CommentOnPr, Scope::Pages(&["pulls"]), "Write a comment"),
-        s!("e", "E", ReadyForReview, Scope::Pages(&["pulls"]), "Mark your draft ready for review"),
-        s!("m", "M", MergePr, Scope::Pages(&["pulls"]), "Merge it when it's ready (asks first)"),
-        s!("d", "D", DeclinePr, Scope::Pages(&["pulls"]), "Decline it, or close it on GitHub (asks first)"),
-        s!("b", "B", OpenBuild, Scope::Pages(&["pulls"]), "Open its build (the failing one first) to re-run it"),
+        s!("1", "1", ShowChanges, Scope::Pages(&["pr"]), "Its changes: the files and their diffs"),
+        s!("2", "2", ShowTimeline, Scope::Pages(&["pr"]), "Its timeline"),
+        s!("o", "O", OpenInBrowser, Scope::Pages(PR), "Open it in Bitbucket or GitHub"),
+        s!("c", "C", CheckOutPr, Scope::Pages(PR), "Check its branch out and open the IDE (asks before making a new folder)"),
+        s!("y", "Y", CopyBranch, Scope::Pages(PR), "Copy its branch name"),
+        s!("a", "A", ApprovePr, Scope::Pages(PR), "Approve it"),
+        s!("u", "U", UnapprovePr, Scope::Pages(PR), "Take back your approval or change request"),
+        s!("r", "R", RequestChanges, Scope::Pages(PR), "Request changes, saying what"),
+        s!("w", "W", CommentOnPr, Scope::Pages(PR), "Write a comment"),
+        s!("e", "E", ReadyForReview, Scope::Pages(PR), "Mark your draft ready for review"),
+        s!("m", "M", MergePr, Scope::Pages(PR), "Merge it when it's ready (asks first)"),
+        s!("d", "D", DeclinePr, Scope::Pages(PR), "Decline it, or close it on GitHub (asks first)"),
+        s!("b", "B", OpenBuild, Scope::Pages(PR), "Open its build (the failing one first) to re-run it"),
         s!("w", "W", PinTicket, Scope::Pages(&["home", "tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
         s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),
         s!("a", "A", StartAgent, Scope::Pages(&["ticket"]), "Start an agent on this ticket"),
@@ -186,6 +194,7 @@ impl Hub {
     /// `page` key of the root key context.
     pub(crate) fn page_id(&self) -> &'static str {
         match self.view {
+            _ if self.pr_page.open.is_some() => "pr",
             View::Home => "home",
             View::Tickets if self.ticket_open && self.current_issue().is_some() => "ticket",
             // No list under it for j/k, Enter or W to act on unseen.
@@ -242,6 +251,7 @@ impl Hub {
     /// The filter box of this view's list, if it has one.
     pub(crate) fn list_search(&self) -> Option<&Entity<InputState>> {
         match self.view {
+            _ if self.pr_page.open.is_some() => None,
             View::Tickets => Some(&self.ticket_search),
             View::PullRequests => Some(&self.pr_search),
             View::Projects => Some(&self.project_search),
@@ -293,7 +303,7 @@ impl Hub {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| {
-                let url = if this.view == View::PullRequests { this.pr_target(cx).map(|pr| pr.url) } else { this.current_issue().map(|i| i.url.clone()) };
+                let url = if this.view == View::PullRequests || this.pr_page.open.is_some() { this.pr_target(cx).map(|pr| pr.url) } else { this.current_issue().map(|i| i.url.clone()) };
                 if let Some(url) = url {
                     crate::sandbox::open_url(cx, &url);
                 }
@@ -337,6 +347,15 @@ impl Hub {
             .on_action(cx.listener(|this, _: &MergePr, _, cx| this.on_pr_target(Hub::merge_pr, cx)))
             .on_action(cx.listener(|this, _: &DeclinePr, _, cx| this.on_pr_target(Hub::decline_pr, cx)))
             .on_action(cx.listener(|this, _: &OpenBuild, _, cx| this.on_pr_target(Hub::open_build, cx)))
+            .on_action(cx.listener(|this, _: &OpenPrPage, _, cx| {
+                // The row under the cursor, else the one previewed.
+                let id = this.pr_cursor.clone().filter(|c| this.pr_rows(cx).contains(c)).or_else(|| this.pr_preview.clone());
+                if let Some(id) = id {
+                    this.open_pr_page(&id, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowChanges, _, cx| this.set_page_tab(crate::pr_page::PageTab::Changes, cx)))
+            .on_action(cx.listener(|this, _: &ShowTimeline, _, cx| this.set_page_tab(crate::pr_page::PageTab::Timeline, cx)))
     }
 
     /// Runs a PR action on the previewed PR, else the one under the cursor.
@@ -350,12 +369,14 @@ impl Hub {
     pub(crate) fn go_to(&mut self, view: View, cx: &mut Context<Self>) {
         self.ticket_open = false;
         self.project_open = false;
+        self.pr_page.open = None;
         self.set_view(view, cx);
     }
 
     fn refresh_page(&mut self, cx: &mut Context<Self>) {
         match self.page_id() {
             "ticket" => self.refresh_open_ticket_now(cx),
+            "pr" => self.refresh_pr_page(cx),
             "tickets" if self.jira.is_some() => self.load_issues(cx),
             "pulls" => self.refresh_prs(cx),
             "projects" | "project" => self.rescan(cx),
@@ -415,6 +436,8 @@ impl Hub {
             window.focus(&self.focus, cx);
         } else if self.composer_shown() {
             self.cancel_composer(cx);
+        } else if self.pr_page.open.is_some() {
+            self.close_pr_page(cx);
         } else if self.pr_preview.is_some() && self.view == View::PullRequests {
             self.pr_preview = None;
         } else if self.ticket_open && self.view == View::Tickets {
@@ -470,6 +493,9 @@ impl Hub {
                 Some(i) => i.saturating_add_signed(by).min(len - 1),
             })
         };
+        if self.pr_page.open.is_some() {
+            return self.step_page_file(by, cx);
+        }
         match self.view {
             View::Home | View::Tickets => {
                 let keys: Vec<String> = if self.view == View::Home {
@@ -657,7 +683,7 @@ fn in_palette(action: &dyn Action) -> bool {
     let moves = kind.is::<SearchEverything>() || kind.is::<Dismiss>() || kind.is::<Next>() || kind.is::<Prev>() || kind.is::<OpenSelected>() || kind.is::<SwitchBranch>();
     let ticket = kind.is::<PinTicket>() || kind.is::<StartAgent>() || kind.is::<FocusComment>() || kind.is::<ChangeStatus>() || kind.is::<OpenInBrowser>();
     let pr = kind.is::<CheckOutPr>() || kind.is::<CopyBranch>() || kind.is::<ApprovePr>() || kind.is::<UnapprovePr>() || kind.is::<RequestChanges>() || kind.is::<CommentOnPr>();
-    let pr = pr || kind.is::<DeclinePr>() || kind.is::<ReadyForReview>() || kind.is::<OpenBuild>() || kind.is::<MergePr>();
+    let pr = pr || kind.is::<DeclinePr>() || kind.is::<ReadyForReview>() || kind.is::<OpenBuild>() || kind.is::<MergePr>() || kind.is::<OpenPrPage>();
     !(moves || ticket || pr || kind.is::<OpenInIde>())
 }
 

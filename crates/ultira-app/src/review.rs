@@ -265,6 +265,7 @@ impl Hub {
                 }
             }
             this.refetch_pr(&pr, cx);
+            this.pr_page_changed(&pr.identity(), cx);
         });
     }
 
@@ -491,7 +492,8 @@ impl Hub {
     /// PR page if needed (a composer brought back from a toast shows too).
     fn compose(&mut self, pr: &PullRequest, kind: Compose, draft: String, cx: &mut Context<Self>) {
         let id = pr.identity();
-        if self.view != View::PullRequests || self.pr_preview.as_ref() != Some(&id) {
+        // Its page shows the composer too.
+        if !self.pr_page_shows(&id) && (self.view != View::PullRequests || self.pr_preview.as_ref() != Some(&id)) {
             if self.pr_tab_of(&id).is_none() {
                 self.toast_about(pr.repo.clone(), ToastKind::Failed, format!("#{} isn't in your lists: write on {}", pr.number, pr.provider.label()), None);
                 cx.notify();
@@ -568,7 +570,10 @@ impl Hub {
 
     /// The composer is open under the PR the page previews (one on another PR waits).
     pub(crate) fn composer_shown(&self) -> bool {
-        self.view == View::PullRequests && self.review.composer.as_ref().is_some_and(|open| self.pr_preview.as_ref() == Some(&open.pr.identity()))
+        self.review.composer.as_ref().is_some_and(|open| match &self.pr_page.open {
+            Some(page) => page.id == open.pr.identity(),
+            None => self.view == View::PullRequests && self.pr_preview.as_ref() == Some(&open.pr.identity()),
+        })
     }
 
     /// On every render: makes a composer's text field once it shows (a text field needs the
@@ -613,6 +618,26 @@ impl Hub {
     /// author merges, takes the draft out of draft or opens the failing build. What runs shows
     /// below them.
     pub(crate) fn render_review_actions(&self, pr: &PullRequest, cx: &mut Context<Self>) -> Div {
+        let buttons = self.review_buttons(pr, cx);
+        let running = self.review_running(pr);
+        v_flex().when(!buttons.is_empty(), |el| el.child(h_flex().px_5().pt_3().gap_2().flex_wrap().children(buttons))).children(running.map(|el| el.px_5().pt_2()))
+    }
+
+    /// What runs on the PR ("Approving…"), with a spinner.
+    pub(crate) fn review_running(&self, pr: &PullRequest) -> Option<Div> {
+        let running: Vec<&str> = self.review.busy.iter().filter(|r| r.pr == pr.identity()).map(|r| r.what).collect();
+        (!running.is_empty()).then(|| {
+            h_flex()
+                .gap_2()
+                .text_size(px(13.))
+                .text_color(c(TEXT_MUTED))
+                .child(gpui_kit::component::spinner::Spinner::new().icon(Icon::new(IconName::LoaderCircle)).xsmall())
+                .child(running.join(" · "))
+        })
+    }
+
+    /// The review buttons for your role (see [`Hub::render_review_actions`]).
+    pub(crate) fn review_buttons(&self, pr: &PullRequest, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let target = pr.clone();
         let act = |button: Stateful<Div>, run: fn(&mut Hub, &PullRequest, &mut Context<Hub>), cx: &mut Context<Hub>| {
             let pr = target.clone();
@@ -644,19 +669,7 @@ impl Hub {
                 act(ui::outline_button("preview-changes", Some(IconName::MessageSquareWarning), "Request changes"), Hub::request_changes_pr, cx).tooltip_key("Request changes, saying what", "R")
             });
         }
-        let running: Vec<&str> = self.review.busy.iter().filter(|r| r.pr == pr.identity()).map(|r| r.what).collect();
-        v_flex().when(!buttons.is_empty(), |el| el.child(h_flex().px_5().pt_3().gap_2().flex_wrap().children(buttons))).when(!running.is_empty(), |el| {
-            el.child(
-                h_flex()
-                    .px_5()
-                    .pt_2()
-                    .gap_2()
-                    .text_size(px(13.))
-                    .text_color(c(TEXT_MUTED))
-                    .child(gpui_kit::component::spinner::Spinner::new().icon(Icon::new(IconName::LoaderCircle)).xsmall())
-                    .child(running.join(" · ")),
-            )
-        })
+        buttons
     }
 
     /// Comment, at the head of the comments it adds to.

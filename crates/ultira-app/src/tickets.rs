@@ -326,6 +326,7 @@ impl Hub {
     pub(crate) fn open_ticket(&mut self, key: String, cx: &mut Context<Self>) {
         self.view = View::Tickets;
         self.ticket_open = true;
+        self.pr_page.open = None;
         // Seen: its mentions and the assignment leave Needs you.
         self.activity.mark_read(|e| e.ticket.as_deref() == Some(key.as_str()));
         if self.selected_issue.as_deref() != Some(key.as_str()) || self.current_issue().is_none() {
@@ -613,6 +614,8 @@ impl Hub {
                 h_flex()
                     // Its own scroll position per ticket: one opened from a link starts at the top.
                     .id(SharedString::from(format!("ticket-page-{key}")))
+                    // Kept while a PR page opened from it covers it.
+                    .track_scroll(&self.pr_page.ticket_scroll(&key))
                     .flex_1()
                     .min_h_0()
                     .items_start()
