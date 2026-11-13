@@ -893,9 +893,12 @@ impl Hub {
             h_flex().gap_2().text_size(px(13.)).child(div().w(px(70.)).flex_shrink_0().text_color(c(TEXT_FAINT)).child(what)).child(ui::truncated(text).text_color(c(TEXT_MUTED)))
         };
         let body = match changes {
+            // Read while the folder was there, then removed (a cleanup, by hand): what was read
+            // describes a checkout that no longer exists.
+            _ if !agent.cwd.exists() => v_flex().child(ui::faint("Its folder is gone: nothing left to show.")),
             None => v_flex().child(ui::faint("Reading the checkout…")),
             // Not "nothing left": what git can't read may still hold work.
-            Some(Changes { files: None, .. }) => v_flex().child(ui::faint(if agent.cwd.exists() { "Couldn't read the checkout with git." } else { "Its folder is gone: nothing left to show." })),
+            Some(Changes { files: None, .. }) => v_flex().child(ui::faint("Couldn't read the checkout with git.")),
             Some(Changes { files: Some(files), commits, upstream }) => {
                 let (heading, branch) = sync_words(upstream.as_ref(), files.len(), commits.len());
                 v_flex()

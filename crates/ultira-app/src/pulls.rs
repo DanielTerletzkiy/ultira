@@ -419,8 +419,9 @@ impl Hub {
         self.review_queue().into_iter().filter(|(q, _)| q.needs_you()).map(|(_, pr)| pr).collect()
     }
 
-    /// How many PRs need your review, when that is known. Home, the rail, the sidebar and the PR
-    /// page all count this, never the raw review requests.
+    /// How many PRs need your review, when that is known. Every "needs your review" count (Home,
+    /// the rail, Needs you, the stat cards and the review list's header) is this; a tab or filter
+    /// that opens the whole list counts that list.
     pub(crate) fn review_count(&self) -> Option<usize> {
         self.overview_known(&self.reviewing).then(|| self.needing_review().len())
     }
@@ -428,6 +429,14 @@ impl Hub {
     /// "4" (or "—" while unknown): [`Hub::review_count`] for labels.
     pub(crate) fn review_count_label(&self) -> String {
         self.review_count().map_or("—".into(), |n| n.to_string())
+    }
+
+    /// The Review tab, on Home and the PR page: its label counts the list it opens (all review
+    /// requests), as the sidebar's "Review requests" does; whether some need your review (its
+    /// dot, which the "Needs your review" cards count); and its tooltip, saying both numbers.
+    pub(crate) fn review_tab(&self) -> (String, bool, String) {
+        let asked = self.overview_count(&self.reviewing);
+        (format!("Review · {asked}"), self.review_count().unwrap_or(0) > 0, review_split(&self.review_count_label(), &asked))
     }
 
     /// Your open PRs something blocks that only you can fix: changes requested, a failed build or
@@ -1005,9 +1014,12 @@ impl Hub {
         let seg = |id: &'static str, label: String, value: PrTab, tip: String, key: &'static str| {
             ui::segment(id, label, tab == value).tooltip_key(tip, key).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
         };
+        // The Review tab counts the list it opens, as the sidebar's "Review requests" and the Mine
+        // tab do; a dot while some of them need you, which the stat card below counts.
         let asked = self.overview_count(&self.reviewing);
+        let (review_label, needs_you, review_tip) = self.review_tab();
         let mut segmented = ui::segmented()
-            .child(seg("prs-reviewing", format!("Review · {}", self.review_count_label()), PrTab::Reviewing, review_split(&self.review_count_label(), &asked), "1"))
+            .child(seg("prs-reviewing", review_label, PrTab::Reviewing, review_tip, "1").when(needs_you, |el| el.gap_1p5().child(ui::dot(theme::AMBER, 7.))))
             .child(seg("prs-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine, "Opened by you".into(), "2"));
         if let Some(key) = &ticket {
             segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket, "Linked to this ticket".into(), "3"));
@@ -1693,11 +1705,16 @@ pub(crate) fn needing_words(needs: usize) -> String {
     }
 }
 
-/// The Review tab's tooltip: how many need your review out of all review requests, so its count
-/// and the list's ("Review requests 5") read as the two numbers they are.
+/// The Review tab's tooltip: all review requests (the tab's count) and how many of them need
+/// your review (its dot), so the two read as the two numbers they are.
 fn review_split(needs: &str, asked: &str) -> String {
-    let verb = if needs == "1" { "needs" } else { "need" };
-    format!("{needs} {verb} your review · {asked} review requests in all")
+    let requests = if asked == "1" { "review request" } else { "review requests" };
+    let needing = match needs {
+        "0" => "none needs your review".to_string(),
+        "1" => "1 needs your review".to_string(),
+        n => format!("{n} need your review"),
+    };
+    format!("{asked} {requests} · {needing}")
 }
 
 /// The review list's count with how many of the rows it counts need you ("5 · 2 need you");
@@ -2087,8 +2104,9 @@ mod tests {
 
     #[test]
     fn needs_your_review_only_ever_counts_what_needs_you() {
-        assert_eq!(review_split("2", "5"), "2 need your review · 5 review requests in all");
-        assert_eq!(review_split("1", "5"), "1 needs your review · 5 review requests in all");
+        assert_eq!(review_split("2", "5"), "5 review requests · 2 need your review");
+        assert_eq!(review_split("1", "5"), "5 review requests · 1 needs your review");
+        assert_eq!(review_split("0", "1"), "1 review request · none needs your review");
         assert_eq!(with_needs_you("5".into(), 2), "5 · 2 need you");
         assert_eq!(needing_words(0), "None needs your review right now");
         assert_eq!(needing_words(1), "1 needs your review");

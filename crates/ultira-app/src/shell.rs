@@ -184,11 +184,11 @@ impl Hub {
         let waiting_agent = |pr: &&PullRequest| pr_key(pr).is_some_and(|k| agent_keys.contains(&k));
         let reviews: Vec<PullRequest> = self.needing_review().into_iter().filter(|pr| !waiting_agent(pr)).cloned().collect();
         let blocked: Vec<PullRequest> = self.blocked_mine().into_iter().filter(|pr| !waiting_agent(pr)).cloned().collect();
-        // The headers count them all, as Home and the PR page do; a line under the rows says
-        // where the ones listed under their agent went, so no count stands over fewer rows.
-        let reviews_elsewhere = with_their_agent(self.needing_review().len() - reviews.len());
-        let blocked_elsewhere = with_their_agent(self.blocked_mine().len() - blocked.len());
-        let elsewhere = |note: String| div().flex_shrink_0().px_3().pb_1().child(ui::faint(note)).into_any_element();
+        // The headers count them all, as Home and the PR page do. A group lists the first few;
+        // a line under its rows says how many more there are and where the ones listed under
+        // their agent went, so no count stands over fewer rows without saying why.
+        let reviews_under_agents = self.needing_review().len() - reviews.len();
+        let blocked_under_agents = self.blocked_mine().len() - blocked.len();
         let unread = |prefix: &str| -> Vec<&crate::watch::Entry> { self.activity.entries.iter().filter(|e| !e.read && e.key.starts_with(prefix)).collect() };
         let mut mentions: Vec<(String, String)> = Vec::new();
         for m in &self.mentions {
@@ -221,7 +221,8 @@ impl Hub {
                     .into_any_element(),
             );
         }
-        for (i, agent) in agents.into_iter().take(3).enumerate() {
+        let agents_rest = rest_note(agents.len(), 0);
+        for (i, agent) in agents.into_iter().take(NEEDS_ROWS).enumerate() {
             // The icon says where a click goes: the agent's app or terminal.
             let (icon, go) = match self.jump(&agent).map(|jump| self.jump_words(&agent, &jump)) {
                 Some((icon, _, what)) => (icon, format!("\nClick to {}{}", what[..1].to_lowercase(), &what[1..])),
@@ -233,6 +234,9 @@ impl Hub {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_agent(&agent, cx)))
                     .into_any_element(),
             );
+        }
+        if let Some(note) = agents_rest {
+            out.push(rest_line("needs-agents-rest", note).on_click(cx.listener(|this, _, _, cx| this.show_agents(crate::agents::AgentFilter::NeedsYou, cx))).into_any_element());
         }
 
         let reviews_header = !reviews.is_empty() || reviews_trouble.is_some();
@@ -249,15 +253,16 @@ impl Hub {
         if let Some(note) = reviews_trouble {
             out.push(div().flex_shrink_0().px_3().pb_1().child(ui::faint(note)).into_any_element());
         }
-        for pr in reviews.into_iter().take(3) {
+        let reviews_rest = rest_note(reviews.len(), reviews_under_agents);
+        for pr in reviews.into_iter().take(NEEDS_ROWS) {
             let why = match self.queue_of(&pr) {
                 ultira_forge::Queue::Updated => format!("New commits since your review · {} #{}", pr.repo, pr.number),
                 _ => format!("{} asks for your review · {} #{}", pr.author, pr.repo, pr.number),
             };
             out.push(pr_needs_row("needs-review", IconName::Eye, theme::AMBER, &pr, why, cx));
         }
-        if reviews_header {
-            out.extend(reviews_elsewhere.map(elsewhere));
+        if let Some(note) = reviews_rest.filter(|_| reviews_header) {
+            out.push(rest_line("needs-reviews-rest", note).on_click(cx.listener(|this, _, window, cx| this.show_whole_list(PrTab::Reviewing, window, cx))).into_any_element());
         }
 
         // New assignments and mentions can't show up while Jira doesn't answer: say so.
@@ -278,19 +283,20 @@ impl Hub {
             out.push(needs_header("needs-blocked-header", "Your PRs blocked", self.blocked_mine().len().to_string()).into_any_element());
         }
         let me = self.me_names();
-        let any_blocked = !blocked.is_empty();
-        for pr in blocked.into_iter().take(3) {
+        let blocked_rest = rest_note(blocked.len(), blocked_under_agents).filter(|_| !blocked.is_empty());
+        for pr in blocked.into_iter().take(NEEDS_ROWS) {
             let why = format!("{} · {} #{}", crate::pulls::standing_note(&pr, &me), pr.repo, pr.number);
             out.push(pr_needs_row("needs-blocked", IconName::CircleX, theme::RED, &pr, why, cx));
         }
-        if any_blocked {
-            out.extend(blocked_elsewhere.map(elsewhere));
+        if let Some(note) = blocked_rest {
+            out.push(rest_line("needs-blocked-rest", note).on_click(cx.listener(|this, _, window, cx| this.show_whole_list(PrTab::Mine, window, cx))).into_any_element());
         }
 
         if !mentions.is_empty() {
             out.push(needs_header("needs-mentions-header", "Mentions", mentions.len().to_string()).into_any_element());
         }
-        for (key, why) in mentions.into_iter().take(3) {
+        let mentions_rest = rest_note(mentions.len(), 0);
+        for (key, why) in mentions.into_iter().take(NEEDS_ROWS) {
             let summary = self.assigned.iter().chain(&self.issues).find(|i| i.key == key).map(|i| i.summary.clone());
             let text = with_key(Some(key.clone()), summary.unwrap_or_default());
             out.push(
@@ -299,11 +305,16 @@ impl Hub {
                     .into_any_element(),
             );
         }
+        if let Some(note) = mentions_rest {
+            // Mentions have no list of their own to open: the line only says they are there.
+            out.push(div().flex_shrink_0().px_3().pb_1().child(ui::faint(note)).into_any_element());
+        }
 
         if !fresh.is_empty() {
             out.push(needs_header("needs-new-header", "New for you", fresh.len().to_string()).into_any_element());
         }
-        for issue in fresh.into_iter().take(3) {
+        let fresh_rest = rest_note(fresh.len(), 0);
+        for issue in fresh.into_iter().take(NEEDS_ROWS) {
             let why = format!("Assigned to you · {} · {}", issue.status.name, issue.priority.as_deref().unwrap_or("no priority"));
             let key = issue.key.clone();
             out.push(
@@ -311,6 +322,9 @@ impl Hub {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
                     .into_any_element(),
             );
+        }
+        if let Some(note) = fresh_rest {
+            out.push(rest_line("needs-new-rest", note).on_click(cx.listener(|this, _, _, cx| this.go_to(View::Tickets, cx))).into_any_element());
         }
         out
     }
@@ -475,17 +489,32 @@ impl Hub {
     }
 }
 
-/// Small heading of a Needs-you group, with how many there are in all.
-/// Under a Needs-you group whose header counts more than its rows: where the rest are ("1 more
-/// is under its agent"). A ticket whose agent waits for you shows up as that agent.
-fn with_their_agent(left_out: usize) -> Option<String> {
-    match left_out {
-        0 => None,
-        1 => Some("1 more is under its agent".to_string()),
-        n => Some(format!("{n} more are under their agents")),
+/// How many rows a Needs-you group lists; a line under them says how many more there are.
+const NEEDS_ROWS: usize = 3;
+
+/// Under a Needs-you group whose header counts more than its rows: what the rows leave out.
+/// `listed` rows are in the group (the first [`NEEDS_ROWS`] shown) and `under_agents` more are
+/// counted but shown under their agent: a ticket whose agent waits for you shows up as that
+/// agent. "2 more", "1 more is under its agent", "2 more · 1 under its agent".
+fn rest_note(listed: usize, under_agents: usize) -> Option<String> {
+    let hidden = listed.saturating_sub(NEEDS_ROWS);
+    let agent = |n: usize| if n == 1 { "its agent" } else { "their agents" };
+    match (hidden, under_agents) {
+        (0, 0) => None,
+        (0, 1) => Some("1 more is under its agent".to_string()),
+        (0, n) => Some(format!("{n} more are under their agents")),
+        (m, 0) => Some(format!("{m} more")),
+        (m, n) => Some(format!("{m} more · {n} under {}", agent(n))),
     }
 }
 
+/// The faint line under a Needs-you group's rows that says what they leave out; a click shows
+/// the whole list.
+fn rest_line(id: &'static str, note: String) -> Stateful<Div> {
+    h_flex().id(id).flex_shrink_0().px_3().pb_1().cursor_pointer().text_size(px(13.)).text_color(c(TEXT_FAINT)).hover(|el| el.text_color(c(TEXT))).tooltip_text("Show them all").child(note)
+}
+
+/// Small heading of a Needs-you group, with how many there are in all.
 fn needs_header(id: &'static str, title: &'static str, count: String) -> Stateful<Div> {
     h_flex().id(id).flex_shrink_0().px_3().pt_2().pb_1().gap_2().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(div().flex_1().child(title)).child(count)
 }
@@ -640,12 +669,21 @@ impl Render for Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::with_their_agent;
+    use super::rest_note;
 
     #[test]
     fn a_group_says_where_the_rows_it_counts_but_does_not_list_are() {
-        assert_eq!(with_their_agent(0), None);
-        assert_eq!(with_their_agent(1).as_deref(), Some("1 more is under its agent"));
-        assert_eq!(with_their_agent(2).as_deref(), Some("2 more are under their agents"));
+        assert_eq!(rest_note(2, 0), None);
+        assert_eq!(rest_note(3, 0), None);
+        assert_eq!(rest_note(1, 1).as_deref(), Some("1 more is under its agent"));
+        assert_eq!(rest_note(0, 2).as_deref(), Some("2 more are under their agents"));
+    }
+
+    #[test]
+    fn a_group_of_more_than_it_lists_says_how_many_more() {
+        assert_eq!(rest_note(4, 0).as_deref(), Some("1 more"));
+        assert_eq!(rest_note(5, 0).as_deref(), Some("2 more"));
+        assert_eq!(rest_note(4, 1).as_deref(), Some("1 more · 1 under its agent"));
+        assert_eq!(rest_note(6, 2).as_deref(), Some("3 more · 2 under their agents"));
     }
 }

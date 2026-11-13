@@ -196,11 +196,9 @@ impl Hub {
         items.extend(orphans.iter().map(|a| format!("“{}” · its folder is gone · ends the session", a.title())));
         let projects: BTreeSet<&str> = worktrees.iter().map(|&(p, _)| self.projects[p].name.as_str()).collect();
         let sessions = jobs.iter().map(|j| j.agents.len()).sum::<usize>() + orphans.len();
-        let (title, button) = match (jobs.len(), sessions) {
-            (w, 0) => (format!("Remove {}?", ui::count(w, "finished worktree")), format!("Remove {}", ui::count(w, "worktree"))),
-            (0, s) => (format!("End {}?", ui::count(s, "Claude session")), format!("End {}", ui::count(s, "session"))),
-            (w, s) => (format!("Remove {} and end {}?", ui::count(w, "finished worktree"), ui::count(s, "session")), format!("Remove {}, end {}", ui::count(w, "worktree"), ui::count(s, "session"))),
-        };
+        // One you ticked although it was kept (unpushed commits) isn't finished: don't call it so.
+        let all_finished = worktrees.iter().all(|&(p, wt)| self.finished_verdict(p, wt).is_some_and(|v| v.suggested));
+        let (title, button) = cleanup_words(jobs.len(), all_finished, sessions);
         let subtitle = if projects.is_empty() { "Their folders are gone; the processes still run".to_string() } else { format!("In {}", projects.into_iter().collect::<Vec<_>>().join(", ")) };
         let orphans: Vec<Agent> = orphans.into_iter().cloned().collect();
         let mut confirm = Confirm::new("worktree-cleanup".into(), IconName::BrushCleaning, GREEN, title, subtitle, button)
@@ -588,9 +586,29 @@ fn sentence(parts: &[String]) -> String {
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
+/// The cleanup confirm's title and button: "Remove 2 finished worktrees?", "End 1 Claude
+/// session?". A worktree you ticked although it was kept isn't finished, so a cleanup with one
+/// says only "worktree".
+fn cleanup_words(worktrees: usize, all_finished: bool, sessions: usize) -> (String, String) {
+    let what = if all_finished { "finished worktree" } else { "worktree" };
+    match (worktrees, sessions) {
+        (w, 0) => (format!("Remove {}?", ui::count(w, what)), format!("Remove {}", ui::count(w, "worktree"))),
+        (0, s) => (format!("End {}?", ui::count(s, "Claude session")), format!("End {}", ui::count(s, "session"))),
+        (w, s) => (format!("Remove {} and end {}?", ui::count(w, what), ui::count(s, "session")), format!("Remove {}, end {}", ui::count(w, "worktree"), ui::count(s, "session"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::sentence;
+    use super::{cleanup_words, sentence};
+
+    #[test]
+    fn the_cleanup_confirm_calls_only_finished_worktrees_finished() {
+        assert_eq!(cleanup_words(2, true, 0), ("Remove 2 finished worktrees?".to_string(), "Remove 2 worktrees".to_string()));
+        assert_eq!(cleanup_words(1, false, 0), ("Remove 1 worktree?".to_string(), "Remove 1 worktree".to_string()));
+        assert_eq!(cleanup_words(2, false, 1).0, "Remove 2 worktrees and end 1 session?");
+        assert_eq!(cleanup_words(0, true, 2).0, "End 2 Claude sessions?");
+    }
 
     #[test]
     fn what_the_cleanup_did_reads_as_a_sentence() {

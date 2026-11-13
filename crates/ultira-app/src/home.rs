@@ -380,7 +380,8 @@ impl Hub {
         let tab = if self.pr_tab == PrTab::Mine { PrTab::Mine } else { PrTab::Reviewing };
         let found = self.prs_for(tab);
         let me = self.me_names();
-        // Only what is your turn, like the count says; the rest is on the PR page.
+        // Only what is your turn, which the tab's dot and the stat card count; the whole list (the
+        // tab's count) is on the PR page.
         let rows: Vec<PullRequest> = match tab {
             PrTab::Reviewing => self.needing_review().into_iter().cloned().collect(),
             _ => found.pull_requests.clone(),
@@ -388,12 +389,14 @@ impl Hub {
         let seg = |id: &'static str, label: String, value: PrTab| {
             ui::segment(id, label, tab == value).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
         };
+        // The same tab as the PR page's: it counts the list "View all" opens, a dot while some need you.
+        let (review_label, needs_you, review_tip) = self.review_tab();
         ui::card()
             .child(
                 ui::card_header("Pull requests", "")
                     .child(
                         ui::segmented()
-                            .child(seg("home-review", format!("Review · {}", self.review_count_label()), PrTab::Reviewing))
+                            .child(seg("home-review", review_label, PrTab::Reviewing).tooltip_text(review_tip).when(needs_you, |el| el.gap_1p5().child(ui::dot(theme::AMBER, 7.))))
                             .child(seg("home-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine)),
                     ),
             )
@@ -409,7 +412,7 @@ impl Hub {
                         ),
                     )
                 } else if rows.is_empty() && !found.pull_requests.is_empty() {
-                    el.child(ui::empty(IconName::GitPullRequest, "Nothing needs you", "You reviewed the rest: they wait on their authors."))
+                    el.child(ui::empty(IconName::GitPullRequest, "Nothing needs you", "The rest wait on others: their authors or other reviewers."))
                 } else if found.pull_requests.is_empty() {
                     // Never "Inbox zero" before the first answer or while a provider fails.
                     el.child(match (self.overview_loading || !self.overview_loaded, found.errors.is_empty(), tab) {
