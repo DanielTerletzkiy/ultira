@@ -1287,6 +1287,10 @@ class Mock:
         if self.rate_limited():
             raise ApiError(429, {"type": "error", "error": {"message": "Rate limit for this resource has been exceeded"}}, {"Retry-After": "60"})
         _, secret = self.credentials(headers)
+        if not headers.get("Authorization") and path.startswith("/repositories/"):
+            # Like Bitbucket for a private repository asked without credentials (a client that
+            # dropped its token on a redirect sees this).
+            raise bb_error(404, "You may not have access to this repository or it no longer exists in this workspace. If you think this repository exists and you have access, make sure you are authenticated.")
         if not secret or secret.strip() == "wrong":
             raise ApiError(401, {"type": "error", "error": {"message": "Token is invalid, expired, or not supported for this endpoint."}},
                            {"WWW-Authenticate": 'Basic realm="Bitbucket.org HTTP"'})
@@ -1323,13 +1327,25 @@ class Mock:
                 pr = self.state["prs"].get(f"{repo}#{m.group(1)}")
                 if not pr:
                     raise bb_error(404, "Pull request not found")
-                if m.group(2) == "diff":
-                    # Bitbucket redirects to the repository's diff of the two commits; the text is the same.
+                if m.group(2) in ("diff", "diffstat"):
+                    # Like Bitbucket: a redirect to the repository's diff(stat) of the two commits. A
+                    # client that drops its token on the redirect gets the private-repository 404.
+                    _, base_sha, head_sha = self.bb_shas(pr)
+                    keep = [(k, v) for k, v in urllib.parse.parse_qsl(raw_query, keep_blank_values=True)]
+                    params = urllib.parse.urlencode(keep + [("from_pullrequest_id", m.group(1)), ("topic", "true")])
+                    spec = f"{ws}/{repo}:{(head_sha or '')[:12]}%0D{(base_sha or '')[:12]}"
+                    return 302, None, {"Location": f"{base}/repositories/{ws}/{repo}/{m.group(2)}/{spec}?{params}"}
+                return 200, self.project(self.paginate(self.bb_commits(pr), query, base, path, raw_query, 10, cap=100), fields), {}
+            # The repository's diff(stat) a PR's redirects to (the PR from `from_pullrequest_id`).
+            m = re.fullmatch(r"/(diff|diffstat)/.+", rest)
+            if m and method == "GET":
+                pr = self.state["prs"].get(f"{repo}#{(query.get('from_pullrequest_id') or [''])[0]}")
+                if not pr:
+                    raise bb_error(404, "Commit not found")
+                if m.group(1) == "diff":
                     bare, base_sha, head_sha = self.bb_shas(pr)
                     return 200, self.diff_text(bare, base_sha, head_sha).encode("utf-8"), {"Content-Type": "text/plain; charset=utf-8"}
-                if m.group(2) == "diffstat":
-                    return 200, self.project(self.paginate(self.bb_diffstat(pr), query, base, path, raw_query, 500, cap=500), fields), {}
-                return 200, self.project(self.paginate(self.bb_commits(pr), query, base, path, raw_query, 10, cap=100), fields), {}
+                return 200, self.project(self.paginate(self.bb_diffstat(pr), query, base, path, raw_query, 500, cap=500), fields), {}
             if rest == "/pullrequests" and method == "GET":
                 prs = [p for p in self.state["prs"].values() if p["repo"] == repo]
                 q = (query.get("q") or [None])[0]

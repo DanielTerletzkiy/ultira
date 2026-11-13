@@ -16,10 +16,17 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
+/// Redirects keep the credentials while they stay on the same host: Bitbucket Cloud answers a
+/// PR's `/diffstat` and `/diff` with a redirect to the repository's, and without the token there
+/// a private repository answers 404 ("You may not have access to this repository").
+/// Redirects keep the credentials while they stay on the same host: Bitbucket Cloud answers a
+/// PR's `/diffstat` and `/diff` with a redirect to the repository's, and without the token there
+/// a private repository answers 404 ("You may not have access to this repository").
 pub fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .http_status_as_error(false)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
         .build()
         .into()
 }
@@ -190,4 +197,53 @@ pub fn encode(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    /// Serves two requests: the first is redirected to `/target` on the same host, the second
+    /// answers 200 only if it still carries the token (Bitbucket's private-repository 404 otherwise).
+    fn redirecting_server() -> (String, std::thread::JoinHandle<Option<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let location = format!("{base}/target");
+        let handle = std::thread::spawn(move || {
+            let mut seen = None;
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().ok()?;
+                let mut reader = BufReader::new(stream.try_clone().ok()?);
+                let mut auth = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).ok()? == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("authorization:") {
+                        auth = Some(value.trim().to_string());
+                    }
+                }
+                let reply = if i == 0 {
+                    format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    seen = auth.clone();
+                    let (code, body) = if auth.is_some() { ("200 OK", r#"{"ok":true}"#) } else { ("404 Not Found", r#"{"type":"error","error":{"message":"You may not have access to this repository"}}"#) };
+                    format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                };
+                stream.write_all(reply.as_bytes()).ok()?;
+            }
+            seen
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn a_same_host_redirect_keeps_the_token() {
+        let (base, server) = redirecting_server();
+        let got = super::get(&super::agent(), &format!("{base}/start"), "Basic dG9rZW4=").expect("the redirected request is authorized");
+        assert_eq!(got["ok"], true);
+        assert_eq!(server.join().unwrap().as_deref(), Some("basic dg9rzw4="));
+    }
 }
