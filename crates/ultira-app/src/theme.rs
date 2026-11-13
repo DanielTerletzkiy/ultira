@@ -21,8 +21,11 @@ pub const BORDER: u32 = 0x2c2c31;
 pub const BORDER_SUBTLE: u32 = 0x252529;
 
 pub const TEXT: u32 = 0xededf0;
-pub const TEXT_MUTED: u32 = 0x9a9aa3;
-pub const TEXT_FAINT: u32 = 0x6b6b74;
+/// Secondary text: 6.5:1 or more on every surface.
+pub const TEXT_MUTED: u32 = 0xb0b0b8;
+/// Tertiary text (meta lines, captions, hints): still about 4.5:1 (WCAG AA) on the cards and the
+/// page, so it stays readable, while clearly quieter than `TEXT_MUTED`.
+pub const TEXT_FAINT: u32 = 0x8e8e97;
 pub const WHITE: u32 = 0xf7f7f7;
 
 pub const GREEN: u32 = 0x3fcf8e;
