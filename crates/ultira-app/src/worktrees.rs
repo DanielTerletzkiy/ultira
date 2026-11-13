@@ -47,8 +47,13 @@ struct Tally {
 type Ending = (String, String, Result<(), NotEnded>);
 
 impl Hub {
-    /// The Agents page, showing every worktree.
+    /// The Agents page, showing every worktree, read again from git: what each row says of its
+    /// branch ("no commits yet", "unpushed") must not wait on a change the watcher missed.
     pub(crate) fn show_worktrees(&mut self, cx: &mut Context<Self>) {
+        let repos: BTreeSet<PathBuf> = self.linked_worktrees().map(|(p, _)| self.projects[p].path.clone()).collect();
+        if !repos.is_empty() {
+            self.refresh_projects(repos.into_iter().collect(), cx);
+        }
         self.agents_page.worktrees = true;
         self.go_to(View::Agents, cx);
     }
@@ -313,11 +318,12 @@ impl Hub {
         let running = self.removals.values().any(|r| matches!(r, Removal::Running));
         let mut projects: Vec<usize> = all.iter().map(|&(p, _)| p).collect::<BTreeSet<_>>().into_iter().collect();
         projects.sort_by_key(|&p| self.projects[p].name.to_lowercase());
-        // "Finished" is what the Clean up button takes: the same worktrees, never more.
+        // "To clean up" is what the Clean up button takes: the same worktrees, never more. Not
+        // "finished": a kept worktree you tick goes too, and it isn't.
         let kept = all.iter().filter(|&&(p, w)| self.kept_because(p, w).is_some()).count();
         // Those of them you could tick: not one an agent is at work in (it has no checkbox).
         let tickable = all.iter().filter(|&&(p, w)| self.cleanable(p, w) && self.kept_because(p, w).is_some()).count();
-        let mut subtitle = vec![format!("{} in {}", ui::count(all.len(), "worktree"), ui::count(projects.len(), "project")), format!("{} finished", planned.len())];
+        let mut subtitle = vec![format!("{} in {}", ui::count(all.len(), "worktree"), ui::count(projects.len(), "project")), format!("{} to clean up", planned.len())];
         if kept > 0 {
             subtitle.push(format!("{kept} kept"));
         }
@@ -398,8 +404,7 @@ impl Hub {
         let ticked = self.ticked(project, wt);
         let suggested = self.finished_verdict(project, wt).is_some_and(|v| v.suggested);
         let inside = self.sessions_inside(&wt.path);
-        let unpushed = wt.branch.as_deref().is_some_and(|b| status.is_some_and(|s| s.has_unpushed(b)));
-        let pill = self.finished_verdict(project, wt).map(|v| (v.label, v.hex)).or_else(|| unpushed.then(|| ("unpushed".to_string(), AMBER)));
+        let pills = crate::cleanup::worktree_pills(self.finished_verdict(project, wt).as_ref(), self.worktree_unpushed(project, wt));
         let mut about: Vec<String> = wt.branch.as_deref().and_then(|b| status?.branch_info.get(b)).and_then(crate::cleanup::branch_age).into_iter().collect();
         about.extend(inside.iter().map(|a| format!("{} {} inside: “{}”", a.tool.name(), agent_doing(a), a.title())));
         // What the cleanup does with it, or why it stays out.
@@ -447,7 +452,7 @@ impl Hub {
             .map(|el| match self.removal_controls("wtv", n, project, wt, cx) {
                 Some(controls) => el.child(controls),
                 None => el
-                    .when_some(pill, |el, (label, hex)| el.child(ui::pill(label, hex)))
+                    .children(pills.into_iter().map(|(label, hex)| ui::pill(label, hex)))
                     .child(if wt.missing {
                         ui::ghost_icon(SharedString::from(format!("wtv-open-{n}")), IconName::FolderOpen).opacity(0.35).cursor_default().tooltip_text("Its folder was deleted; nothing to open")
                     } else {

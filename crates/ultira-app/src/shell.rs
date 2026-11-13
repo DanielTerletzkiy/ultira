@@ -129,8 +129,12 @@ impl Hub {
             }
             View::PullRequests => {
                 out.push(ui::section_label("Filters").into_any_element());
+                // Named and counted as the list it opens says ("Review requests 7"); a dot while
+                // some of them need you, which Needs you below counts.
+                let requests = self.overview_known(&self.reviewing).then(|| self.reviewing.pull_requests.iter().filter(|pr| pr.state.is_open()).count());
+                let needs = self.review_count().unwrap_or(0);
                 let mut tabs = vec![
-                    (PrTab::Reviewing, IconName::Eye, "Needs your review".to_string(), self.review_count()),
+                    (PrTab::Reviewing, IconName::Eye, "Review requests".to_string(), requests),
                     (PrTab::Mine, IconName::User, "Opened by you".to_string(), self.overview_known(&self.mine).then_some(self.mine.pull_requests.len())),
                 ];
                 if let Some(key) = self.pr_ticket() {
@@ -138,8 +142,11 @@ impl Hub {
                     tabs.push((PrTab::Ticket, IconName::Ticket, format!("Ticket: {key}"), Some(count)));
                 }
                 for (tab, icon, label, count) in tabs {
+                    let reviews = tab == PrTab::Reviewing;
                     out.push(
                         ui::nav_item(SharedString::from(format!("prtab-{tab:?}")), icon, label, count, self.pr_tab == tab)
+                            .when(reviews && needs > 0, |el| el.child(ui::dot(theme::AMBER, 7.)))
+                            .when(reviews && requests.is_some(), |el| el.tooltip_text(crate::pulls::needing_words(needs)))
                             .on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(tab, cx)))
                             .into_any_element(),
                     );
@@ -177,6 +184,11 @@ impl Hub {
         let waiting_agent = |pr: &&PullRequest| pr_key(pr).is_some_and(|k| agent_keys.contains(&k));
         let reviews: Vec<PullRequest> = self.needing_review().into_iter().filter(|pr| !waiting_agent(pr)).cloned().collect();
         let blocked: Vec<PullRequest> = self.blocked_mine().into_iter().filter(|pr| !waiting_agent(pr)).cloned().collect();
+        // The headers count them all, as Home and the PR page do; a line under the rows says
+        // where the ones listed under their agent went, so no count stands over fewer rows.
+        let reviews_elsewhere = with_their_agent(self.needing_review().len() - reviews.len());
+        let blocked_elsewhere = with_their_agent(self.blocked_mine().len() - blocked.len());
+        let elsewhere = |note: String| div().flex_shrink_0().px_3().pb_1().child(ui::faint(note)).into_any_element();
         let unread = |prefix: &str| -> Vec<&crate::watch::Entry> { self.activity.entries.iter().filter(|e| !e.read && e.key.starts_with(prefix)).collect() };
         let mut mentions: Vec<(String, String)> = Vec::new();
         for m in &self.mentions {
@@ -223,7 +235,8 @@ impl Hub {
             );
         }
 
-        if !reviews.is_empty() || reviews_trouble.is_some() {
+        let reviews_header = !reviews.is_empty() || reviews_trouble.is_some();
+        if reviews_header {
             out.push(
                 needs_header("needs-reviews-header", "Reviews", self.review_count_label())
                     .cursor_pointer()
@@ -243,6 +256,9 @@ impl Hub {
             };
             out.push(pr_needs_row("needs-review", IconName::Eye, theme::AMBER, &pr, why, cx));
         }
+        if reviews_header {
+            out.extend(reviews_elsewhere.map(elsewhere));
+        }
 
         // New assignments and mentions can't show up while Jira doesn't answer: say so.
         if let Some(note) = jira_trouble {
@@ -259,13 +275,16 @@ impl Hub {
         }
 
         if !blocked.is_empty() {
-            // All of them, as Home and the PR page count them; the rows leave out those under an agent.
             out.push(needs_header("needs-blocked-header", "Your PRs blocked", self.blocked_mine().len().to_string()).into_any_element());
         }
         let me = self.me_names();
+        let any_blocked = !blocked.is_empty();
         for pr in blocked.into_iter().take(3) {
             let why = format!("{} · {} #{}", crate::pulls::standing_note(&pr, &me), pr.repo, pr.number);
             out.push(pr_needs_row("needs-blocked", IconName::CircleX, theme::RED, &pr, why, cx));
+        }
+        if any_blocked {
+            out.extend(blocked_elsewhere.map(elsewhere));
         }
 
         if !mentions.is_empty() {
@@ -457,6 +476,16 @@ impl Hub {
 }
 
 /// Small heading of a Needs-you group, with how many there are in all.
+/// Under a Needs-you group whose header counts more than its rows: where the rest are ("1 more
+/// is under its agent"). A ticket whose agent waits for you shows up as that agent.
+fn with_their_agent(left_out: usize) -> Option<String> {
+    match left_out {
+        0 => None,
+        1 => Some("1 more is under its agent".to_string()),
+        n => Some(format!("{n} more are under their agents")),
+    }
+}
+
 fn needs_header(id: &'static str, title: &'static str, count: String) -> Stateful<Div> {
     h_flex().id(id).flex_shrink_0().px_3().pt_2().pb_1().gap_2().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(div().flex_1().child(title)).child(count)
 }
@@ -606,5 +635,17 @@ impl Render for Hub {
             .when_some(self.render_palette(cx), |el, palette| el.child(palette))
             .when_some(self.render_toasts(cx), |el, toasts| el.child(toasts))
             .child(crate::tooltip::listeners())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_their_agent;
+
+    #[test]
+    fn a_group_says_where_the_rows_it_counts_but_does_not_list_are() {
+        assert_eq!(with_their_agent(0), None);
+        assert_eq!(with_their_agent(1).as_deref(), Some("1 more is under its agent"));
+        assert_eq!(with_their_agent(2).as_deref(), Some("2 more are under their agents"));
     }
 }

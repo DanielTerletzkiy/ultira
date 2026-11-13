@@ -733,6 +733,10 @@ impl Hub {
                     let remove_path = wt.path.clone();
                     // As Agents › Worktrees ticks it: not a stale one with unpushed commits.
                     let suggest = verdict.as_ref().is_some_and(|v| v.suggested);
+                    let unpushed = !wt.is_main && self.worktree_unpushed(index, wt);
+                    // Why a stale worktree isn't suggested, as Agents › Worktrees says it.
+                    let kept = verdict.as_ref().is_some_and(|v| v.cleanable && !v.suggested).then_some("Kept: unpushed commits · removing it keeps the branch and its commits");
+                    let pills = crate::cleanup::worktree_pills(verdict.as_ref(), unpushed);
                     let agent = self.agent_in_worktree(&wt.path);
                     let place = if wt.is_main { format!("primary · {}", short_home(&wt.path)) } else { short_path(&wt.path, &project.path) };
                     ui::table_row(("wt", i), false)
@@ -744,6 +748,7 @@ impl Hub {
                                 .min_w_0()
                                 .child(ui::truncated(crate::cleanup::worktree_name(wt)).text_size(px(14.)))
                                 .child(ui::truncated(place).text_size(px(13.)).text_color(c(TEXT_FAINT)))
+                                .when_some(kept, |el, kept| el.child(ui::truncated(kept).text_size(px(13.)).text_color(c(TEXT_FAINT))))
                                 .children(self.removal_notes(wt)),
                         )
                         .map(|el| match self.removal_controls("wt", i, index, wt, cx) {
@@ -763,6 +768,7 @@ impl Hub {
                                     let tip = match agent {
                                         Some(a) => format!("{} {} in this worktree", a.tool.name(), crate::cleanup::agent_doing(a)),
                                         None if suggest => "Done here — remove this worktree".into(),
+                                        None if unpushed => "Remove this worktree; its branch and the commits that aren't pushed stay".into(),
                                         None => "Remove this worktree (git refuses if it has changes)".into(),
                                     };
                                     ui::danger_icon(("remove-wt", i), IconName::Trash)
@@ -771,7 +777,7 @@ impl Hub {
                                         .on_click(cx.listener(move |this, _, _, cx| this.remove_worktree(index, remove_path.clone(), cx)))
                                 });
                                 // Fixed places: the main checkout's row lines up with the others.
-                                el.when_some(verdict, |el, v| el.child(ui::pill(v.label, v.hex)))
+                                el.children(pills.into_iter().map(|(label, hex)| ui::pill(label, hex)))
                                     .child(h_flex().flex_shrink_0().gap(px(2.)).child(ui::action_slot(open)).child(ui::action_slot(remove)))
                             }
                         })

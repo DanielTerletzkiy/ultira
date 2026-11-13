@@ -104,6 +104,16 @@ pub(crate) fn branch_age(info: &BranchInfo) -> Option<String> {
     (info.last_commit > 0).then(|| format!("last commit {}", ago(info.last_commit)))
 }
 
+/// A worktree's pills: why it is (or isn't) finished, and "unpushed" while its branch has commits
+/// no remote has, so "2 uncommitted" never hides never-pushed work beside it.
+pub(crate) fn worktree_pills(verdict: Option<&Verdict>, unpushed: bool) -> Vec<(String, u32)> {
+    let mut pills: Vec<(String, u32)> = verdict.map(|v| (v.label.clone(), v.hex)).into_iter().collect();
+    if unpushed {
+        pills.push(("unpushed".to_string(), AMBER));
+    }
+    pills
+}
+
 impl Hub {
     pub(crate) fn worktree_verdict(&self, project: usize, wt: &Worktree) -> Option<Verdict> {
         if wt.is_main {
@@ -114,6 +124,12 @@ impl Hub {
             return Some(Verdict { label, hex: crate::agents::state_hex(agent.state), cleanable: false, suggested: false });
         }
         self.finished_verdict(project, wt)
+    }
+
+    /// Whether the worktree's branch has commits no remote has.
+    pub(crate) fn worktree_unpushed(&self, project: usize, wt: &Worktree) -> bool {
+        let status = self.projects[project].status.as_ref();
+        wt.branch.as_deref().is_some_and(|b| status.is_some_and(|s| s.has_unpushed(b)))
     }
 
     /// Why a linked worktree counts as finished, whoever works in it.
@@ -356,7 +372,7 @@ mod tests {
 
     use ultira_git::{BranchInfo, Worktree};
 
-    use super::{branch_age, verdict_for};
+    use super::{branch_age, verdict_for, worktree_pills};
 
     const DAY: i64 = 86_400;
     const NOW: i64 = 1_800_000_000;
@@ -403,5 +419,16 @@ mod tests {
         let worked = BranchInfo { last_commit: now - 3 * 3600, ..Default::default() };
         assert_eq!(branch_age(&worked).as_deref(), Some("last commit 3h ago"));
         assert_eq!(branch_age(&BranchInfo::default()), None);
+    }
+
+    #[test]
+    fn uncommitted_files_never_hide_unpushed_commits() {
+        let fresh = BranchInfo { last_commit: NOW - DAY, ..Default::default() };
+        let dirty = Worktree { dirty_files: 2, ..worktree("PAY-311") };
+        let v = verdict_for(&dirty, Some(&fresh), false, true, NOW);
+        let labels = |pills: Vec<(String, u32)>| pills.into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+        assert_eq!(labels(worktree_pills(v.as_ref(), true)), ["2 uncommitted", "unpushed"]);
+        assert_eq!(labels(worktree_pills(None, true)), ["unpushed"]);
+        assert!(worktree_pills(None, false).is_empty());
     }
 }

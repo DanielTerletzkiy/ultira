@@ -151,7 +151,8 @@ impl Hub {
             commands.push(act(IconName::GitPullRequestClosed, format!("{} #{n}…", crate::review::decline_label(pr.provider)), Hub::decline_pr, &DeclinePr).detail("asks first"));
         }
         if self.checkout_target(pr).is_ok() {
-            commands.push(act(IconName::GitBranch, format!("Check out #{n}"), Hub::checkout_pr, &CheckOutPr).detail("asks before making a new folder"));
+            let detail = if self.checkout_opens_in_place(pr) { "opens where it's checked out" } else { "asks before making a new folder" };
+            commands.push(act(IconName::GitBranch, format!("Check out #{n}"), Hub::checkout_pr, &CheckOutPr).detail(detail));
         }
         let url = pr.url.clone();
         commands.push(Command::new(IconName::ExternalLink, format!("Open #{n} in {}", pr.provider.label()), move |_, _, cx| crate::sandbox::open_url(cx, &url)).keys(self.keys(&OpenInBrowser)));

@@ -770,6 +770,14 @@ impl Hub {
         }
     }
 
+    /// Whether Check out just opens the PR's branch where the last scan saw it checked out, so
+    /// what the menu, ⌘K and the button say promises no question that never comes. Check out
+    /// itself reads git again.
+    pub(crate) fn checkout_opens_in_place(&self, pr: &PullRequest) -> bool {
+        let Ok((index, branch)) = self.checkout_target(pr) else { return false };
+        self.projects[index].status.as_ref().is_some_and(|status| opens_in_place(&status.checkout_plan(&branch, Switching::Never)))
+    }
+
     /// Check out (C, the button, the menu and ⌘K alike): opens the PR's branch where it is checked
     /// out already, and asks first when that would make a new folder. Git is read again rather
     /// than the last scan (a worktree made since then already has the branch), and asked by the
@@ -1388,7 +1396,8 @@ impl Hub {
                     .flex_wrap()
                     .child(act(ui::outline_button("preview-checkout", Some(IconName::GitBranch), "Check out"), Hub::checkout_pr, cx).tooltip_key(
                         match self.checkout_target(pr) {
-                            Ok((i, _)) => format!("Open the branch in the IDE where it's checked out, or in a new worktree next to {} (asks first)", self.projects[i].name),
+                            Ok(_) if self.checkout_opens_in_place(pr) => "Open the branch in the IDE where it's checked out".to_string(),
+                            Ok((i, _)) => format!("Check the branch out in a new worktree next to {} and open it in the IDE (asks first)", self.projects[i].name),
                             Err(why) => why,
                         },
                         "C",
@@ -1443,6 +1452,8 @@ impl Hub {
         let hub = cx.entity().downgrade();
         let pr = pr.clone();
         let checkout = self.checkout_target(&pr).map(|_| ());
+        // "…" only while it asks first.
+        let checkout_label = if self.checkout_opens_in_place(&pr) { "Check out" } else { "Check out…" };
         let branch = pr.source_branch.as_ref().map(|_| ()).ok_or_else(|| "branch unknown".to_string());
         let approve = self.can_approve(&pr).map_err(str::to_string);
         let taken_back = self.can_unapprove(&pr).ok();
@@ -1470,7 +1481,7 @@ impl Hub {
             }))
             .item(item(&open, IconName::ExternalLink, |_, pr, cx| crate::sandbox::open_url(cx, &pr.url)))
             .separator()
-            .item(maybe(&checkout, "Check out…", IconName::GitBranch, Hub::checkout_pr))
+            .item(maybe(&checkout, checkout_label, IconName::GitBranch, Hub::checkout_pr))
             .item(maybe(&branch, "Copy branch name", IconName::Copy, Hub::copy_branch))
             .separator()
             .item(match taken_back {
@@ -1671,6 +1682,15 @@ fn checkout_facts(branch: &str, folder: &str, ide: Option<&str>) -> [(&'static s
         ("New folder", folder.to_string()),
         ("Opens in", ide.map_or_else(|| "no IDE: none is set for this project".to_string(), str::to_string)),
     ]
+}
+
+/// How many review requests need you, as a sentence for a tooltip.
+pub(crate) fn needing_words(needs: usize) -> String {
+    match needs {
+        0 => "None needs your review right now".to_string(),
+        1 => "1 needs your review".to_string(),
+        n => format!("{n} need your review"),
+    }
 }
 
 /// The Review tab's tooltip: how many need your review out of all review requests, so its count
@@ -1953,7 +1973,7 @@ pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], review: Option<Queue>, c
 
 #[cfg(test)]
 mod tests {
-    use super::{PrFilter, PrFilters, PrTab, badge, checkout_facts, facts, nothing_needs_you, opens_in_place, pr_matches_text, review_note, review_split, standing_summary, with_needs_you};
+    use super::{PrFilter, PrFilters, PrTab, badge, checkout_facts, facts, needing_words, nothing_needs_you, opens_in_place, pr_matches_text, review_note, review_split, standing_summary, with_needs_you};
     use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Queue, Review, Reviewer, Standing, Tasks};
 
     fn pr() -> PullRequest {
@@ -2070,6 +2090,9 @@ mod tests {
         assert_eq!(review_split("2", "5"), "2 need your review · 5 review requests in all");
         assert_eq!(review_split("1", "5"), "1 needs your review · 5 review requests in all");
         assert_eq!(with_needs_you("5".into(), 2), "5 · 2 need you");
+        assert_eq!(needing_words(0), "None needs your review right now");
+        assert_eq!(needing_words(1), "1 needs your review");
+        assert_eq!(needing_words(3), "3 need your review");
         assert_eq!(with_needs_you("3 of 5".into(), 1), "3 of 5 · 1 needs you");
         assert_eq!(with_needs_you("5".into(), 0), "5", "never a number over “Nothing needs your review”");
         assert_eq!(nothing_needs_you(0), "Nothing needs your review right now.");
