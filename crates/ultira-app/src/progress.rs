@@ -182,6 +182,8 @@ mod tests {
             repo: "acme/payments-api".into(),
             number: 217,
             title: "PAY-311 Retry webhooks".into(),
+            description: String::new(),
+            linked_issues: Vec::new(),
             state,
             author: "Sam Rivera".into(),
             author_avatar: None,

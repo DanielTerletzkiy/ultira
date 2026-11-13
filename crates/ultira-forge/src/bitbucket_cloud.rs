@@ -15,10 +15,10 @@ const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,valu
 values.source.branch.name,values.source.commit.hash,values.source.repository.full_name,values.destination.branch.name,values.destination.repository.full_name,\
 values.links.html.href,values.updated_on,values.comment_count,values.participants.role,\
 values.participants.approved,values.participants.state,values.participants.user.display_name,\
-values.participants.user.links.avatar.href";
+values.participants.user.links.avatar.href,values.description";
 
 /// The same fields for a single pull request (no `values.` prefix).
-const DETAIL_FIELDS: &str = "id,title,state,draft,author.display_name,author.links.avatar.href,source.branch.name,source.commit.hash,source.repository.full_name,destination.branch.name,\
+const DETAIL_FIELDS: &str = "id,title,description,state,draft,author.display_name,author.links.avatar.href,source.branch.name,source.commit.hash,source.repository.full_name,destination.branch.name,\
 destination.repository.full_name,links.html.href,updated_on,comment_count,participants.role,participants.approved,\
 participants.state,participants.user.display_name,participants.user.links.avatar.href,closed_by.display_name";
 
@@ -80,7 +80,7 @@ impl BitbucketCloud {
                 Ok(reviewing_only(prs, &self.me()?.1))
             }
             Query::Issue(key) => parallel(repos, |repo| {
-                let q = format!("source.branch.name ~ \"{key}\" OR title ~ \"{key}\"");
+                let q = format!("source.branch.name ~ \"{key}\" OR title ~ \"{key}\" OR description ~ \"{key}\"");
                 self.repo_prs(repo, &q, "&state=OPEN&state=MERGED&state=DECLINED")
             }),
         }
@@ -104,6 +104,9 @@ impl BitbucketCloud {
         let base = pr_api(pr);
         if let Some(full) = parse_pr(&self.get(&format!("{base}?fields={DETAIL_FIELDS}"))?) {
             pr.state = full.state;
+            if !full.description.is_empty() {
+                pr.description = full.description;
+            }
             if !full.updated.is_empty() {
                 pr.updated = full.updated;
             }
@@ -324,6 +327,8 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         repo: v["destination"]["repository"]["full_name"].as_str().unwrap_or_default().into(),
         number: v["id"].as_u64()?,
         title: v["title"].as_str().unwrap_or_default().into(),
+        description: v["description"].as_str().unwrap_or_default().into(),
+        linked_issues: Vec::new(),
         state,
         author: v["author"]["display_name"].as_str().unwrap_or_default().into(),
         author_avatar: v["author"]["links"]["avatar"]["href"].as_str().map(str::to_string),

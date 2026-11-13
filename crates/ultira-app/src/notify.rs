@@ -422,6 +422,7 @@ impl Hub {
                 this.mark_synced(full);
                 this.recheck_logins(cx);
                 this.fetch_avatars(cx);
+                this.load_pr_tickets(cx);
                 if this.jira.is_some() && jira_answered {
                     // Jira didn't answer when it connected: who you are is still missing.
                     if this.me.is_none() {
@@ -557,6 +558,8 @@ mod tests {
             repo: "acme/web-shop".into(),
             number: 84,
             title: "SHOP-137 Share a wishlist".into(),
+            description: String::new(),
+            linked_issues: Vec::new(),
             state: ultira_forge::PrState::Merged,
             author: "Alex Kim".into(),
             author_avatar: None,

@@ -596,6 +596,9 @@ impl Hub {
             );
 
         let description = self.render_page_description(page, cx);
+        let tickets = self.render_pr_tickets("page", &pr, cx).map(|row| div().flex_shrink_0().px_8().pt_3().child(row));
+        // The provider's merge checks, as in the side panel (indented to the page's margin).
+        let checks = Some(crate::pulls::merge_checks_section(&pr)).filter(|rows| !rows.is_empty()).map(|rows| v_flex().flex_shrink_0().pl_3().pt_1().children(rows));
 
         let (files_count, events_count) = (page.files.ready().map(Vec::len), page.activity.ready().map(|a| a.events.len()));
         let tab = page.tab;
@@ -630,7 +633,7 @@ impl Hub {
             .child(title)
             // At a high zoom the facts, buttons and description would leave the diff no room:
             // they get at most part of the page, and scroll there.
-            .child(v_flex().id("pr-page-head").flex_shrink_0().max_h(relative(if narrow { 0.22 } else { 0.4 })).overflow_y_scroll().child(facts).child(actions).children(description))
+            .child(v_flex().id("pr-page-head").flex_shrink_0().max_h(relative(if narrow { 0.22 } else { 0.4 })).overflow_y_scroll().child(facts).children(tickets).child(actions).children(checks).children(description))
             .child(tabs)
             .child(h_flex().flex_1().min_h_0().items_stretch().px_8().map(|el| if narrow { el.pb_2() } else { el.pb_6() }).gap_5().child(body).children(composer.map(|c| v_flex().flex_shrink_0().child(c))))
             .into_any_element()

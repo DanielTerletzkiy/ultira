@@ -58,6 +58,7 @@ actions!(
         DeclinePr,
         ReadyForReview,
         OpenBuild,
+        OpenPrTicket,
         MergePr,
         OpenPrPage,
         ShowChanges,
@@ -164,6 +165,7 @@ fn table() -> Vec<Shortcut> {
         s!("m", "M", MergePr, Scope::Pages(PR), "Merge it when it's ready (asks first)"),
         s!("d", "D", DeclinePr, Scope::Pages(PR), "Decline it, or close it on GitHub (asks first)"),
         s!("b", "B", OpenBuild, Scope::Pages(PR), "Open its build (the failing one first) to re-run it"),
+        s!("t", "T", OpenPrTicket, Scope::Pages(PR), "Open its Jira ticket (the first it names)"),
         s!("w", "W", PinTicket, Scope::Pages(&["home", "tickets", "ticket"]), "Work on this ticket (pin / unpin)"),
         s!("o", "O", OpenInBrowser, Scope::Pages(&["ticket"]), "Open in Jira"),
         s!("a", "A", StartAgent, Scope::Pages(&["ticket"]), "Start an agent on this ticket"),
@@ -356,6 +358,7 @@ impl Hub {
             }))
             .on_action(cx.listener(|this, _: &ShowChanges, _, cx| this.set_page_tab(crate::pr_page::PageTab::Changes, cx)))
             .on_action(cx.listener(|this, _: &ShowTimeline, _, cx| this.set_page_tab(crate::pr_page::PageTab::Timeline, cx)))
+            .on_action(cx.listener(|this, _: &OpenPrTicket, _, cx| this.open_pr_ticket(cx)))
     }
 
     /// Runs a PR action on the previewed PR, else the one under the cursor.

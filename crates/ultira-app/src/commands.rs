@@ -17,7 +17,7 @@ use crate::hook_setup::HookSetup;
 use crate::hub::{Hub, View};
 use crate::settings::SettingsSection;
 use crate::shortcuts::{
-    ApprovePr, CheckOutPr, CommentOnPr, CopyBranch, DeclinePr, FocusComment, MergePr, OpenBuild, OpenInBrowser, OpenInIde, OpenPrPage, OpenSelected, PinTicket, ReadyForReview, RequestChanges, StartAgent, SwitchBranch,
+    ApprovePr, CheckOutPr, CommentOnPr, CopyBranch, DeclinePr, FocusComment, MergePr, OpenBuild, OpenInBrowser, OpenInIde, OpenPrPage, OpenPrTicket, OpenSelected, PinTicket, ReadyForReview, RequestChanges, StartAgent, SwitchBranch,
     UnapprovePr,
 };
 
@@ -165,6 +165,12 @@ impl Hub {
         }
         if pr.source_branch.is_some() {
             commands.push(act(IconName::Copy, format!("Copy the branch name of #{n}"), Hub::copy_branch, &CopyBranch));
+        }
+        // The tickets it names, the first under T.
+        for (i, key) in self.pr_tickets(pr).into_iter().enumerate() {
+            let detail = self.loaded_tickets().filter(|t| t.key == key).last().map(|t| format!("{} · {}", t.status.name, clip(&t.summary, 50))).unwrap_or_default();
+            let k = key.clone();
+            commands.push(Command::new(IconName::Ticket, format!("Open ticket {key}"), move |this, _, cx| this.open_linked_ticket(&k, cx)).detail(detail).keys(if i == 0 { self.keys(&OpenPrTicket) } else { None }));
         }
         // Then the latest comments to reply to: typing a name finds them.
         let me = self.me_names();

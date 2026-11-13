@@ -269,6 +269,34 @@ impl Jira {
         parse_search(&self.post("/rest/api/3/search/jql", &body)?)
     }
 
+    /// The tickets with these keys (`ABC-12`), whatever their space; a key Jira doesn't know or
+    /// won't show you (deleted, moved, no access) is just missing from the answer. One search for
+    /// all of them; only when Jira refuses that (it rejects the whole query over one unknown key)
+    /// one per key. A refusal of the login or a rate limit is an error.
+    pub fn issues_by_key(&self, keys: &[String]) -> Result<Vec<IssueSummary>> {
+        let keys: Vec<&String> = keys.iter().filter(|k| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).collect();
+        let jql = |keys: &[&String]| format!("key in ({})", keys.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(","));
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let unknown = |err: &anyhow::Error| err.downcast_ref::<JiraError>().is_some_and(|e| e.code == 400 || e.code == 404);
+        match self.search_all(&jql(&keys), keys.len() as u32) {
+            Err(err) if unknown(&err) && keys.len() > 1 => {
+                let mut found = Vec::new();
+                for key in keys {
+                    match self.search_all(&jql(&[key]), 1) {
+                        Ok(issues) => found.extend(issues),
+                        Err(err) if unknown(&err) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(found)
+            }
+            Err(err) if unknown(&err) => Ok(Vec::new()),
+            answer => answer,
+        }
+    }
+
     /// Tickets whose summary, description or comments contain every word of `text`, in any order,
     /// in the spaces you browse; Jira folds plurals and verb forms ("retrying" finds "retry"), and
     /// a word also counts as the start of one, while it's still being typed.

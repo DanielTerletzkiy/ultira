@@ -651,7 +651,9 @@ def pull_requests(t):
        reviewers=[("sam", None, None), ("priya", "approved", t(4, "15:10"))], comments=2,
        tasks=[("UNRESOLVED", "Drop the debug exporter before merging"), ("UNRESOLVED", "Sample at 10% in production"), ("RESOLVED", "Name spans after the handler")],
        statuses=[("unit", "Pipeline #1012 · unit tests", "SUCCESSFUL"), ("integration", "Pipeline #1012 · integration tests", "SUCCESSFUL")],
-       description="Spans for create/capture/refund, exported via OTLP to the collector.")
+       # The ticket only in the description, next to look-alikes that aren't tickets.
+       description="Spans for create/capture/refund, exported via OTLP to the collector. The retry queue spans are what OPS-99 alerts on.\n\n"
+                   "Span attributes are UTF-8; idempotency keys go in as SHA-256 hashes, never raw.")
     pr("payments-api", 214, "PAY-305 Use the merchant's timezone in payout CSVs", "priya", "OPEN", "PAY-305-payout-csv-timezone", t(6, "09:45"), t(2, "11:20"),
        reviewers=[("sam", "changes_requested", t(2, "11:20")), ("jonas", None, None)], comments=5,
        statuses=[("unit", "Pipeline #1019 · unit tests", "SUCCESSFUL"), ("integration", "Pipeline #1019 · integration tests", "FAILED")],
@@ -713,7 +715,8 @@ def pull_requests(t):
     pr("design-system", 40, "Spacing scale tokens", "maria", "MERGED", "tokens-spacing", t(28, "14:00"), t(25, "10:00"),
        reviewers=[("alex", "approved", t(26, "09:00")), ("sam", "approved", t(25, "09:30"))], comments=3, closed_by="maria",
        statuses=[("storybook", "Pipeline #301 · storybook", "SUCCESSFUL")])
-    pr("design-system", 42, "Button: loading state", "alex", "OPEN", "button-loading-state", t(4, "13:00"), t(3, "11:30"),
+    # The ticket only in the title, behind a prefix like `Alignment/FFMTF-2065`.
+    pr("design-system", 42, "Checkout/SHOP-144 Button: loading state", "alex", "OPEN", "button-loading-state", t(4, "13:00"), t(3, "11:30"),
        reviewers=[("sam", "approved", t(3, "11:30")), ("maria", None, None)], comments=2,
        statuses=[("storybook", "Pipeline #318 · storybook", "SUCCESSFUL"), ("visual", "Pipeline #318 · visual regression", "SUCCESSFUL")],
        description="`<Button loading>` shows a spinner, keeps the width and sets `aria-busy`.")
@@ -723,9 +726,11 @@ def pull_requests(t):
        reviewers=[("jonas", None, None)], comments=3, closed_by="jonas", reason="Superseded by the windowed dedupe in main.",
        statuses=[("tests", "Pipeline #150 · pytest", "SUCCESSFUL")])
     pr("data-pipeline", 18, "Nightly orders export: write Parquet instead of CSV", "jonas", "OPEN", "orders-export-parquet", t(3, "10:00"), t(3, "10:20"),
-       reviewers=[("priya", None, None)],
+       reviewers=[("priya", None, None), ("sam", None, None)],
        statuses=[("tests", "Pipeline #171 · pytest", "SUCCESSFUL")],
-       description="Parquet is 6× smaller and keeps the types. The DAG writes both formats for two weeks.")
+       # A key of a real project that Jira doesn't know (an "unknown" chip), and one of no project.
+       description="Parquet is 6× smaller and keeps the types. The DAG writes both formats for two weeks.\n\n"
+                   "Replaces the CSV job from PAY-299; finance asked for it in DATA-7.")
     return P
 
 

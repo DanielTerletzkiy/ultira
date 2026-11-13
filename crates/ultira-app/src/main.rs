@@ -30,6 +30,7 @@ mod people_picker;
 mod progress;
 mod projects;
 mod pr_page;
+mod pr_tickets;
 mod pulls;
 mod review;
 mod sandbox;

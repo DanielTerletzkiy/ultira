@@ -214,6 +214,12 @@ of `GET /repos/…`).
 The Jira development panel (dev-status) is computed live from the bare repos and the PRs:
 branches whose name mentions the key, commits whose message does, PRs by title or branch.
 
+Some PRs name their Jira ticket only in the title or the description, as people write them (Ultira
+shows them as ticket chips): design-system#42 is `Checkout/SHOP-144 Button: loading state` on branch
+`button-loading-state`; payments-api#212's description names OPS-99 next to `UTF-8` and `SHA-256`
+(not tickets); data-pipeline#18 (Jonas, waiting for Sam's review too) names PAY-299, which Jira
+doesn't have, and DATA-7, of no Jira space.
+
 ### Claude Code sessions
 
 | Session | Where | State at start |

@@ -1319,6 +1319,43 @@ pub fn issue_key(branch: &str) -> Option<String> {
     None
 }
 
+/// Where a Jira-style key (`ABC-123`, `MY_PROJ-2`) that starts at byte `start` of `text` ends:
+/// a capital not right after a letter or digit, at least one more capital, digit or `_`, a dash,
+/// and digits not followed by a letter or digit. Whether such a project exists (`UTF-8` and
+/// `SHA-256` look the same) is the caller's question.
+pub fn key_at(text: &str, start: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let word = |i: usize| b.get(i).is_some_and(u8::is_ascii_alphanumeric);
+    if !b.get(start)?.is_ascii_uppercase() || (start > 0 && word(start - 1)) {
+        return None;
+    }
+    let mut dash = start + 1;
+    while b.get(dash).is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_') {
+        dash += 1;
+    }
+    let mut end = dash + 1;
+    while b.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    (dash - start >= 2 && b.get(dash) == Some(&b'-') && end > dash + 1 && !word(end)).then_some(end)
+}
+
+/// Every Jira-style key in `text` (see [`key_at`]), by byte range, in order.
+pub fn issue_keys(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        match key_at(text, i) {
+            Some(end) => {
+                found.push(i..end);
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    found
+}
+
 /// Whether git accepts `name` for a new branch (`git check-ref-format --branch`, without
 /// running git): no spaces, control characters, `..`, `@{`, `~^:?*[\`, empty or dot-led
 /// components, a leading `-`, or `HEAD`.
@@ -1440,6 +1477,19 @@ mod tests {
         assert!(branch_mentions("feature/ABC-12-x", "ABC-12"));
         assert!(!branch_mentions("ABC-123", "ABC-12"));
         assert!(!branch_mentions("XABC-12", "ABC-12"));
+    }
+
+    #[test]
+    fn finds_keys_in_text() {
+        let keys = |text: &str| issue_keys(text).into_iter().map(|r| text[r].to_string()).collect::<Vec<_>>();
+        assert_eq!(keys("alignment/FFMTF-2065"), ["FFMTF-2065"]);
+        assert_eq!(keys("Alignment/FFMTF-2065: see PAY-1, MY_PROJ-22 and https://x.atlassian.net/browse/OPS-9?x=1"), ["FFMTF-2065", "PAY-1", "MY_PROJ-22", "OPS-9"]);
+        // Look-alikes are keys by shape; the project list rules them out.
+        assert_eq!(keys("UTF-8 and SHA-256"), ["UTF-8", "SHA-256"]);
+        assert!(keys("xPAY-1 PAY-1a pay-1 P-1 PAY- PAY-x").is_empty());
+        assert_eq!(keys("PAY-1.5"), ["PAY-1"]);
+        assert_eq!(key_at("ABC-12x", 0), None);
+        assert_eq!(key_at("é ABC-12", 3), Some(9));
     }
 
     #[test]

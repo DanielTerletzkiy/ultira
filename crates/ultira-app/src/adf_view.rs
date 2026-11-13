@@ -19,6 +19,12 @@ pub fn render(id: &str, blocks: &[Block], links: &Links, cx: &App) -> Div {
     v_flex().w_full().min_w_0().gap_2().text_sm().children(blocks.iter().map(|b| block(id, b, &mut counter, links, cx)))
 }
 
+/// A line of plain text (a PR's title) whose ticket keys and PR references are links; it takes
+/// the size and weight of where it is put.
+pub fn linked_text(id: &str, text: &str, links: &Links, cx: &App) -> AnyElement {
+    paragraph(id, &[Inline::Text { text: text.to_string(), marks: Default::default() }], &mut 0, links, cx)
+}
+
 fn block(id: &str, block: &Block, n: &mut usize, links: &Links, cx: &App) -> AnyElement {
     let theme = cx.theme();
     match block {
