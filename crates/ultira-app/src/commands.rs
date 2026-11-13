@@ -9,7 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::*;
 use ultira_agents::{Agent, State, Surface};
 use ultira_atlassian::IssueSummary;
-use ultira_forge::{PrState, Provider, PullRequest, Review, Standing};
+use ultira_forge::{PrState, Provider, PullRequest, Review};
 use ultira_ide::product_name;
 
 use crate::answer::{Answer, Purpose};
@@ -144,7 +144,7 @@ impl Hub {
         if pr.state == PrState::Draft && self.can_mark_ready(pr).is_ok() {
             commands.push(act(IconName::GitPullRequestArrow, format!("Mark #{n} ready for review"), Hub::ready_pr, &ReadyForReview));
         }
-        if pr.standing() == Standing::Ready {
+        if pr.mergeable() {
             commands.push(act(IconName::GitMerge, format!("Merge #{n}…"), Hub::merge_pr, &MergePr).detail("asks first"));
         }
         if pr.state.is_open() {

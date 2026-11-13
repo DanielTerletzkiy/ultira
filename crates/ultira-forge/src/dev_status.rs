@@ -164,6 +164,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         open_tasks: Vec::new(),
         from_fork: false,
         closed_by: None,
+        merge_checks: Default::default(),
     })
 }
 

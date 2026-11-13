@@ -46,12 +46,18 @@ SPACES = [
 ]
 
 # Bitbucket Cloud repositories (workspace "acme"). default_reviewers are added to new PRs;
-# merge_strategy is the main branch's default (else merge_commit).
+# merge_strategy is the main branch's default (else merge_commit). merge_checks: the branch
+# restrictions Bitbucket checks before a merge (mock.py `bb_merge_checks`), enforced unless
+# "enforce": False; mobile-app, design-system and data-pipeline have none.
 REPOS = {
     "web-shop": {"default": "main", "language": "typescript", "description": "Customer-facing web shop (React + Vite)", "default_reviewers": ["alex", "maria"],
-                 "merge_strategy": "squash"},
-    "payments-api": {"default": "main", "language": "go", "description": "Payments, refunds, payouts and merchant webhooks", "default_reviewers": ["priya", "jonas"]},
-    "infra-ansible": {"default": "master", "language": "python", "description": "Ansible for staging and production", "default_reviewers": ["jonas"]},
+                 "merge_strategy": "squash", "merge_checks": {"minimum_approvals": 1, "minimum_successful_builds": 1, "resolved_tasks": True}},
+    "payments-api": {"default": "main", "language": "go", "description": "Payments, refunds, payouts and merchant webhooks", "default_reviewers": ["priya", "jonas"],
+                     "merge_checks": {"minimum_approvals": 1, "no_changes_requested": True}},
+    # Like a real infrastructure repository (check24/thv-infrastructure): two approvals, enforced.
+    "infra-ansible": {"default": "master", "language": "python", "description": "Ansible for staging and production", "default_reviewers": ["jonas"],
+                      "merge_checks": {"minimum_approvals": 2, "maximum_commits_behind": 49, "minimum_default_reviewer_approvals": 1,
+                                       "no_changes_requested": True, "resolved_comments": True, "resolved_tasks": True}},
     "mobile-app": {"default": "develop", "language": "kotlin", "description": "Acme Shop for Android", "default_reviewers": ["chen"]},
     "design-system": {"default": "main", "language": "typescript", "description": "Shared React components and design tokens", "default_reviewers": ["alex", "maria"]},
     "data-pipeline": {"default": "main", "language": "python", "description": "Nightly exports and event ingestion (Airflow)", "default_reviewers": ["jonas", "priya"]},
@@ -674,6 +680,14 @@ def pull_requests(t):
        reviewers=[("sam", None, None)], comments=1,
        statuses=[("lint", "Pipeline #431 · ansible-lint", "SUCCESSFUL"), ("molecule", "Pipeline #431 · molecule", "SUCCESSFUL")],
        description="Postgres 16 role defaults for staging, plus the logical replication setup for the cut-over.")
+    # Sam's, like check24/thv-infrastructure #192: the build passed and Jonas approved, but the
+    # branch asks for two approvals, so Bitbucket refuses the merge ("1 failed merge check").
+    pr("infra-ansible", 60, "OPS-99 Alert on webhook retry queue depth", "sam", "OPEN", "OPS-99-retry-queue-alert", t(1, "11:20"), t(minutes=95),
+       reviewers=[("jonas", "approved", t(minutes=95)), ("priya", None, None), ("alex", None, None), ("maria", None, None)], comments=2,
+       statuses=[("molecule", "Pipeline #436 · molecule", "SUCCESSFUL")],
+       said=[("jonas", "Threshold of 500 looks right for staging. Approved."),
+             ("sam", "Thanks! Priya, can you check the runbook link?")],
+       description="Prometheus alert when `webhook_retry_queue_depth` stays above 500 for 10 minutes, with the runbook link.\n\nOPS-99")
 
     # mobile-app
     pr("mobile-app", 126, "MOB-190 Dark mode for order history", "chen", "MERGED", "MOB-190-dark-order-history", t(38, "10:00"), t(33, "12:00"),

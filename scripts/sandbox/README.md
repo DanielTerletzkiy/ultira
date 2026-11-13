@@ -60,6 +60,7 @@ worktree; `SBX_ROOT` overrides). Names: `a-z0-9_-`, up to 32 characters, not `bi
 | `sbx ctl NAME state\|events\|log` | The fake world's state, the timeline (with what fired when), the mock's log. |
 | `sbx ctl NAME event EVENT` | Fires a timeline event now (once). |
 | `sbx ctl NAME ratelimit on\|off\|auto` | Bitbucket answers 429 to everything (`on`), never (`off`), or as the timeline says (`auto`). |
+| `sbx ctl NAME mergeability 403\|404\|500\|off` | Bitbucket's `mergeability/checks` answers like a token without the scope (403), a server without the endpoint (404) or unavailable custom checks (500), until `off`: Ultira can't read the merge checks ("Approved · checks unknown"), and a merge still meets Bitbucket's enforcement. |
 | `sbx ctl NAME jira 401\|403\|429\|503\|slow\|off` | Jira answers every request like a revoked token (401), a captcha lock (403), a rate limit (429, `Retry-After: 120`) or an outage (503), or answers it 2 s late (`slow`), until `off`. |
 | `sbx ctl NAME ask AGENT [COMMAND…]` | A running session (world agent id like `a-pay311`, or a session id) shows a permission prompt to run COMMAND (default `npm test`), running the PermissionRequest hooks like Claude Code. |
 | `sbx ctl NAME notification ACTION\|click [TAG]` | Chooses ACTION (`allow`, `deny`, `reply`, `open`, `jira`, `ticket`…) on the latest logged notification that offers it, or clicks its body (`click`), as macOS hands it to the app; TAG picks the notification tagged so instead. Goes to the app's drive socket. |
@@ -168,7 +169,7 @@ recently viewed: 10 (SHOP-142 first). `issueHistory()` grows with every ticket t
 |---|---|---|
 | web-shop (Bitbucket `acme/web-shop`, main) | React/TS; WebStorm history; `.idea/icon.svg` | On `SHOP-142-coupon-codes` with 2 modified + 1 untracked file (the waiting agent's fix). `SHOP-133-chf-rounding`: merged, remote branch deleted. Worktree `web-shop.worktrees/SHOP-149-delivery-estimate` (merged, remote deleted, idle agent in it). Worktree `web-shop.worktrees/SHOP-151-cart-badge-count`: local-only branch, 2 commits, never pushed. Remote also has Maria's `SHOP-160-lazy-images`, Alex's `feature/SHOP-137-share-wishlist`, the bot's `deps/axios-1.7.9`, declined `experiment/rsc-pdp`. |
 | payments-api (main) | Go; GoLand history | On `main`, clean, **2 behind**. `feature/PAY-311-retry-webhooks` 1 commit ahead of its upstream. Claude Code worktree `payments-api/.claude/worktrees/pay-311-backoff-jitter` (branch `claude/PAY-311-backoff-jitter`, 1 commit + 2 uncommitted; `.claude/` in `.git/info/exclude`). `payments-api.worktrees/PAY-290-sepa-instant`: folder deleted by hand (prunable), branch merged + remote gone. `PAY-318-…` tracking, `PAY-322-rotate-adyen-creds` new without commits. |
-| infra-ansible (**master**) | Ansible + Python; VS Code history | On `OPS-91-backup-orders-schema`, 1 ahead, **only untracked files**. `OPS-94-registry-tls` merged + gone. Worktree `infra-ansible.worktrees/spike-vault-agent`: local branch untouched for about two months. |
+| infra-ansible (**master**) | Ansible + Python; VS Code history | On `OPS-91-backup-orders-schema`, 1 ahead, **only untracked files**. `OPS-94-registry-tls` merged + gone. Remote also has Sam's `OPS-99-retry-queue-alert` (PR #60, not checked out). Worktree `infra-ansible.worktrees/spike-vault-agent`: local branch untouched for about two months. |
 | mobile-app (**develop**) | Kotlin/Android (Gradle KTS); no IDE history → IntelliJ suggested | On `develop`. `MOB-198-kotlin-2.1` tracking (PR #131). Worktree `mobile-app.worktrees/release-3.14.0`: **detached HEAD** at tag `v3.14.0`. |
 | design-system (main) | TS; WebStorm history | `chore/storybook-8`: local-only commit, never pushed. |
 | data-pipeline (main) | Python; no history → PyCharm suggested | `fix/dedupe-late-events` tracks a declined PR's branch. |
@@ -180,9 +181,11 @@ Remote URLs are `git@bitbucket.org:acme/<repo>.git` / `git@github.com:sam-rivera
 
 ### Pull requests
 
-Bitbucket, 22: Sam's open ones — web-shop#87 (Alex approved, Maria pending, 1 of 2 tasks open,
+Bitbucket, 23: Sam's open ones — web-shop#87 (Alex approved, Maria pending, 1 of 2 tasks open,
 build 3/3), payments-api#216 (Priya approved, Jonas pending), payments-api#217 (draft, build
-running), mobile-app#131 (build failed 2/3). Waiting for Sam — web-shop#84 (Alex), web-shop#88
+running), mobile-app#131 (build failed 2/3), infra-ansible#60 (OPS-99: build 1/1, Jonas approved,
+3 pending, but the branch asks for 2 approvals: "5 of 6" merge checks, Bitbucket refuses the merge
+with "1 failed merge check", like check24/thv-infrastructure #192). Waiting for Sam — web-shop#84 (Alex), web-shop#88
 (bot), payments-api#212 (2 of 3 tasks open), infra-ansible#59, mobile-app#129 (draft); already
 reviewed by Sam — payments-api#214 (changes requested, build failed), design-system#42
 (approved). Plus merged and declined ones. GitHub (dotfiles): #3 draft by Sam, #4 dependabot
@@ -190,6 +193,14 @@ asking Sam to review, #2 merged. New PRs from Ultira work when the branch was pu
 checks the bare repo: "Branch not found" otherwise, "There are no changes to be pulled" for no
 commits, a duplicate is refused); they get the repo's default reviewers and a pipeline that
 finishes after 2 minutes.
+
+Merge checks are each repository's `merge_checks` (content.py), evaluated live by
+`GET …/pullrequests/{id}/mergeability/checks` like Bitbucket's: the state, permission and Git checks,
+then one `standard_merge_check` per rule — infra-ansible has #192's six (2+ approvals, up to 49
+commits behind, 1+ approval from default reviewers, no changes requested, comments resolved, tasks
+resolved), web-shop 1 approval + 1 successful build + tasks resolved, payments-api 1 approval + no
+changes requested; the others none. They are enforced: `POST …/merge` answers 400 "N failed merge
+check(s)" with `fields.merge_checks` naming them.
 
 Merging works like the real thing: Bitbucket takes `merge_strategy` (`merge_commit`, `squash`,
 `fast_forward`, `squash_fast_forward`; web-shop defaults to `squash`, the others to merge commits,
@@ -297,7 +308,8 @@ NAME` fires one now.
   was made; the timeline's own comments come at the time they're made; `sort=-created_on`; POST
   as Sam, `parent.id` for a reply in a thread), POST/DELETE `/approve` and `/request-changes` (as
   Sam, not on his own PRs, one verdict at a time), POST `/decline`, PUT `…/pullrequests/{id}`
-  (title, description, draft, reviewers) and POST `/merge` (a real merge, like the timeline's).
+  (title, description, draft, reviewers), GET `/mergeability/checks` and POST `/merge` (a real
+  merge, like the timeline's, refused while an enforced merge check fails).
   `fields=` partial responses (`a.b`, `+x`, `-y`) like the real API.
 - **GitHub**: `user`, `search/issues` (`is:`, `author:`, `review-requested:`, `reviewed-by:`,
   `user:`/`org:`/`repo:`, `-qualifier`, quoted text), `repos/{o}/{r}`, `pulls` (GET/POST),
@@ -307,11 +319,13 @@ NAME` fires one now.
   (comments on the diff, `sort` and `direction`; from a PR's `review_said`) and
   `…/comments/{id}/replies`, `issues/{n}`, `issues/{n}/comments` (oldest first, `per_page` up to
   100 and `page`, with a `Link` header; made like Bitbucket's), `commits/{sha}/check-runs`,
-  `rate_limit`, and `graphql` with the `markPullRequestReadyForReview` mutation (errors in a 200,
+  `rate_limit`, `rules/branches/{branch}` (always `[]`; PRs report `mergeable_state` `clean` or
+  `draft`), and `graphql` with the `markPullRequestReadyForReview` mutation (errors in a 200,
   like GitHub).
 - **Auth**: any Basic or Bearer credentials, except the token `wrong` (401 with each service's real
   error body). **Rate limit**: Bitbucket only, 429 with `Retry-After: 60`.
-- `/__control/state`, `/events`, `/event?name=`, `/ratelimit?on=1|0|auto`, `/jira?fail=401|403|429|503|slow|off`, `/log?n=` (no auth).
+- `/__control/state`, `/events`, `/event?name=`, `/ratelimit?on=1|0|auto`, `/jira?fail=401|403|429|503|slow|off`,
+  `/mergeability?fail=403|404|500|off`, `/log?n=` (no auth).
   Unknown paths answer 404 JSON; a crash in a handler answers 500 JSON and is logged, the server
   keeps going.
 

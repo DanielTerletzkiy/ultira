@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, Call, encode};
+use crate::merge_checks::{self, MergeChecks};
 use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, RepoRef, Review, Reviewer};
 
 const API: &str = "https://api.github.com";
@@ -76,6 +77,7 @@ impl GitHub {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+        merge_checks: MergeChecks::NotLoaded,
         })
     }
 
@@ -141,7 +143,28 @@ impl GitHub {
                 .collect();
             pr.build = Build::combine(pr.checks.iter().map(|c| c.state));
         }
+        pr.merge_checks = match pr.state {
+            PrState::Open => self.checks_from(pr, &v).unwrap_or_else(|e| MergeChecks::Unknown(merge_checks::unknown_because(&e))),
+            _ => MergeChecks::NotLoaded,
+        };
         Ok(())
+    }
+
+    /// Whether GitHub would merge it now (`mergeable_state`), and for a blocked one what the
+    /// target branch's rules ask for.
+    pub fn merge_checks(&self, pr: &PullRequest) -> Result<MergeChecks> {
+        let pull = http::get(&self.agent, &format!("{API}/repos/{}/pulls/{}", pr.repo, pr.number), &self.auth)?;
+        self.checks_from(pr, &pull)
+    }
+
+    /// [`GitHub::merge_checks`] from the PR as `pull` has it.
+    fn checks_from(&self, pr: &PullRequest, pull: &Value) -> Result<MergeChecks> {
+        let rules = match (pull["mergeable_state"].as_str(), pr.target_branch.as_deref()) {
+            // Readable with read access; classic branch protection isn't (it needs admin).
+            (Some("blocked"), Some(branch)) => http::get(&self.agent, &format!("{API}/repos/{}/rules/branches/{}", pr.repo, encode(branch)), &self.auth).unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        Ok(merge_checks::parse_github(pull, &rules, pr))
     }
 
     /// The latest conversation comments, what reviews said with their verdict and the latest
@@ -426,6 +449,7 @@ fn parse_item(v: &Value) -> Option<PullRequest> {
         open_tasks: Vec::new(),
         from_fork: false,
         closed_by: None,
+        merge_checks: MergeChecks::NotLoaded,
     })
 }
 

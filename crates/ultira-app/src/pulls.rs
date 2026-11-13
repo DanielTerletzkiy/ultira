@@ -16,7 +16,7 @@ use gpui_kit::*;
 use crate::theme::px;
 use ultira_agents::State;
 use ultira_atlassian::{load_secret, secret};
-use ultira_forge::{BitbucketCloud, BitbucketServer, BuildState, Forges, Found, GitHub, MergeStrategy, PrState, Provider, PullRequest, Query, Queue, RepoRef, Review, Standing, dev_status};
+use ultira_forge::{BitbucketCloud, BitbucketServer, BuildState, CheckKind, CheckStatus, Forges, Found, GitHub, MergeCheck, MergeChecks, MergeRefused, MergeStrategy, PrState, Provider, PullRequest, Query, Queue, RepoRef, Review, Standing, dev_status};
 use ultira_git::{Plan, Switching};
 
 use crate::confirm::Confirm;
@@ -916,8 +916,9 @@ impl Hub {
     /// Merging can't be undone: it asks first, naming the PR, its branches, the commit you saw
     /// and the strategy the provider will use. Commits on your copy of the branch that were never
     /// pushed would be left out, so then it offers to push them first.
+    /// The provider's merge checks are read again meanwhile: one that fails now stops it there.
     pub(crate) fn merge_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
-        if pr.standing() != Standing::Ready {
+        if !pr.mergeable() {
             self.toast_about(pr.repo.clone(), ToastKind::Failed, format!("#{} isn't ready to merge: {}", pr.number, standing_note(pr, &self.me_names())), None);
             cx.notify();
             return;
@@ -935,6 +936,7 @@ impl Hub {
         let mut ask = Confirm::new(about.clone(), IconName::GitMerge, theme::VIOLET, format!("Merge #{} into {into}?", pr.number), format!("{} · {}", pr.title, pr.repo), button)
             .fact("Branches", format!("{from} → {into}"))
             .fact("Strategy", "looking it up…")
+            .fact("Merge checks", "reading them…")
             .fact("Commit", format!("{head}, the one you saw: if more were pushed since, nothing is merged"));
         ask = match &unpushed {
             Some((path, branch, n)) => {
@@ -950,11 +952,38 @@ impl Hub {
         };
         self.ask(ask, cx);
         let (forges, target, pr) = (self.forges.clone(), pr.clone(), pr.clone());
-        self.background(cx, move || forges.merge_strategy(&target).map_err(|e| format!("{e:#}")), move |this, result, cx| {
+        let read = move || (forges.merge_strategy(&target).map_err(|e| format!("{e:#}")), forges.merge_checks(&target).map_err(|e| format!("{e:#}")));
+        self.background(cx, read, move |this, (strategy, checks), cx| {
+            let id = pr.identity();
+            // What the provider says now goes on the row too, whatever is answered here.
+            if let Ok(checks) = &checks {
+                this.edit_pr(&id, |p| p.merge_checks = checks.clone());
+                this.refresh_pr(&id, cx);
+            }
+            let provider = pr.provider.label();
             let Some(ask) = this.asking(&about) else { return };
-            match result {
-                Ok(strategy) => {
-                    ask.set_fact("Strategy", strategy.label.clone());
+            let stopping = checks.as_ref().ok().and_then(|c| c.summary(false));
+            match &checks {
+                Ok(checks @ MergeChecks::Known(_)) => {
+                    let (passed, total) = checks.tally();
+                    let advice = checks.stopping(true).len();
+                    ask.set_fact("Merge checks", match (stopping.is_some(), advice, total) {
+                        (true, ..) => format!("{passed} of {total} pass"),
+                        (false, 0, 0) => "none blocks it".to_string(),
+                        (false, 0, _) => format!("all {total} pass"),
+                        (false, n, _) => format!("{passed} of {total} pass; {provider} doesn't enforce the {}", if n == 1 { "other" } else { "others" }),
+                    });
+                }
+                Ok(MergeChecks::Unknown(why)) => ask.set_fact("Merge checks", format!("unknown: {why}. {provider} may refuse the merge")),
+                Ok(MergeChecks::NotLoaded) => ask.set_fact("Merge checks", format!("not read: {provider} may refuse the merge")),
+                Err(err) => ask.set_fact("Merge checks", format!("unknown: {err}. {provider} may refuse the merge")),
+            }
+            if let Ok(strategy) = &strategy {
+                ask.set_fact("Strategy", strategy.label.clone());
+            }
+            match (strategy, stopping) {
+                (_, Some(why)) => ask.block(format!("{provider}'s merge checks block it now: {}", lower_first(&why))),
+                (Ok(strategy), None) => {
                     let merge = move |this: &mut Hub, cx: &mut Context<Hub>| this.merge_now(pr, strategy, cx);
                     if unpushed.is_some() {
                         ask.set_alternative("Merge without them", merge);
@@ -962,7 +991,7 @@ impl Hub {
                         ask.set_run(merge);
                     }
                 }
-                Err(err) => {
+                (Err(err), None) => {
                     ask.set_fact("Strategy", format!("unknown, so Ultira won't merge it: {err}"));
                     ask.block("Without the strategy there is nothing to confirm: close this and merge again to retry");
                 }
@@ -990,7 +1019,14 @@ impl Hub {
         let busy = format!("Merging {label}…");
         self.set_message(busy.clone());
         let merged = pr.clone();
-        self.background(cx, move || forges.merge(&pr, &strategy).map_err(|e| write_hint(&e, pr.provider)), move |this, result, cx| {
+        let merge = move || {
+            forges.merge(&pr, &strategy).map_err(|e| {
+                // A refusal names the check that fails and brings the checks as they are now.
+                let checks = e.downcast_ref::<MergeRefused>().map(|refused| refused.checks.clone()).filter(|c| c.known().is_some());
+                (write_hint(&e, pr.provider), checks)
+            })
+        };
+        self.background(cx, merge, move |this, result, cx| {
             this.settle_message(&busy);
             match result {
                 Ok(()) => {
@@ -998,7 +1034,15 @@ impl Hub {
                     let wrap_up = this.merged_here(merged, cx);
                     this.toast_about(repo, ToastKind::Done, done, wrap_up);
                 }
-                Err(err) => this.toast_about(repo, ToastKind::Failed, format!("Couldn't merge {label}: {err}"), None),
+                Err((err, checks)) => {
+                    if let Some(checks) = checks {
+                        this.edit_pr(&id, |p| p.merge_checks = checks.clone());
+                        this.refresh_pr(&id, cx);
+                    }
+                    let (url, provider) = (merged.url.clone(), merged.provider.label());
+                    let open = ToastAction::new(format!("Open in {provider}"), move |_, cx| crate::sandbox::open_url(cx, &url));
+                    this.toast_about(repo, ToastKind::Failed, format!("Couldn't merge {label}: {err}"), Some(open));
+                }
             }
             this.load_pr_overview(cx);
             this.load_prs(cx);
@@ -1080,13 +1124,13 @@ impl Hub {
             ))
             .child(stat(
                 "stat-ready",
-                ui::stat_card(IconName::CircleCheck, "Ready to merge", mine_stat(ready), caption("of yours: approved, nothing blocks".into())),
+                ui::stat_card(IconName::CircleCheck, "Ready to merge", mine_stat(ready), caption("of yours: approved, every merge check passes".into())),
                 "Show your pull requests that are ready to merge",
                 (PrTab::Mine, PrFilter::Ready),
             ))
             .child(stat(
                 "stat-blocked",
-                ui::stat_card(IconName::CircleX, "Blocked", mine_stat(blocked), caption("of yours: changes, builds or tasks".into())),
+                ui::stat_card(IconName::CircleX, "Blocked", mine_stat(blocked), caption("of yours: changes, builds, tasks or merge checks".into())),
                 "Show your blocked pull requests",
                 (PrTab::Mine, PrFilter::Blocked),
             ));
@@ -1317,7 +1361,13 @@ impl Hub {
         // Why it is where it is: what blocks your own, or that a review request is your turn.
         let note = match review {
             Some(queue) => review_note(pr, queue).map(|note| (note, theme::accent())),
-            None => (pr.standing() == Standing::Blocked).then(|| (standing_note(pr, &me), RED)),
+            None => match pr.standing() {
+                Standing::Blocked => Some((standing_note(pr, &me), RED)),
+                // What its merge checks still ask for, or that they couldn't be read.
+                Standing::WaitingForReview if approvals_needed(pr).is_some() => Some((standing_note(pr, &me), theme::AMBER)),
+                Standing::ChecksUnknown => Some((standing_note(pr, &me), theme::AMBER)),
+                _ => None,
+            },
         };
         let checks: Vec<AnyElement> = if pr.checks.is_empty() {
             let text = match pr.build {
@@ -1448,6 +1498,7 @@ impl Hub {
             }))
             .child(section("Builds".into()))
             .children(checks)
+            .children(merge_checks_section(pr))
             .when_some(pr.tasks.filter(|t| t.total > 0), |el, tasks| {
                 el.child(section(format!("Tasks · {} of {} open", tasks.open, tasks.total))).children(pr.open_tasks.iter().map(|task| {
                     h_flex()
@@ -1477,7 +1528,7 @@ impl Hub {
         let approve = self.can_approve(&pr).map_err(str::to_string);
         let taken_back = self.can_unapprove(&pr).ok();
         let changes = self.can_request_changes(&pr).map_err(str::to_string);
-        let merge = if pr.standing() == Standing::Ready { Ok(()) } else { Err(standing_note(&pr, &self.me_names()).to_lowercase()) };
+        let merge = if pr.mergeable() { Ok(()) } else { Err(standing_note(&pr, &self.me_names()).to_lowercase()) };
         let ready = self.can_mark_ready(&pr).map_err(str::to_string);
         let decline = if pr.state.is_open() { Ok(()) } else { Err("it isn't open".to_string()) };
         let build = pr.build_link().map(|_| ()).ok_or_else(|| "no build link".to_string());
@@ -1791,6 +1842,7 @@ fn review_note(pr: &PullRequest, queue: Queue) -> Option<String> {
 fn standing_pill(standing: Standing) -> (&'static str, u32) {
     match standing {
         Standing::Ready => ("Ready to merge", GREEN),
+        Standing::ChecksUnknown => ("Approved · checks unknown", theme::AMBER),
         Standing::Blocked => ("Blocked", RED),
         Standing::WaitingForBuild => ("Waiting for build", theme::AMBER),
         Standing::WaitingForReview => ("Waiting for review", theme::BLUE),
@@ -1818,24 +1870,67 @@ fn blockers(pr: &PullRequest, me: &[String]) -> Vec<String> {
     if let Some(t) = pr.tasks.filter(|t| t.open > 0) {
         out.push(format!("{} open", ui::count(t.open as usize, "task")));
     }
+    out.extend(check_blockers(pr).into_iter().filter(|c| c.kind != CheckKind::Approvals).map(|c| lower_first(&check_need(c))));
     out
+}
+
+/// The provider's merge checks that keep the PR from being ready, beyond what Ultira names
+/// itself (changes requested, a failed build, open tasks) and what only waits for a build.
+pub(crate) fn check_blockers(pr: &PullRequest) -> Vec<&MergeCheck> {
+    let failed = pr.build.is_some_and(|b| b.state == BuildState::Failed);
+    let running = pr.build.is_some_and(|b| b.state == BuildState::Running);
+    let tasks_open = pr.tasks.is_some_and(|t| t.open > 0);
+    let changes = !pr.changes_requested_by().is_empty();
+    pr.merge_checks
+        .stopping(true)
+        .into_iter()
+        .filter(|c| c.status != CheckStatus::Pending)
+        .filter(|c| match c.kind {
+            CheckKind::Tasks => !tasks_open,
+            CheckKind::ChangesRequested => !changes,
+            CheckKind::Builds => !failed && !running,
+            _ => true,
+        })
+        .collect()
+}
+
+/// What a check needs, saying so when the provider would merge anyway.
+fn check_need(check: &MergeCheck) -> String {
+    if check.blocking || check.status != CheckStatus::Failed {
+        check.need().to_string()
+    } else {
+        format!("{} (not enforced)", check.need())
+    }
+}
+
+/// The approvals a merge check still asks for: "Needs 2 approvals (has 1)".
+fn approvals_needed(pr: &PullRequest) -> Option<String> {
+    check_blockers(pr).into_iter().find(|c| c.kind == CheckKind::Approvals).map(check_need)
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// Where the PR stands, in one line: "Blocked: changes requested by Maria · 1 task open".
 pub(crate) fn standing_note(pr: &PullRequest, me: &[String]) -> String {
     match pr.standing() {
         Standing::Blocked => format!("Blocked: {}", blockers(pr, me).join(" · ")),
+        Standing::WaitingForReview => approvals_needed(pr).unwrap_or_else(|| "Waiting for review".into()),
         Standing::WaitingForBuild => "Approved, waiting for the build".into(),
+        Standing::ChecksUnknown => format!("Approved · {}'s merge checks unknown", pr.provider.label()),
         standing => standing_pill(standing).0.into(),
     }
 }
 
 /// "1 ready · 2 blocked · 1 waiting": open PRs by where they stand.
 pub(crate) fn standing_summary<'a>(prs: impl Iterator<Item = &'a PullRequest>) -> String {
-    let (mut ready, mut blocked, mut waiting, mut drafts) = (0, 0, 0, 0);
+    let (mut ready, mut unknown, mut blocked, mut waiting, mut drafts) = (0, 0, 0, 0, 0);
     for pr in prs {
         match pr.standing() {
             Standing::Ready => ready += 1,
+            Standing::ChecksUnknown => unknown += 1,
             Standing::Blocked => blocked += 1,
             Standing::WaitingForBuild | Standing::WaitingForReview => waiting += 1,
             Standing::Draft => drafts += 1,
@@ -1843,12 +1938,64 @@ pub(crate) fn standing_summary<'a>(prs: impl Iterator<Item = &'a PullRequest>) -
         }
     }
     let draft = if drafts == 1 { "draft" } else { "drafts" };
-    let parts: Vec<String> = [(ready, "ready"), (blocked, "blocked"), (waiting, "waiting"), (drafts, draft)]
+    let parts: Vec<String> = [(ready, "ready"), (unknown, "approved, checks unknown"), (blocked, "blocked"), (waiting, "waiting"), (drafts, draft)]
         .into_iter()
         .filter(|(n, _)| *n > 0)
         .map(|(n, what)| format!("{n} {what}"))
         .collect();
     if parts.is_empty() { "none open".into() } else { parts.join(" · ") }
+}
+
+/// The preview's "Merge checks" section, like the provider's own list: each check with a pass
+/// or fail icon and, while it fails, what it needs. Open PRs only.
+fn merge_checks_section(pr: &PullRequest) -> Vec<AnyElement> {
+    if pr.state != PrState::Open {
+        return Vec::new();
+    }
+    let provider = pr.provider.label();
+    let line = |text: String, hex: u32| div().px_5().py_1().text_size(px(13.)).text_color(c(hex)).child(text).into_any_element();
+    let listed = pr.merge_checks.listed();
+    let (passed, total) = pr.merge_checks.tally();
+    let title = if total > 0 { format!("Merge checks · {passed} of {total} passed") } else { "Merge checks".to_string() };
+    let mut out = vec![div().px_5().pt_4().pb_1().child(ui::th(&title)).into_any_element()];
+    match &pr.merge_checks {
+        MergeChecks::NotLoaded => out.push(div().px_5().py_1().child(ui::faint(if pr.details { "Not read for this pull request" } else { "Not loaded yet" })).into_any_element()),
+        MergeChecks::Unknown(why) => out.push(line(format!("Couldn't read {provider}'s merge checks: {why}. Merging may still be refused."), theme::AMBER)),
+        MergeChecks::Known(_) if listed.is_empty() => out.push(div().px_5().py_1().child(ui::faint(format!("None of {provider}'s merge checks blocks it"))).into_any_element()),
+        MergeChecks::Known(_) => out.extend(listed.into_iter().enumerate().map(|(i, check)| {
+            let (icon, hex) = merge_check_icon(check);
+            let need = (check.status != CheckStatus::Passed).then(|| check_need(check));
+            h_flex()
+                .id(("preview-merge-check", i))
+                .px_5()
+                .py_1()
+                .gap_2()
+                .items_start()
+                .text_size(px(14.))
+                .child(Icon::new(icon).small().mt(px(2.)).text_color(c(hex)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(check.name.clone())
+                        .when_some(need.filter(|need| *need != check.name), |el, need| el.child(div().text_size(px(13.)).text_color(c(hex)).child(need))),
+                )
+                .into_any_element()
+        })),
+    }
+    out
+}
+
+/// A merge check's icon: passed, failing (red where it blocks, amber where it's advice),
+/// still running or not evaluated.
+fn merge_check_icon(check: &MergeCheck) -> (IconName, u32) {
+    match check.status {
+        CheckStatus::Passed => (IconName::CircleCheck, GREEN),
+        CheckStatus::Failed if check.blocking => (IconName::CircleAlert, RED),
+        CheckStatus::Failed => (IconName::CircleAlert, theme::AMBER),
+        CheckStatus::Pending => (IconName::LoaderCircle, theme::AMBER),
+        CheckStatus::Unknown => (IconName::CircleDot, TEXT_FAINT),
+    }
 }
 
 fn verdict_label(review: Review) -> (&'static str, u32) {
@@ -1951,6 +2098,12 @@ fn facts(pr: &PullRequest, me: &[String], review: Option<Queue>) -> Vec<Fact> {
     if let Some(note) = &reviewable {
         facts.push(fact(0, IconName::Eye, theme::accent(), note.clone(), String::new()));
     }
+    // More approvals than it has, as the provider's merge checks ask: why it still waits.
+    if let Some(need) = approvals_needed(pr).filter(|_| review.is_none() && pr.standing() == Standing::WaitingForReview) {
+        facts.push(fact(0, IconName::CircleAlert, theme::AMBER, need, String::new()));
+    }
+    // A review request's merge checks are its author's: an unreviewed PR always lacks approvals.
+    facts.extend(merge_checks_fact(pr).filter(|_| review.is_none()).map(|(rank, icon, hex, full, short)| fact(rank, icon, hex, full, short)));
     if !approvers.is_empty() {
         let n = approvers.len().to_string();
         facts.push(fact(6, IconName::CircleCheck, GREEN, verdict(approvers, me, "Approved by", "You approved"), n));
@@ -1982,6 +2135,31 @@ fn facts(pr: &PullRequest, me: &[String], review: Option<Queue>) -> Vec<Fact> {
     facts.into_iter().map(|(_, f)| f).collect()
 }
 
+/// The provider's merge checks in a few characters: "5 of 6 merge checks pass" ("5/6"), with
+/// the color of the worst one. Open PRs only, and only once read.
+fn merge_checks_fact(pr: &PullRequest) -> Option<(u8, IconName, u32, String, String)> {
+    if pr.state != PrState::Open {
+        return None;
+    }
+    match &pr.merge_checks {
+        MergeChecks::Known(_) => {
+            let (passed, listed) = pr.merge_checks.tally();
+            let stopping = pr.merge_checks.stopping(true);
+            let hex = if stopping.iter().any(|c| c.blocking && c.status == CheckStatus::Failed) {
+                RED
+            } else if stopping.is_empty() && passed == listed {
+                GREEN
+            } else {
+                theme::AMBER
+            };
+            let short = format!("{passed}/{listed}");
+            (listed > 0).then(|| (if passed == listed { 8 } else { 5 }, IconName::ShieldCheck, hex, format!("{passed} of {listed} merge checks pass"), short))
+        }
+        MergeChecks::Unknown(_) => Some((5, IconName::ShieldCheck, theme::AMBER, "Merge checks unknown".into(), "?".into())),
+        MergeChecks::NotLoaded => None,
+    }
+}
+
 /// A PR's facts as one line (`review`: as [`facts`] takes it). `compact` (narrow cards) spells
 /// out only the most pressing one and keeps the rest to icon counts with the words in a tooltip,
 /// so nothing that matters is cut off.
@@ -2003,7 +2181,7 @@ pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], review: Option<Queue>, c
 #[cfg(test)]
 mod tests {
     use super::{PrFilter, PrFilters, PrTab, badge, checkout_facts, facts, needing_words, nothing_needs_you, opens_in_place, pr_matches_text, review_note, review_split, standing_summary, with_needs_you};
-    use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Queue, Review, Reviewer, Standing, Tasks};
+    use ultira_forge::{Build, BuildState, CheckKind, CheckStatus, MergeCheck, MergeChecks, PrState, Provider, PullRequest, Queue, Review, Reviewer, Standing, Tasks};
 
     fn pr() -> PullRequest {
         PullRequest {
@@ -2031,6 +2209,7 @@ mod tests {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+            merge_checks: Default::default(),
         }
     }
 
@@ -2070,7 +2249,48 @@ mod tests {
         assert_eq!(texts(&pr)[..2], ["1 review pending", "You approved"], "nothing blocks: no headline");
         let mut draft = pr.clone();
         draft.state = PrState::Draft;
+        assert_eq!(standing_summary([&pr, &draft].into_iter()), "1 approved, checks unknown · 1 draft", "never “ready” unread");
+        pr.merge_checks = MergeChecks::Known(Vec::new());
         assert_eq!(standing_summary([&pr, &pr, &draft].into_iter()), "2 ready · 1 draft");
+    }
+
+    /// check24/thv-infrastructure #192: one build passed, one approval, Bitbucket's branch
+    /// asks for two. The row said "Ready to merge"; Merge failed with "HTTP 400".
+    #[test]
+    fn a_pr_short_of_approvals_says_how_many_it_needs() {
+        let mut pr = pr();
+        pr.reviewers = ["Jonas Weber", "Priya N", "Alex Kim", "Maria Lopez", "Chen Wei"].iter().map(|n| Reviewer { name: (*n).into(), review: Review::Pending, avatar: None, commit: None }).collect();
+        pr.reviewers[0].review = Review::Approved;
+        pr.author = "Sam Rivera".into();
+        (pr.tasks, pr.comments) = (None, None);
+        pr.build = Some(Build { state: BuildState::Passed, passed: 1, total: 1 });
+        let check = |kind, name: &str, status, need: &str| MergeCheck { kind, name: name.into(), status, blocking: status == CheckStatus::Failed, problem: (status != CheckStatus::Passed).then(|| need.into()), precondition: false };
+        pr.merge_checks = MergeChecks::Known(vec![
+            check(CheckKind::Approvals, "2+ approvals", CheckStatus::Failed, "Needs 2 approvals (has 1)"),
+            check(CheckKind::CommitsBehind, "Up to 49 commits behind the destination branch", CheckStatus::Passed, ""),
+            check(CheckKind::Approvals, "1+ approval from default reviewers", CheckStatus::Passed, ""),
+            check(CheckKind::ChangesRequested, "No changes requested", CheckStatus::Passed, ""),
+            check(CheckKind::Comments, "All comments resolved", CheckStatus::Passed, ""),
+            check(CheckKind::Tasks, "All tasks resolved", CheckStatus::Passed, ""),
+        ]);
+        assert_eq!(badge(&pr, None).0, "Waiting for review", "not “Ready to merge”");
+        assert!(!pr.mergeable() && !PrFilter::Ready.matches(&pr, None));
+        assert_eq!(texts(&pr), ["Needs 2 approvals (has 1)", "4 reviews pending", "5 of 6 merge checks pass", "Approved by Jonas W.", "Build passed 1/1"]);
+        assert_eq!(super::standing_note(&pr, &[]), "Needs 2 approvals (has 1)");
+
+        // Something other than approvals blocks: named after "Blocked".
+        pr.reviewers[1].review = Review::Approved;
+        let MergeChecks::Known(checks) = &mut pr.merge_checks else { unreachable!() };
+        checks[0].status = CheckStatus::Passed;
+        checks[1] = check(CheckKind::CommitsBehind, "Up to 49 commits behind the destination branch", CheckStatus::Failed, "52 commits behind the destination branch (up to 49)");
+        assert_eq!(texts(&pr)[0], "Blocked: 52 commits behind the destination branch (up to 49)");
+        assert_eq!(badge(&pr, None).0, "Blocked");
+
+        // Unread: approved, never "Ready to merge".
+        pr.merge_checks = MergeChecks::Unknown("this token may not read them (403)".into());
+        assert_eq!(badge(&pr, None).0, "Approved · checks unknown");
+        assert!(pr.mergeable(), "Merge may try: Bitbucket decides and says why");
+        assert!(texts(&pr).contains(&"Merge checks unknown".to_string()));
     }
 
     #[test]

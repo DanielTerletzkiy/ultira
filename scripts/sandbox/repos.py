@@ -1737,6 +1737,20 @@ Restore test with the auditors on Friday: staging-db-1, last good dump.
 """
 
 
+RETRY_QUEUE_ALERT = """groups:
+  - name: payments
+    rules:
+      - alert: WebhookRetryQueueDeep
+        expr: webhook_retry_queue_depth > 500
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: Webhook retries are piling up ({{ $value }} queued)
+          runbook: https://wiki.acme.dev/ops/runbooks/webhook-retries
+"""
+
+
 def build_infra_ansible(r, t):
     T = r.team
     T.commit("jonas", t(200, "11:00"), "Initial import from ops-scripts", files=ANSIBLE_FILES)
@@ -1769,6 +1783,11 @@ def build_infra_ansible(r, t):
     T.branch("OPS-91-backup-orders-schema")
     T.commit("sam", t(2, "14:50"), "OPS-91 Log the schemas the backup skips", files={"roles/backup/templates/pg_backup.sh.j2": PG_BACKUP_V2})
     T.push("OPS-91-backup-orders-schema")
+    T.switch("master")
+
+    T.branch("OPS-99-retry-queue-alert")
+    T.commit("sam", t(1, "11:05"), "OPS-99 Alert on webhook retry queue depth", files={"roles/monitoring/files/alerts/payments.yml": RETRY_QUEUE_ALERT})
+    T.push("OPS-99-retry-queue-alert")
     T.switch("master")
 
     L = r.clone()

@@ -137,7 +137,12 @@ fn read(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
             .and_then(|v| match (v["message"].as_str(), v["errors"][0]["message"].as_str().or(v["errors"][0].as_str())) {
                 // GitHub: "Validation Failed", and what failed (an object or, for reviews, a sentence).
                 (Some(summary), Some(what)) => Some(format!("{summary}: {what}")),
-                _ => v["error"]["message"].as_str().or(v["message"].as_str()).or(v["errors"][0]["message"].as_str()).map(str::to_string),
+                _ => v["error"]["message"].as_str().or(v["message"].as_str()).or(v["errors"][0]["message"].as_str()).map(|message| {
+                    // Bitbucket Cloud names what failed in `fields`: "1 failed merge check" says
+                    // which with `{"merge_checks": ["2+ approvals"]}`.
+                    let fields: Vec<&str> = v["error"]["fields"].as_object().into_iter().flatten().flat_map(|(_, f)| f.as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
+                    if fields.is_empty() { message.to_string() } else { format!("{message}: {}", fields.join("; ")) }
+                }),
             })
             .unwrap_or_else(|| text.chars().take(160).collect());
         match code {

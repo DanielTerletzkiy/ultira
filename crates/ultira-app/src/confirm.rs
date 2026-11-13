@@ -94,9 +94,12 @@ impl Confirm {
         self.run = Some(Box::new(run));
     }
 
-    /// There will be nothing to confirm: the button says why instead of "Still looking it up".
+    /// There will be nothing to confirm: the warning line and the button say why instead of
+    /// "Still looking it up".
     pub(crate) fn block(&mut self, why: impl Into<SharedString>) {
-        self.blocked = Some(why.into());
+        let why = why.into();
+        self.warning = Some(why.clone());
+        self.blocked = Some(why);
     }
 
     pub(crate) fn alternative(mut self, label: impl Into<SharedString>, run: impl FnOnce(&mut Hub, &mut Context<Hub>) + 'static) -> Self {

@@ -708,6 +708,7 @@ mod tests {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+            merge_checks: Default::default(),
         };
         let mut approved = base.clone();
         approved.reviewers[0].review = Review::Approved;
@@ -772,6 +773,7 @@ mod tests {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+            merge_checks: Default::default(),
         };
         let me = ["Sam Rivera".to_string()];
         let listed = Snapshot::new(t(9), &[], &[pull(PrState::Open)], &[], &[], &me);
@@ -819,6 +821,7 @@ mod tests {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+            merge_checks: Default::default(),
         };
         let mut reviewed = Reviewed::default();
         reviewed.observe([&pr].into_iter(), &me, t(0));
