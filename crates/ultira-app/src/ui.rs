@@ -90,6 +90,13 @@ fn truncated_line(text: SharedString, line: StyledText) -> Stateful<Div> {
     tooltip::attach(div().id(ElementId::Name(text)).min_w_0().truncate().child(line), move || (shown.text() != *full).then(|| Tip::new(full.clone())))
 }
 
+/// Parts of one line (`height` high: the text's line height) that show whole or not at all: those that don't fit wrap
+/// onto a second line, which is cut off, so the line never ends mid-word. Give the first part
+/// `min_w_0` and a truncating text to end it in "…" when even it doesn't fit.
+pub fn whole_parts(id: impl Into<ElementId>, parts: impl IntoIterator<Item = AnyElement>, height: f32) -> Stateful<Div> {
+    h_flex().id(id).min_w_0().flex_wrap().h(px(height)).gap_y(px(height)).overflow_hidden().children(parts)
+}
+
 /// KPI card: small icon + label, big number, caption underneath, optional trailing visual.
 /// It never gets narrower than its label: a row of them should `flex_wrap`, so in a narrow window
 /// (or at a high zoom) four become two rows of two.

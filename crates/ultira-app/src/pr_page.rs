@@ -80,6 +80,12 @@ pub(crate) struct PrPage {
     shown_anyway: HashSet<String>,
     activity: Load<Arc<Activity>>,
     description_open: bool,
+    /// The merge checks listed one by one, not just their one-line summary.
+    checks_open: bool,
+    /// ⌘R reads the merge checks again.
+    checks_loading: bool,
+    /// The header above the tabs, which scrolls when the page is short (a high zoom).
+    head_scroll: ScrollHandle,
     list: ListState,
     rows: Rc<Vec<Row>>,
     /// The zoom the list's rows were measured at.
@@ -253,6 +259,8 @@ impl Hub {
             return;
         };
         self.activity.mark_read(|e| e.tag.ends_with(&pr.url));
+        // Its ticket chips: looked up if no list has them, and where they can go for their menus.
+        self.want_pr_tickets(&pr, cx);
         self.pr_page.generations += 1;
         self.pr_page.open = Some(PrPage {
             id: id.to_string(),
@@ -263,6 +271,9 @@ impl Hub {
             shown_anyway: HashSet::new(),
             activity: Load::Loading,
             description_open: false,
+            checks_open: false,
+            checks_loading: false,
+            head_scroll: ScrollHandle::new(),
             list: ListState::new(0, ListAlignment::Top, gpui_kit::px(600.)),
             rows: Rc::new(Vec::new()),
             zoom: theme::zoom_percent(),
@@ -281,7 +292,7 @@ impl Hub {
         }
     }
 
-    /// ⌘R on the page: its files, diffs and timeline again.
+    /// ⌘R on the page: its files, diffs, timeline and merge checks again.
     pub(crate) fn refresh_pr_page(&mut self, cx: &mut Context<Self>) {
         let Some(page) = self.pr_page.open.as_mut() else { return };
         self.pr_page.generations += 1;
@@ -292,7 +303,26 @@ impl Hub {
         let id = page.id.clone();
         self.load_page_files(cx);
         self.load_page_activity(cx);
+        self.load_page_merge_checks(cx);
         self.refresh_pr(&id, cx);
+    }
+
+    /// The provider's merge checks of the page's PR, read again (open PRs: the page shows them
+    /// only for those). They go on the lists' copies too, as after a merge's own read.
+    fn load_page_merge_checks(&mut self, cx: &mut Context<Self>) {
+        let Some(pr) = self.page_pr().filter(|pr| pr.state == PrState::Open) else { return };
+        let Some(page) = self.pr_page.open.as_mut() else { return };
+        page.checks_loading = true;
+        let (forges, generation) = (self.forges.clone(), page.generation);
+        self.background(cx, move || forges.merge_checks(&pr), move |this, result, _| {
+            let Some(page) = this.pr_page.open.as_mut().filter(|p| p.generation == generation) else { return };
+            page.checks_loading = false;
+            // Not connected (any more): what was read before stays.
+            let Ok(checks) = result else { return };
+            page.pr.merge_checks = checks.clone();
+            let id = page.id.clone();
+            this.edit_pr(&id, |p| p.merge_checks = checks.clone());
+        });
     }
 
     /// Something was done to the PR from Ultira (a comment, a verdict, a merge): its timeline is
@@ -521,7 +551,7 @@ impl Hub {
                     .pl_4()
                     .flex_1()
                     .min_w_0()
-                    .child(ui::refresh_button("pr-page-refresh", matches!(page.files, Load::Loading) || matches!(page.activity, Load::Loading)).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.refresh_pr_page(cx)))),
+                    .child(ui::refresh_button("pr-page-refresh", matches!(page.files, Load::Loading) || matches!(page.activity, Load::Loading) || page.checks_loading).tooltip_key("Refresh", "⌘R").on_click(cx.listener(|this, _, _, cx| this.refresh_pr_page(cx)))),
             );
 
         // Who, where it stands, who reviews and how the build went.
@@ -597,8 +627,7 @@ impl Hub {
 
         let description = self.render_page_description(page, cx);
         let tickets = self.render_pr_tickets("page", &pr, cx).map(|row| div().flex_shrink_0().px_8().pt_3().child(row));
-        // The provider's merge checks, as in the side panel (indented to the page's margin).
-        let checks = Some(crate::pulls::merge_checks_section(&pr)).filter(|rows| !rows.is_empty()).map(|rows| v_flex().flex_shrink_0().pl_3().pt_1().children(rows));
+        let checks = self.render_page_checks(page, &pr, cx);
 
         let (files_count, events_count) = (page.files.ready().map(Vec::len), page.activity.ready().map(|a| a.events.len()));
         let tab = page.tab;
@@ -628,15 +657,81 @@ impl Hub {
             PageTab::Changes => self.render_changes(page, &pr, cx),
             PageTab::Timeline => self.render_timeline(page, &pr, cx),
         };
+        // At a high zoom the facts, buttons and description would leave the diff no room: they
+        // get at most part of the page, and scroll there, fading out above a "More" that says so.
+        let scroll = page.head_scroll.clone();
+        let (offset, max) = (scroll.offset().y, scroll.max_offset().y);
+        let more_below = max > gpui_kit::px(1.) && -offset < max - gpui_kit::px(1.);
+        let head = div()
+            .relative()
+            .flex_shrink_0()
+            .max_h(relative(if narrow { 0.22 } else { 0.4 }))
+            .flex()
+            .flex_col()
+            .child(v_flex().id("pr-page-head").min_h_0().track_scroll(&page.head_scroll).overflow_y_scroll().pb_1().child(facts).children(tickets).child(actions).children(checks).children(description))
+            .when(more_below, |el| {
+                el.child(div().absolute().left_0().right_0().bottom_0().h(px(28.)).bg(linear_gradient(180., linear_color_stop(tint(theme::MAIN, 0.), 0.), linear_color_stop(c(theme::MAIN), 1.)))).child(
+                    h_flex()
+                        .id("pr-page-head-more")
+                        .absolute()
+                        .right(px(32.))
+                        .bottom_0()
+                        .h(px(22.))
+                        .px_2()
+                        .gap_1()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(BORDER))
+                        .bg(c(theme::CARD))
+                        .text_size(px(12.))
+                        .text_color(c(TEXT_MUTED))
+                        .cursor_pointer()
+                        .hover(|el| el.text_color(c(TEXT)))
+                        .tooltip_text("The header scrolls: more of it below")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            scroll.scroll_to_bottom();
+                            cx.notify();
+                        }))
+                        .child(Icon::new(IconName::ChevronDown).xsmall())
+                        .child("More"),
+                )
+            });
         v_flex()
             .size_full()
             .child(title)
-            // At a high zoom the facts, buttons and description would leave the diff no room:
-            // they get at most part of the page, and scroll there.
-            .child(v_flex().id("pr-page-head").flex_shrink_0().max_h(relative(if narrow { 0.22 } else { 0.4 })).overflow_y_scroll().child(facts).children(tickets).child(actions).children(checks).children(description))
+            .child(head)
             .child(tabs)
             .child(h_flex().flex_1().min_h_0().items_stretch().px_8().map(|el| if narrow { el.pb_2() } else { el.pb_6() }).gap_5().child(body).children(composer.map(|c| v_flex().flex_shrink_0().child(c))))
             .into_any_element()
+    }
+
+    /// The provider's merge checks under the buttons: one line (the tally and the first that
+    /// doesn't pass, named), which unfolds to the list the side panel shows. `None` unless open.
+    fn render_page_checks(&self, page: &PrPage, pr: &PullRequest, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (icon, hex, line) = crate::pulls::merge_checks_line(pr)?;
+        let rows: Vec<AnyElement> = crate::pulls::merge_checks_section(pr).into_iter().skip(1).collect();
+        let listed = !pr.merge_checks.listed().is_empty();
+        let open = page.checks_open && listed;
+        let summary = h_flex()
+            .id("pr-page-checks-toggle")
+            .gap_2()
+            .text_size(px(14.))
+            .text_color(c(hex))
+            .when(listed, |el| {
+                el.cursor_pointer().hover(|el| el.bg(c(theme::HOVER))).tooltip_text(if open { "Fold the merge checks" } else { "Show every merge check" }).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(page) = this.pr_page.open.as_mut() {
+                        page.checks_open = !page.checks_open;
+                        cx.notify();
+                    }
+                }))
+            })
+            .rounded(px(6.))
+            .px_2()
+            .py_1()
+            .when(listed, |el| el.child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall().text_color(c(TEXT_MUTED))))
+            .child(Icon::new(icon).small())
+            .child(ui::truncated(line).flex_1());
+        Some(v_flex().flex_shrink_0().px_6().pt_2().child(summary).when(open, |el| el.child(v_flex().pl_1().children(rows))).into_any_element())
     }
 
     /// Lines added and removed in file `f`: the list's counts, else its diff's.

@@ -444,7 +444,7 @@ impl Hub {
         } else if self.pr_preview.is_some() && self.view == View::PullRequests {
             self.pr_preview = None;
         } else if self.ticket_open && self.view == View::Tickets {
-            self.ticket_open = false;
+            self.leave_ticket(cx);
         } else if self.project_open && self.view == View::Projects {
             self.project_open = false;
         } else if let Some(input) = self.list_search().filter(|i| !i.read(cx).value().is_empty()).cloned() {

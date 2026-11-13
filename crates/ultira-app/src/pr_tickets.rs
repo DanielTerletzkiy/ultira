@@ -8,7 +8,9 @@
 //! only when its project is one of the Jira site's (see `Hub::jira_project_keys`), so `UTF-8` or
 //! `SHA-256` stay text: the same rule that links keys in Jira text (`doc_links`).
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -30,6 +32,8 @@ const DESCRIPTION_CHARS: usize = 700;
 /// Chips on a PR row before "+2"; one beside the side panel, where the title needs the room.
 const ROW_CHIPS: usize = 2;
 const NARROW_ROW_CHIPS: usize = 1;
+/// Requests for where tickets can go at once: a PR list can name dozens of tickets.
+const MOVES_AT_ONCE: usize = 4;
 
 /// Ticket keys `pr` names, in the order that says most: its branch, title, description, then
 /// the ones its provider links. `projects`: the Jira site's project keys; while unknown (empty),
@@ -56,13 +60,27 @@ enum Lookup {
     Failed(String),
 }
 
+/// Where a ticket can be moved, as far as Jira said.
+#[derive(Debug, Clone, PartialEq)]
+enum Moves {
+    /// Wanted: waits for a free request, or for Jira to stop resting.
+    Queued,
+    /// Asked (the request's number: an answer to an older one is dropped).
+    Loading(u64),
+    Ready(Vec<Transition>),
+    /// Jira didn't answer: why, in a few words. Asked again only on Retry or after a move.
+    Failed(String),
+}
+
 /// Tickets that PRs name, looked up apart from the ticket lists, and their workflow moves.
 #[derive(Default)]
 pub(crate) struct LinkedTickets {
     lookups: HashMap<String, Lookup>,
-    /// Where each ticket can be moved, once asked (a chip's menu lists them).
-    moves: HashMap<String, Vec<Transition>>,
-    moves_loading: HashSet<String>,
+    /// Where each shown ticket can be moved (a chip's menu lists it).
+    moves: HashMap<String, Moves>,
+    /// The tickets whose moves wait for a request, the most wanted first.
+    queue: VecDeque<String>,
+    asked: u64,
 }
 
 impl LinkedTickets {
@@ -73,6 +91,125 @@ impl LinkedTickets {
             _ => None,
         })
     }
+
+    fn moves_loading(&self) -> usize {
+        self.moves.values().filter(|m| matches!(m, Moves::Loading(_))).count()
+    }
+
+    /// A chip shows `key`: its moves should be asked for (never asked, or waiting while there is
+    /// room for another request).
+    fn moves_due(&self, key: &str) -> bool {
+        match self.moves.get(key) {
+            None => true,
+            Some(Moves::Queued) => self.moves_loading() < MOVES_AT_ONCE,
+            Some(_) => false,
+        }
+    }
+
+    /// Queues `key` unless its moves are known or on their way; one that failed only `again`.
+    /// `urgent` (its menu is open) goes to the front.
+    fn want_moves(&mut self, key: &str, again: bool, urgent: bool) {
+        match self.moves.get(key) {
+            Some(Moves::Loading(_) | Moves::Ready(_)) => return,
+            Some(Moves::Failed(_)) if !again => return,
+            Some(Moves::Queued) if !urgent => return,
+            _ => {}
+        }
+        self.queue.retain(|k| k != key);
+        if urgent {
+            self.queue.push_front(key.to_string());
+        } else {
+            self.queue.push_back(key.to_string());
+        }
+        self.moves.insert(key.to_string(), Moves::Queued);
+    }
+
+    /// The queued tickets to ask about now, as many as [`MOVES_AT_ONCE`] leaves room for, each
+    /// marked as asked with its request's number.
+    fn next_moves(&mut self) -> Vec<(String, u64)> {
+        let room = MOVES_AT_ONCE.saturating_sub(self.moves_loading());
+        let mut out = Vec::new();
+        while out.len() < room {
+            let Some(key) = self.queue.pop_front() else { break };
+            if matches!(self.moves.get(&key), Some(Moves::Queued)) {
+                self.asked += 1;
+                self.moves.insert(key.clone(), Moves::Loading(self.asked));
+                out.push((key, self.asked));
+            }
+        }
+        out
+    }
+
+    /// Jira answered request `asked` about `key`. A refusal while Jira rests (401, 403, 429)
+    /// queues it again for when Jira answers again; any other failure is kept, for Retry.
+    fn moves_answered(&mut self, key: &str, asked: u64, answer: Result<Vec<Transition>, String>, resting: bool) {
+        if self.moves.get(key) != Some(&Moves::Loading(asked)) {
+            return;
+        }
+        let moves = match answer {
+            Ok(moves) => Moves::Ready(moves),
+            Err(_) if resting => {
+                self.queue.push_back(key.to_string());
+                Moves::Queued
+            }
+            Err(why) => Moves::Failed(why),
+        };
+        self.moves.insert(key.to_string(), moves);
+    }
+
+    /// `key` moved: where it could go before is stale. Asked again first when it was asked.
+    fn moved(&mut self, key: &str) -> bool {
+        if self.moves.remove(key).is_none() {
+            return false;
+        }
+        self.want_moves(key, true, true);
+        true
+    }
+}
+
+/// What a chip's menu says about where its ticket can go.
+#[derive(Debug, Clone, PartialEq)]
+enum MenuMoves {
+    /// Jira didn't show the ticket: nothing to move.
+    None,
+    Loading,
+    /// It can't move now (Jira rests): why.
+    Resting(String),
+    Failed(String),
+    Ready(Vec<Transition>),
+}
+
+/// The menu's moves, from the ticket's status (`None`: Jira didn't show it), what is known of
+/// its moves and Jira's rest note.
+fn menu_moves(current: Option<&str>, moves: Option<&Moves>, resting: Option<String>) -> MenuMoves {
+    let Some(current) = current else { return MenuMoves::None };
+    match (moves, resting) {
+        (_, Some(note)) => MenuMoves::Resting(note),
+        (Some(Moves::Ready(moves)), None) => MenuMoves::Ready(crate::status_select::ordered_moves(current, moves)),
+        (Some(Moves::Failed(why)), None) => MenuMoves::Failed(why.clone()),
+        (None | Some(Moves::Queued | Moves::Loading(_)), None) => MenuMoves::Loading,
+    }
+}
+
+/// The disabled line under "MOVE TO" when there is nothing to pick.
+fn moves_note(moves: &MenuMoves) -> Option<String> {
+    match moves {
+        MenuMoves::None => None,
+        MenuMoves::Loading => Some("Loading where it can go…".into()),
+        MenuMoves::Resting(note) => Some(note.clone()),
+        MenuMoves::Failed(why) => Some(format!("Couldn't load where it can go: {why}")),
+        MenuMoves::Ready(moves) if moves.is_empty() => Some("Nowhere: the workflow has no way on".into()),
+        MenuMoves::Ready(_) => None,
+    }
+}
+
+/// What a chip's menu is built from, read from the Hub when it opens and whenever the Hub
+/// changes (the menu is rebuilt when this differs).
+#[derive(Debug, Clone, PartialEq)]
+struct MenuState {
+    known: bool,
+    url: String,
+    moves: MenuMoves,
 }
 
 /// How a chip shows its ticket.
@@ -172,34 +309,61 @@ impl Hub {
     }
 
     /// Fetches where these tickets can be moved, for their chips' menus (once each; again after
-    /// a move). Not while Jira rests.
+    /// a move), a few at a time. Not while Jira rests: they wait for it.
     pub(crate) fn load_ticket_moves(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        for key in keys {
+            self.linked.want_moves(key, false, false);
+        }
+        self.ask_ticket_moves(cx);
+    }
+
+    /// A chip's menu opened (`again`: its Retry): its ticket's moves are asked for first.
+    fn want_ticket_moves(&mut self, key: &str, again: bool, cx: &mut Context<Self>) {
+        self.linked.want_moves(key, again, true);
+        self.ask_ticket_moves(cx);
+    }
+
+    /// Sends the queued requests there is room for.
+    fn ask_ticket_moves(&mut self, cx: &mut Context<Self>) {
         let Some(jira) = self.jira.clone() else { return };
         if self.jira_resting() {
             return;
         }
-        for key in keys {
-            if self.linked.moves.contains_key(key) || !self.linked.moves_loading.insert(key.clone()) {
-                continue;
-            }
-            let (jira, k, key) = (jira.clone(), key.clone(), key.clone());
-            self.background(cx, move || jira.transitions(&k), move |this, answer, _| {
-                this.linked.moves_loading.remove(&key);
-                match answer {
-                    Ok(moves) => {
-                        this.linked.moves.insert(key, moves);
-                    }
-                    Err(err) => this.jira_refused(&err),
-                }
+        for (key, asked) in self.linked.next_moves() {
+            let (jira, k) = (jira.clone(), key.clone());
+            self.background(cx, move || jira.transitions(&k), move |this, answer, cx| {
+                let answer = answer.map_err(|err| {
+                    this.jira_refused(&err);
+                    crate::jira_status::Trouble::of(&err).said().to_string()
+                });
+                let resting = this.jira_resting();
+                this.linked.moves_answered(&key, asked, answer, resting);
+                this.ask_ticket_moves(cx);
             });
         }
     }
 
     /// A ticket moved (from anywhere): its chips show the new status, its menu the new moves.
     pub(crate) fn ticket_moved(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.linked.moves.remove(key);
+        if self.linked.moved(key) {
+            self.ask_ticket_moves(cx);
+        }
         if self.linked.lookups.contains_key(key) {
             self.look_up_tickets(vec![key.to_string()], true, cx);
+        }
+    }
+
+    /// What `key`'s chip menu shows now.
+    fn ticket_menu_state(&self, key: &str) -> MenuState {
+        let current = match self.shown_ticket(key) {
+            Shown::Ticket(issue) => Some(issue.status.name.clone()),
+            _ => None,
+        };
+        let resting = self.jira_resting().then(|| self.jira_note().unwrap_or_else(|| "Jira rests".into()));
+        MenuState {
+            known: current.is_some(),
+            url: self.jira.as_ref().map(|j| j.issue_url(key)).unwrap_or_default(),
+            moves: menu_moves(current.as_deref(), self.linked.moves.get(key), resting),
         }
     }
 
@@ -260,8 +424,8 @@ impl Hub {
     }
 
     /// One ticket as a chip: status dot, key, and with `full` its status's name and a ⋯ for its
-    /// menu (a right-click opens it either way). Click opens the ticket. Hovering asks Jira where
-    /// it can be moved, so the menu has it.
+    /// menu (a right-click opens it either way). Click opens the ticket. Shown, it asks Jira
+    /// where the ticket can be moved, so the menu has it.
     pub(crate) fn render_ticket_chip(&self, id: &str, key: &str, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.shown_ticket(key);
         let (hex, said, tip) = match &shown {
@@ -276,7 +440,13 @@ impl Hub {
         let unknown = !matches!(shown, Shown::Ticket(_));
         let url = self.jira.as_ref().map(|j| j.issue_url(key)).unwrap_or_default();
         let (open_key, open_url) = (key.to_string(), url.clone());
-        let hover_key = key.to_string();
+        // A chip on screen asks where its ticket can go, so its menu has it when opened.
+        if matches!(shown, Shown::Ticket(_)) && self.linked.moves_due(key) && !self.jira_resting() {
+            let (hub, key) = (cx.entity().downgrade(), key.to_string());
+            cx.defer(move |cx| {
+                hub.update(cx, |this, cx| this.load_ticket_moves(&[key], cx)).ok();
+            });
+        }
         let face = h_flex()
             .id(SharedString::from(format!("{id}-open")))
             .h_full()
@@ -288,11 +458,6 @@ impl Hub {
             .child(div().text_color(c(TEXT)).font_weight(FontWeight::MEDIUM).child(key.to_string()))
             .when(full || unknown, |el| el.child(div().max_w(px(140.)).truncate().text_color(c(hex)).child(said)))
             .tooltip_text(tip)
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered && matches!(this.shown_ticket(&hover_key), Shown::Ticket(_)) {
-                    this.load_ticket_moves(std::slice::from_ref(&hover_key), cx);
-                }
-            }))
             .on_click(cx.listener(move |this, _, window, cx| {
                 // A chip on a row: the row's own click must not fire too.
                 cx.stop_propagation();
@@ -327,94 +492,52 @@ impl Hub {
     }
 
     /// A chip's menu: open it here or in Jira, copy its key, and where its workflow can move it
-    /// (the status menu's order and colours), through the status menu's own transition.
+    /// (the status menu's order and colours), through the status menu's own transition. Built
+    /// when it opens, from what the Hub knows then; opening asks for the moves if nobody did, and
+    /// the open menu follows when they come (or fail: then it offers Retry).
     fn ticket_menu(&self, key: &str, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let hub = cx.entity().downgrade();
         let key = key.to_string();
-        let url = self.jira.as_ref().map(|j| j.issue_url(&key)).unwrap_or_default();
-        let shown = self.shown_ticket(&key);
-        let known = matches!(shown, Shown::Ticket(_));
-        let current = match shown {
-            Shown::Ticket(issue) => Some(issue.status.name.clone()),
-            _ => None,
-        };
-        // A ticket Jira didn't show has nothing to move. Else why it can't move now, or where it can go.
-        let moves: Option<Result<Vec<Transition>, String>> = current.map(|current| match self.linked.moves.get(&key) {
-            _ if self.jira_resting() => Err(self.jira_note().unwrap_or_else(|| "Jira rests".into())),
-            Some(moves) => Ok(crate::status_select::ordered_moves(&current, moves)),
-            None => Err("loading where it can go…".into()),
-        });
-        move |menu, _, _| {
-            let (open_hub, open_key) = (hub.clone(), key.clone());
-            let (copy_hub, copy_key) = (hub.clone(), key.clone());
-            let open_url = url.clone();
-            let mut menu = menu
-                .when(known, |menu| {
-                    menu.item(PopupMenuItem::new(format!("Open {key}")).icon(IconName::Ticket).on_click(move |_, _, cx| {
-                        open_hub.update(cx, |this, cx| this.open_ticket(open_key.clone(), cx)).ok();
-                    }))
-                })
-                .item(PopupMenuItem::new("Open in Jira").icon(IconName::ExternalLink).disabled(open_url.is_empty()).on_click(move |_, _, cx| crate::sandbox::open_url(cx, &open_url)))
-                .item(PopupMenuItem::new("Copy key").icon(IconName::Copy).on_click(move |_, _, cx| {
-                    crate::sandbox::copy(cx, copy_key.clone());
-                    copy_hub.update(cx, |this, cx| {
-                        this.toast(ToastKind::Info, format!("Copied {copy_key}"), None);
-                        cx.notify();
-                    })
-                    .ok();
-                }));
-            let Some(moves) = &moves else { return menu };
-            menu = menu.separator().item(PopupMenuItem::label("MOVE TO"));
-            match moves {
-                Err(why) => menu = menu.item(PopupMenuItem::new(why.clone()).disabled(true)),
-                Ok(moves) if moves.is_empty() => menu = menu.item(PopupMenuItem::new("Nowhere: the workflow has no way on").disabled(true)),
-                Ok(moves) => {
-                    for (i, t) in moves.iter().enumerate() {
-                        if i > 0 && moves[i - 1].to.category != t.to.category {
-                            menu = menu.separator();
-                        }
-                        let hex = theme::status_hex(t.to.category);
-                        let (name, via) = (t.to.name.clone(), crate::status_select::via(t));
-                        let (hub, key, id, to) = (hub.clone(), key.clone(), t.id.clone(), t.to.name.clone());
-                        menu = menu.item(
-                            PopupMenuItem::element(move |_, _| {
-                                h_flex()
-                                    .gap_2()
-                                    .child(ui::dot(hex, 8.))
-                                    .child(name.clone())
-                                    .when_some(via.clone(), |el, via| el.child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(via)))
-                            })
-                            .on_click(move |_, _, cx| {
-                                hub.update(cx, |this, cx| this.run_transition(key.clone(), id.clone(), to.clone(), cx)).ok();
-                            }),
-                        );
-                    }
-                }
+        move |menu, window, cx| {
+            let Some(entity) = hub.upgrade() else { return menu };
+            let state = entity.read(cx).ticket_menu_state(&key);
+            if matches!(state.moves, MenuMoves::Loading) {
+                let (hub, key) = (hub.clone(), key.clone());
+                cx.defer(move |cx| {
+                    hub.update(cx, |this, cx| this.want_ticket_moves(&key, false, cx)).ok();
+                });
             }
-            menu
+            let shown = Rc::new(RefCell::new(state.clone()));
+            let (menu_hub, menu_key) = (hub.clone(), key.clone());
+            cx.observe_in(&entity, window, move |menu, entity, window, cx| {
+                let now = entity.read(cx).ticket_menu_state(&menu_key);
+                if *shown.borrow() != now {
+                    shown.replace(now.clone());
+                    let (hub, key) = (menu_hub.clone(), menu_key.clone());
+                    menu.rebuild(window, cx, move |menu, _, _| ticket_menu_items(menu, &hub, &key, &now));
+                }
+            })
+            .detach();
+            ticket_menu_items(menu, &hub, &key, &state)
         }
     }
 
-    /// The PR's description, shortened, with ticket keys and PR references as links; `None`
-    /// when it has none.
+    /// The PR's description, shortened, its Markdown rendered as on the PR page, with ticket keys
+    /// and PR references as links; `None` when it has none.
     pub(crate) fn render_pr_description(&self, id: &str, pr: &PullRequest, cx: &mut Context<Self>) -> Option<AnyElement> {
         let text = pr.description.trim();
         if text.is_empty() {
             return None;
         }
-        let cut = text.char_indices().nth(DESCRIPTION_CHARS).map(|(at, _)| at);
-        let shown = match cut {
-            Some(at) => format!("{}…", text[..at].trim_end()),
-            None => text.to_string(),
-        };
-        let blocks = ultira_adf::parse(&ultira_adf::doc_from_text(&shown));
+        let (shown, cut) = shorten_description(text, DESCRIPTION_CHARS);
+        let blocks = ultira_adf::from_markdown(&shown);
         let links = self.doc_links(cx);
         Some(
             v_flex()
                 .gap_1()
                 .text_color(c(theme::TEXT_MUTED))
                 .child(crate::adf_view::render(id, &blocks, &links, cx))
-                .when(cut.is_some(), |el| el.child(ui::faint(format!("The rest is in {}", pr.provider.label()))))
+                .when(cut, |el| el.child(ui::faint(format!("The rest is on the PR page and in {}", pr.provider.label()))))
                 .into_any_element(),
         )
     }
@@ -426,13 +549,88 @@ impl Hub {
     }
 }
 
+/// `text` cut to about `max` characters, at the end of a line where one ends in the second half
+/// (so a Markdown list or heading isn't cut in two), else of a word, with "…"; and whether it was.
+fn shorten_description(text: &str, max: usize) -> (String, bool) {
+    let Some((at, _)) = text.char_indices().nth(max) else { return (text.to_string(), false) };
+    let head = &text[..at];
+    let half = head.len() / 2;
+    let end = head.rfind('\n').filter(|&i| i >= half).or_else(|| head.rfind(char::is_whitespace).filter(|&i| i >= half)).unwrap_or(at);
+    (format!("{}…", text[..end].trim_end()), true)
+}
+
+/// The items of `key`'s chip menu (see [`Hub::ticket_menu`]).
+fn ticket_menu_items(menu: PopupMenu, hub: &WeakEntity<Hub>, key: &str, state: &MenuState) -> PopupMenu {
+    let (open_hub, open_key) = (hub.clone(), key.to_string());
+    let (copy_hub, copy_key) = (hub.clone(), key.to_string());
+    let open_url = state.url.clone();
+    let mut menu = menu
+        .when(state.known, |menu| {
+            menu.item(PopupMenuItem::new(format!("Open {key}")).icon(IconName::Ticket).on_click(move |_, _, cx| {
+                open_hub.update(cx, |this, cx| this.open_ticket(open_key.clone(), cx)).ok();
+            }))
+        })
+        .item(PopupMenuItem::new("Open in Jira").icon(IconName::ExternalLink).disabled(open_url.is_empty()).on_click(move |_, _, cx| crate::sandbox::open_url(cx, &open_url)))
+        .item(PopupMenuItem::new("Copy key").icon(IconName::Copy).on_click(move |_, _, cx| {
+            crate::sandbox::copy(cx, copy_key.clone());
+            copy_hub
+                .update(cx, |this, cx| {
+                    this.toast(ToastKind::Info, format!("Copied {copy_key}"), None);
+                    cx.notify();
+                })
+                .ok();
+        }));
+    if state.moves == MenuMoves::None {
+        return menu;
+    }
+    menu = menu.separator().item(PopupMenuItem::label("MOVE TO"));
+    if let Some(note) = moves_note(&state.moves) {
+        menu = menu.item(PopupMenuItem::new(note).disabled(true));
+    }
+    match &state.moves {
+        MenuMoves::Failed(_) => {
+            let (retry_hub, retry_key) = (hub.clone(), key.to_string());
+            let url = state.url.clone();
+            menu = menu
+                .item(PopupMenuItem::new("Retry").icon(IconName::RefreshCw).on_click(move |_, _, cx| {
+                    retry_hub.update(cx, |this, cx| this.want_ticket_moves(&retry_key, true, cx)).ok();
+                }))
+                .item(PopupMenuItem::new("Move it in Jira").icon(IconName::ExternalLink).disabled(url.is_empty()).on_click(move |_, _, cx| crate::sandbox::open_url(cx, &url)));
+        }
+        MenuMoves::Ready(moves) => {
+            for (i, t) in moves.iter().enumerate() {
+                if i > 0 && moves[i - 1].to.category != t.to.category {
+                    menu = menu.separator();
+                }
+                let hex = theme::status_hex(t.to.category);
+                let (name, via) = (t.to.name.clone(), crate::status_select::via(t));
+                let (hub, key, id, to) = (hub.clone(), key.to_string(), t.id.clone(), t.to.name.clone());
+                menu = menu.item(
+                    PopupMenuItem::element(move |_, _| {
+                        h_flex()
+                            .gap_2()
+                            .child(ui::dot(hex, 8.))
+                            .child(name.clone())
+                            .when_some(via.clone(), |el, via| el.child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(via)))
+                    })
+                    .on_click(move |_, _, cx| {
+                        hub.update(cx, |this, cx| this.run_transition(key.clone(), id.clone(), to.clone(), cx)).ok();
+                    }),
+                );
+            }
+        }
+        MenuMoves::None | MenuMoves::Loading | MenuMoves::Resting(_) => {}
+    }
+    menu
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
     use ultira_forge::PullRequest;
 
-    use super::linked_keys;
+    use super::{LinkedTickets, MOVES_AT_ONCE, MenuMoves, Moves, linked_keys, menu_moves, moves_note, shorten_description};
 
     /// A PR as Jira's development panel lists it (no struct literal: other branches add fields).
     fn pr(branch: &str, title: &str, description: &str) -> PullRequest {
@@ -478,5 +676,95 @@ mod tests {
     fn without_the_project_list_only_branch_and_title_count() {
         let pr = pr("feature/PAY-1", "PAY-2 tweak", "Also OPS-3");
         assert_eq!(linked_keys(&pr, &HashSet::new()), ["PAY-1", "PAY-2"]);
+    }
+
+    fn transition(id: &str, to: &str) -> ultira_atlassian::Transition {
+        ultira_atlassian::Transition { id: id.into(), name: to.into(), to: ultira_atlassian::Status { name: to.into(), category: ultira_atlassian::StatusCategory::InProgress } }
+    }
+
+    #[test]
+    fn moves_are_asked_once_a_few_at_a_time() {
+        let mut linked = LinkedTickets::default();
+        for i in 0..6 {
+            assert!(linked.moves_due(&format!("PAY-{i}")));
+            linked.want_moves(&format!("PAY-{i}"), false, false);
+        }
+        let asked = linked.next_moves();
+        assert_eq!(asked.len(), MOVES_AT_ONCE);
+        assert!(linked.next_moves().is_empty(), "no room until one answers");
+        assert!(!linked.moves_due("PAY-0") && !linked.moves_due("PAY-5"), "asked, or waiting for room");
+        // A menu that opens jumps the queue.
+        linked.want_moves("PAY-5", false, true);
+        linked.moves_answered(&asked[0].0, asked[0].1, Ok(vec![transition("1", "Done")]), false);
+        assert_eq!(linked.next_moves().into_iter().map(|(k, _)| k).collect::<Vec<_>>(), ["PAY-5"]);
+        assert!(!linked.moves_due(&asked[0].0), "known: not asked again");
+        linked.want_moves(&asked[0].0, false, true);
+        assert!(linked.next_moves().is_empty());
+    }
+
+    /// The menu after a move: what the ticket could do before is dropped and asked again, never
+    /// left at "loading" for good.
+    #[test]
+    fn a_move_asks_again() {
+        let mut linked = LinkedTickets::default();
+        assert!(!linked.moved("PAY-1"), "never asked: nothing to ask again");
+        linked.want_moves("PAY-1", false, false);
+        let (key, asked) = linked.next_moves().remove(0);
+        linked.moves_answered(&key, asked, Ok(vec![transition("1", "In Review")]), false);
+        assert!(linked.moved("PAY-1"));
+        let (key, again) = linked.next_moves().remove(0);
+        assert_eq!(key, "PAY-1");
+        // The first answer to come back late is stale: dropped.
+        linked.moves_answered(&key, asked, Ok(vec![transition("1", "In Review")]), false);
+        assert_eq!(linked.moves.get("PAY-1"), Some(&Moves::Loading(again)));
+        linked.moves_answered(&key, again, Ok(vec![transition("2", "Done")]), false);
+        assert_eq!(linked.moves.get("PAY-1"), Some(&Moves::Ready(vec![transition("2", "Done")])));
+        // Moved while its moves were on their way: asked again too.
+        assert!(linked.moved("PAY-1"));
+        let (_, third) = linked.next_moves().remove(0);
+        assert!(linked.moved("PAY-1"));
+        linked.moves_answered("PAY-1", third, Ok(Vec::new()), false);
+        assert_eq!(linked.moves.get("PAY-1"), Some(&Moves::Queued));
+    }
+
+    #[test]
+    fn a_failure_waits_for_retry_and_a_rest_for_jira() {
+        let mut linked = LinkedTickets::default();
+        linked.want_moves("PAY-1", false, false);
+        linked.want_moves("PAY-2", false, false);
+        let asked = linked.next_moves();
+        linked.moves_answered("PAY-1", asked[0].1, Err("Jira didn't answer".into()), false);
+        // 429: queued again for when Jira answers again.
+        linked.moves_answered("PAY-2", asked[1].1, Err("rate limited".into()), true);
+        assert_eq!(linked.moves.get("PAY-2"), Some(&Moves::Queued));
+        assert!(!linked.moves_due("PAY-1"), "a failure isn't asked again on every frame");
+        linked.want_moves("PAY-1", false, true);
+        assert_eq!(linked.next_moves().into_iter().map(|(k, _)| k).collect::<Vec<_>>(), ["PAY-2"], "opening the menu doesn't retry");
+        linked.want_moves("PAY-1", true, true);
+        assert_eq!(linked.next_moves().into_iter().map(|(k, _)| k).collect::<Vec<_>>(), ["PAY-1"], "Retry does");
+    }
+
+    #[test]
+    fn the_menu_says_where_its_moves_stand() {
+        let ready = Moves::Ready(vec![transition("1", "In Progress"), transition("2", "Done")]);
+        let note = |current, moves, resting: Option<&str>| moves_note(&menu_moves(current, moves, resting.map(str::to_string)));
+        assert_eq!(menu_moves(None, Some(&ready), None), MenuMoves::None, "a ticket Jira didn't show has nothing to move");
+        assert_eq!(note(Some("To Do"), None, None).as_deref(), Some("Loading where it can go…"));
+        assert_eq!(note(Some("To Do"), Some(&Moves::Loading(3)), None).as_deref(), Some("Loading where it can go…"));
+        let failed = Moves::Failed("Jira didn't answer".into());
+        assert_eq!(note(Some("To Do"), Some(&failed), None).as_deref(), Some("Couldn't load where it can go: Jira didn't answer"));
+        assert_eq!(note(Some("To Do"), Some(&ready), Some("Jira rate limited · retrying at 14:32")).as_deref(), Some("Jira rate limited · retrying at 14:32"));
+        let only_done = Moves::Ready(vec![transition("2", "Done")]);
+        assert_eq!(note(Some("Done"), Some(&only_done), None).as_deref(), Some("Nowhere: the workflow has no way on"));
+        let MenuMoves::Ready(moves) = menu_moves(Some("In Progress"), Some(&ready), None) else { panic!("ready") };
+        assert_eq!(moves.iter().map(|t| t.to.name.as_str()).collect::<Vec<_>>(), ["Done"], "not where it is");
+    }
+
+    #[test]
+    fn a_long_description_is_cut_at_a_line() {
+        assert_eq!(shorten_description("## What\n- Behind `checkout_v2`", 700), ("## What\n- Behind `checkout_v2`".to_string(), false));
+        let text = format!("## What\n{}\n- Behind `checkout_v2` and more words here", "x".repeat(20));
+        assert_eq!(shorten_description(&text, 40), (format!("## What\n{}…", "x".repeat(20)), true));
+        assert_eq!(shorten_description("one two three four five six", 20), ("one two three four…".to_string(), true));
     }
 }
