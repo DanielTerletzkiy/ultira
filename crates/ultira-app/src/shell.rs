@@ -131,11 +131,11 @@ impl Hub {
                 out.push(ui::section_label("Filters").into_any_element());
                 // Named and counted as the list it opens says ("Review requests 7"); a dot while
                 // some of them need you, which Needs you below counts.
-                let requests = self.overview_known(&self.reviewing).then(|| self.reviewing.pull_requests.iter().filter(|pr| pr.state.is_open()).count());
+                let requests = self.overview_known(&self.reviewing).then(|| crate::pulls::listed(&self.reviewing, PrTab::Reviewing).count());
                 let needs = self.review_count().unwrap_or(0);
                 let mut tabs = vec![
                     (PrTab::Reviewing, IconName::Eye, "Review requests".to_string(), requests),
-                    (PrTab::Mine, IconName::User, "Opened by you".to_string(), self.overview_known(&self.mine).then_some(self.mine.pull_requests.len())),
+                    (PrTab::Mine, IconName::User, "Opened by you".to_string(), self.overview_known(&self.mine).then(|| crate::pulls::listed(&self.mine, PrTab::Mine).count())),
                 ];
                 if let Some(key) = self.pr_ticket() {
                     let count = self.prs_for_ticket(&key).pull_requests.len();
@@ -189,21 +189,7 @@ impl Hub {
         // their agent went, so no count stands over fewer rows without saying why.
         let reviews_under_agents = self.needing_review().len() - reviews.len();
         let blocked_under_agents = self.blocked_mine().len() - blocked.len();
-        let unread = |prefix: &str| -> Vec<&crate::watch::Entry> { self.activity.entries.iter().filter(|e| !e.read && e.key.starts_with(prefix)).collect() };
-        let mut mentions: Vec<(String, String)> = Vec::new();
-        for m in &self.mentions {
-            let key = format!("mention|{}|{}", m.key, m.comment_id);
-            if unread("mention|").iter().any(|e| e.key == key) && !agent_keys.contains(&m.key) && !mentions.iter().any(|(k, _)| *k == m.key) {
-                mentions.push((m.key.clone(), format!("{} mentioned you {} · {}", m.author, ago(&m.created), m.summary)));
-            }
-        }
-        let fresh: Vec<IssueSummary> = self
-            .assigned
-            .iter()
-            .filter(|i| unread("assigned|").iter().any(|e| e.ticket.as_deref() == Some(i.key.as_str())))
-            .filter(|i| !agent_keys.contains(&i.key) && !mentions.iter().any(|(k, _)| *k == i.key))
-            .cloned()
-            .collect();
+        let (mentions, fresh) = self.unread_for_you(&agent_keys);
         let reviews_trouble = self.unavailable(&self.reviewing);
         let jira_trouble = self.jira_note();
         if agents.is_empty() && reviews.is_empty() && blocked.is_empty() && mentions.is_empty() && fresh.is_empty() && reviews_trouble.is_none() && jira_trouble.is_none() {
@@ -289,7 +275,8 @@ impl Hub {
             out.push(pr_needs_row("needs-blocked", IconName::CircleX, theme::RED, &pr, why, cx));
         }
         if let Some(note) = blocked_rest {
-            out.push(rest_line("needs-blocked-rest", note).on_click(cx.listener(|this, _, window, cx| this.show_whole_list(PrTab::Mine, window, cx))).into_any_element());
+            // The list of what the header counts: your blocked PRs, not all of yours.
+            out.push(rest_line("needs-blocked-rest", note).on_click(cx.listener(|this, _, window, cx| this.show_list_of(PrTab::Mine, crate::pulls::PrFilter::Blocked, window, cx))).into_any_element());
         }
 
         if !mentions.is_empty() {
@@ -327,6 +314,28 @@ impl Hub {
             out.push(rest_line("needs-new-rest", note).on_click(cx.listener(|this, _, _, cx| this.go_to(View::Tickets, cx))).into_any_element());
         }
         out
+    }
+
+    /// The unanswered @mentions (one per ticket: its key and why) and the new assignments you
+    /// haven't opened that Needs you lists, and Home's greeting counts. Tickets in `agent_keys`
+    /// are left out: a ticket whose agent waits for you shows up as that agent.
+    pub(crate) fn unread_for_you(&self, agent_keys: &[String]) -> (Vec<(String, String)>, Vec<IssueSummary>) {
+        let unread = |prefix: &str| -> Vec<&crate::watch::Entry> { self.activity.entries.iter().filter(|e| !e.read && e.key.starts_with(prefix)).collect() };
+        let mut mentions: Vec<(String, String)> = Vec::new();
+        for m in &self.mentions {
+            let key = format!("mention|{}|{}", m.key, m.comment_id);
+            if unread("mention|").iter().any(|e| e.key == key) && !agent_keys.contains(&m.key) && !mentions.iter().any(|(k, _)| *k == m.key) {
+                mentions.push((m.key.clone(), format!("{} mentioned you {} · {}", m.author, ago(&m.created), m.summary)));
+            }
+        }
+        let fresh: Vec<IssueSummary> = self
+            .assigned
+            .iter()
+            .filter(|i| unread("assigned|").iter().any(|e| e.ticket.as_deref() == Some(i.key.as_str())))
+            .filter(|i| !agent_keys.contains(&i.key) && !mentions.iter().any(|(k, _)| *k == i.key))
+            .cloned()
+            .collect();
+        (mentions, fresh)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {

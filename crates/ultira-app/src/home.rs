@@ -12,7 +12,7 @@ use ultira_forge::{Found, PullRequest};
 use crate::hub::{Hub, View};
 use crate::jira_status::Trouble;
 use crate::progress::Next;
-use crate::pulls::{PrTab, pr_row, standing_summary};
+use crate::pulls::{PrTab, listed, pr_row, standing_summary};
 use crate::settings::SettingsSection;
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, GREEN, TEXT, TEXT_FAINT, TEXT_MUTED, c};
@@ -54,7 +54,15 @@ impl Hub {
         let blocked = self.blocked_mine().len();
         let setup = self.render_setup(cx);
 
+        // Everything Needs you lists, counted as its headers count it.
+        let waiting = self.agents_needing_you();
+        let (mentions, fresh) = self.unread_for_you(&waiting.iter().filter_map(|a| a.issue_key()).collect::<Vec<_>>());
         let mut parts = Vec::new();
+        match waiting.len() {
+            0 => {}
+            1 => parts.push("1 agent needs you".to_string()),
+            n => parts.push(format!("{n} agents need you")),
+        }
         match review {
             Some(n) if n > 0 => parts.push(format!("{} waiting for your review", ui::count(n, "pull request"))),
             None if !self.reviewing.errors.is_empty() => parts.push("can't see your reviews right now".to_string()),
@@ -62,6 +70,12 @@ impl Hub {
         }
         if blocked > 0 {
             parts.push(format!("{blocked} of yours blocked"));
+        }
+        if !mentions.is_empty() {
+            parts.push(ui::count(mentions.len(), "new mention"));
+        }
+        if !fresh.is_empty() {
+            parts.push(ui::count(fresh.len(), "new ticket"));
         }
         match self.jira_trouble.as_ref().map(|t| t.trouble) {
             Some(Trouble::Rejected) => parts.push("Jira needs a new token".to_string()),
@@ -384,8 +398,10 @@ impl Hub {
         // tab's count) is on the PR page.
         let rows: Vec<PullRequest> = match tab {
             PrTab::Reviewing => self.needing_review().into_iter().cloned().collect(),
-            _ => found.pull_requests.clone(),
+            _ => listed(&found, tab).cloned().collect(),
         };
+        // The list "View all" opens, as the tabs count it: one declined from Ultira has left.
+        let whole = listed(&found, tab).count();
         let seg = |id: &'static str, label: String, value: PrTab| {
             ui::segment(id, label, tab == value).on_click(cx.listener(move |this, _, _, cx| this.set_pr_tab(value, cx)))
         };
@@ -402,7 +418,7 @@ impl Hub {
             )
             .when(!found.errors.is_empty(), |el| el.child(div().pt_3().child(ui::warning_banner(&found.errors, found.carried))))
             .map(|el| {
-                if self.forges.is_empty() && self.forges_checked && found.pull_requests.is_empty() {
+                if self.forges.is_empty() && self.forges_checked && whole == 0 {
                     el.child(
                         ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see your pull requests here.").child(
                             ui::primary_button("home-connect-pr", None, "Connect").mt_2().on_click(cx.listener(|this, _, _, cx| {
@@ -411,9 +427,12 @@ impl Hub {
                             })),
                         ),
                     )
-                } else if rows.is_empty() && !found.pull_requests.is_empty() {
+                } else if rows.is_empty() && whole > 0 && self.overview_known(&found) {
                     el.child(ui::empty(IconName::GitPullRequest, "Nothing needs you", "The rest wait on others: their authors or other reviewers."))
-                } else if found.pull_requests.is_empty() {
+                } else if rows.is_empty() && whole > 0 {
+                    // A provider didn't answer: its review requests may need you.
+                    el.child(ui::empty(IconName::GitPullRequest, "No answer yet", "Which review requests need you shows once every provider answers."))
+                } else if rows.is_empty() {
                     // Never "Inbox zero" before the first answer or while a provider fails.
                     el.child(match (self.overview_loading || !self.overview_loaded, found.errors.is_empty(), tab) {
                         (_, false, PrTab::Reviewing) => ui::empty(IconName::GitPullRequest, "No answer yet", "Your review requests show up once the provider answers."),
@@ -429,7 +448,7 @@ impl Hub {
                     }))
                 }
             })
-            .when(found.pull_requests.len() > rows.len().min(HOME_ROWS), |el| {
+            .when(whole > rows.len().min(HOME_ROWS), |el| {
                 el.child(
                     h_flex()
                         .id("home-all-prs")
@@ -442,7 +461,7 @@ impl Hub {
                         .cursor_pointer()
                         .hover(|el| el.text_color(c(TEXT)))
                         .on_click(cx.listener(move |this, _, window, cx| this.show_whole_list(tab, window, cx)))
-                        .child(format!("View all {}", found.pull_requests.len())),
+                        .child(format!("View all {whole}")),
                 )
             })
     }

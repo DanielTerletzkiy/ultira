@@ -464,8 +464,8 @@ impl Hub {
         crate::tickets::priority_rank(priority.as_deref())
     }
 
-    /// An overview list's open PRs for a label, "—" while it isn't known. One closed from
-    /// Ultira stays listed until the next check.
+    /// An overview list's open PRs for a label, "—" while it isn't known: what its tab lists, so
+    /// one closed from Ultira leaves the count with its row.
     pub(crate) fn overview_count(&self, found: &Found) -> String {
         if self.overview_known(found) { found.pull_requests.iter().filter(|pr| pr.state.is_open()).count().to_string() } else { "—".into() }
     }
@@ -635,7 +635,12 @@ impl Hub {
     /// The whole list of `tab` on the PR page, as Home counts it: no filter, search or Hide drafts
     /// left over from earlier narrows it.
     pub(crate) fn show_whole_list(&mut self, tab: PrTab, window: &mut Window, cx: &mut Context<Self>) {
-        *self.pr_filters.of_mut(tab) = Narrowing::default();
+        self.show_list_of(tab, PrFilter::All, window, cx);
+    }
+
+    /// The list of `tab` with only `filter` on (drafts too): what a count of it holds.
+    pub(crate) fn show_list_of(&mut self, tab: PrTab, filter: PrFilter, window: &mut Window, cx: &mut Context<Self>) {
+        *self.pr_filters.of_mut(tab) = Narrowing { filter, hide_drafts: false };
         let search = self.pr_search.clone();
         self.clear_search(&search, window, cx);
         self.set_pr_tab(tab, cx);
@@ -1051,7 +1056,7 @@ impl Hub {
                     self.review_count_label(),
                     match self.unavailable(&self.reviewing) {
                         Some(note) => caption(note).text_color(c(theme::AMBER)),
-                        None => caption(format!("of {asked} review requests{}", self.reviews_age().map(|age| format!(" · updated {age}")).unwrap_or_default())),
+                        None => caption(format!("of {asked} review request{}{}", if asked == "1" { "" } else { "s" }, self.reviews_age().map(|age| format!(" · updated {age}")).unwrap_or_default())),
                     },
                 ),
                 "Show your review requests, the ones that need you first",
@@ -1213,7 +1218,7 @@ impl Hub {
             let queues: Vec<Option<Queue>> = shown.iter().map(|pr| (tab == PrTab::Reviewing).then(|| self.queue_of(pr))).collect();
             let mut rows = Vec::new();
             if tab == PrTab::Reviewing && filter == PrFilter::All && needs_shown == 0 {
-                rows.push(div().px_5().pb_3().child(ui::faint(nothing_needs_you(self.review_count().unwrap_or(0)))).into_any_element());
+                rows.push(div().px_5().pb_3().child(ui::faint(nothing_needs_you(self.review_count()))).into_any_element());
             }
             for (i, pr) in shown.iter().enumerate() {
                 if let Some(queue) = queues[i].filter(|q| i == 0 || queues[i - 1] != Some(*q)) {
@@ -1674,11 +1679,11 @@ fn hidden_note(hidden: &[&PullRequest], me: &[String], narrowing: Narrowing) -> 
         .child(div().flex_1().min_w_0().child(text))
 }
 
-/// The PRs `tab` lists before any narrowing, of `found` (its whole list). Review requests only
-/// while open: one declined from Ultira leaves at once, as every count of them says, not at the
-/// next check ("Recently closed" has it then).
-fn listed(found: &Found, tab: PrTab) -> impl Iterator<Item = &PullRequest> {
-    found.pull_requests.iter().filter(move |pr| tab != PrTab::Reviewing || pr.state.is_open())
+/// The PRs `tab` lists before any narrowing, of `found` (its whole list). Review requests and
+/// yours only while open: one declined from Ultira leaves at once, as every count of them says,
+/// not at the next check ("Recently closed" has it then). The Ticket tab lists closed ones too.
+pub(crate) fn listed(found: &Found, tab: PrTab) -> impl Iterator<Item = &PullRequest> {
+    found.pull_requests.iter().filter(move |pr| tab == PrTab::Ticket || pr.state.is_open())
 }
 
 /// Whether Check out just opens the branch where it is checked out already (the main checkout
@@ -1708,6 +1713,9 @@ pub(crate) fn needing_words(needs: usize) -> String {
 /// The Review tab's tooltip: all review requests (the tab's count) and how many of them need
 /// your review (its dot), so the two read as the two numbers they are.
 fn review_split(needs: &str, asked: &str) -> String {
+    if asked == "—" {
+        return "Not every provider has answered: no count yet".to_string();
+    }
     let requests = if asked == "1" { "review request" } else { "review requests" };
     let needing = match needs {
         "0" => "none needs your review".to_string(),
@@ -1729,12 +1737,14 @@ fn with_needs_you(count: String, needs: usize) -> String {
 }
 
 /// The line over a review list in which no row needs you. `needing`: how many of all your review
-/// requests do; a search hides those then, and the line says so rather than "nothing".
-fn nothing_needs_you(needing: usize) -> String {
+/// requests do; a search hides those then, and the line says so rather than "nothing". Unknown
+/// while a provider didn't answer: its review requests may need you.
+fn nothing_needs_you(needing: Option<usize>) -> String {
     match needing {
-        0 => "Nothing needs your review right now.".to_string(),
-        1 => "None of these needs your review; the 1 that does is hidden by the search.".to_string(),
-        n => format!("None of these needs your review; the {n} that do are hidden by the search."),
+        None => "None of these needs your review, but not every provider answered: theirs may.".to_string(),
+        Some(0) => "Nothing needs your review right now.".to_string(),
+        Some(1) => "None of these needs your review; the 1 that does is hidden by the search.".to_string(),
+        Some(n) => format!("None of these needs your review; the {n} that do are hidden by the search."),
     }
 }
 
@@ -2107,14 +2117,16 @@ mod tests {
         assert_eq!(review_split("2", "5"), "5 review requests · 2 need your review");
         assert_eq!(review_split("1", "5"), "5 review requests · 1 needs your review");
         assert_eq!(review_split("0", "1"), "1 review request · none needs your review");
+        assert_eq!(review_split("—", "—"), "Not every provider has answered: no count yet", "never “— review requests”");
         assert_eq!(with_needs_you("5".into(), 2), "5 · 2 need you");
         assert_eq!(needing_words(0), "None needs your review right now");
         assert_eq!(needing_words(1), "1 needs your review");
         assert_eq!(needing_words(3), "3 need your review");
         assert_eq!(with_needs_you("3 of 5".into(), 1), "3 of 5 · 1 needs you");
         assert_eq!(with_needs_you("5".into(), 0), "5", "never a number over “Nothing needs your review”");
-        assert_eq!(nothing_needs_you(0), "Nothing needs your review right now.");
-        assert_eq!(nothing_needs_you(2), "None of these needs your review; the 2 that do are hidden by the search.");
+        assert_eq!(nothing_needs_you(Some(0)), "Nothing needs your review right now.");
+        assert!(nothing_needs_you(None).contains("not every provider answered"), "never “nothing” while one didn't");
+        assert_eq!(nothing_needs_you(Some(2)), "None of these needs your review; the 2 that do are hidden by the search.");
         // "Need you" is the two your-turn groups together, never the name of one of them.
         assert!(Queue::ALL.iter().all(|q| !q.label().to_lowercase().contains("need")));
     }

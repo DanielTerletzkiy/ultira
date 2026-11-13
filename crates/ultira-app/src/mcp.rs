@@ -160,7 +160,13 @@ impl Hub {
             "review_queue" => {
                 // What every count in the app calls "needs your review", not every request.
                 let prs = self.needing_review();
-                let _ = reply.send(Ok(pr_list(&prs, &self.reviewing.errors, "Nothing is waiting for your review.")));
+                // "Nothing" only once every provider answered, as the app's own counts.
+                let empty = match (self.review_count(), self.reviewing.errors.is_empty()) {
+                    (Some(_), _) => "Nothing is waiting for your review.",
+                    (None, true) => "Ultira is still asking your providers for your review requests; ask again in a moment.",
+                    (None, false) => "Nothing waiting for your review from the providers that answered.",
+                };
+                let _ = reply.send(Ok(pr_list(&prs, &self.reviewing.errors, empty)));
             }
             "list_projects" => {
                 let filter = text("text").map(|t| t.to_lowercase());
