@@ -120,6 +120,9 @@ pub struct Hub {
     /// Your open assigned tickets, whatever view the Tickets list shows: Home, the rail badge and
     /// Needs you count these, so picking another view there changes nothing else.
     pub(crate) assigned: Vec<IssueSummary>,
+    /// Each Tickets view's last answer and when it came: switching views while Jira fails shows
+    /// what it had, not an empty list.
+    pub(crate) ticket_lists: HashMap<IssueQuery, (std::time::Instant, Vec<IssueSummary>)>,
     pub(crate) issues_loading: bool,
     /// Why Jira didn't answer last time; `None` while it does (see `jira_status`).
     pub(crate) jira_trouble: Option<crate::jira_status::JiraTrouble>,
@@ -333,6 +336,7 @@ impl Hub {
             ticket_sort: TicketSort::Jira,
             issues: Vec::new(),
             assigned: Vec::new(),
+            ticket_lists: HashMap::new(),
             issues_loading: false,
             jira_trouble: None,
             tickets_synced: None,

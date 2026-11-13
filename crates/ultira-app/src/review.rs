@@ -3,6 +3,8 @@
 //! and the palette share. Its effect shows at once; when the provider refuses, it is undone and
 //! the refusal said plainly, and that PR (only it) is fetched again either way.
 
+use std::collections::HashMap;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Enter, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
@@ -169,6 +171,9 @@ pub(crate) struct ReviewState {
     tickets: u64,
     /// The composer's text field had focus at the last render.
     had_focus: bool,
+    /// What you wrote in a composer that closed unsent, by PR identity: the next composer on
+    /// the PR starts with it, however long after.
+    drafts: HashMap<String, String>,
 }
 
 impl Hub {
@@ -246,7 +251,15 @@ impl Hub {
                             this.toast_about(pr.repo.clone(), ToastKind::Failed, failed, None);
                             this.write_again(&pr, kind, text.to_string(), why, cx);
                         }
-                        None => this.toast_about(pr.repo.clone(), ToastKind::Failed, failed, None),
+                        // A rate limit or an outage passes: one click asks again, with the PR as it is then.
+                        None => {
+                            let (id, again, shown) = (pr.identity(), act.clone(), pr.clone());
+                            let retry = ToastAction::new("Retry", move |this, cx| {
+                                let target = this.pr_by_id(&id).cloned().unwrap_or_else(|| shown.clone());
+                                this.act_on_pr(&target, again.clone(), cx);
+                            });
+                            this.toast_about(pr.repo.clone(), ToastKind::Failed, failed, Some(retry));
+                        }
                     }
                 }
             }
@@ -301,6 +314,10 @@ impl Hub {
     fn write_again(&mut self, pr: &PullRequest, kind: Compose, text: String, why: String, cx: &mut Context<Self>) {
         if self.review.composer.as_ref().is_some_and(|open| open.pr.identity() != pr.identity() || !open.typed(cx).trim().is_empty()) {
             let kept = format!("Your {} on #{} is kept", kind.noun(), pr.number);
+            // Its draft too, unless you are writing on that PR: the toast's alone then.
+            if self.review.composer.as_ref().is_some_and(|open| open.pr.identity() != pr.identity()) {
+                self.review.drafts.insert(pr.identity(), text.clone());
+            }
             let (repo, pr) = (pr.repo.clone(), pr.clone());
             let again = ToastAction::new("Write again", move |this, cx| this.compose(&pr, kind.clone(), text.clone(), cx));
             self.toast_about(repo, ToastKind::Info, kept, Some(again));
@@ -484,8 +501,9 @@ impl Hub {
         self.open_composer(pr, kind, draft, cx);
     }
 
-    /// Opens the composer on the PR for `kind`, starting with `draft`. One already open on the
-    /// PR keeps what you typed there; any other is put away.
+    /// Opens the composer on the PR for `kind`, starting with `draft`, else with what you left
+    /// in the PR's last one. One already open on the PR keeps what you typed there; any other is
+    /// put away.
     pub(crate) fn open_composer(&mut self, pr: &PullRequest, kind: Compose, draft: String, cx: &mut Context<Self>) {
         match self.review.composer.as_mut() {
             Some(open) if open.pr.identity() == pr.identity() && draft.is_empty() && !open.typed(cx).trim().is_empty() => {
@@ -495,13 +513,16 @@ impl Hub {
             }
             _ => {
                 self.put_away_composer(cx);
+                let kept = self.review.drafts.remove(&pr.identity()).unwrap_or_default();
+                let draft = if draft.is_empty() { kept } else { draft };
                 self.review.composer = Some(Composer { pr: pr.clone(), kind, draft, text: None, _changes: None, focused: false, error: None });
             }
         }
         cx.notify();
     }
 
-    /// Closes the composer; a text it held comes back with the toast's Undo.
+    /// Closes the composer. A text it held is kept as the PR's draft, not only for as long as a
+    /// toast shows: the next composer there starts with it.
     fn put_away_composer(&mut self, cx: &App) {
         let Some(open) = self.review.composer.take() else { return };
         let text = open.typed(cx);
@@ -509,8 +530,9 @@ impl Hub {
             return;
         }
         let (pr, kind) = (open.pr, open.kind);
-        let (what, repo) = (format!("Discarded your {} on #{}", kind.noun(), pr.number), pr.repo.clone());
-        self.toast_about(repo, ToastKind::Info, what, Some(ToastAction::new("Undo", move |this, cx| this.compose(&pr, kind.clone(), text.clone(), cx))));
+        self.review.drafts.insert(pr.identity(), text);
+        let (what, repo) = (format!("Kept your {} on #{} for when you write there again", kind.noun(), pr.number), pr.repo.clone());
+        self.toast_about(repo, ToastKind::Info, what, Some(ToastAction::new("Reopen", move |this, cx| this.compose(&pr, kind.clone(), String::new(), cx))));
     }
 
     pub(crate) fn cancel_composer(&mut self, cx: &mut Context<Self>) {
@@ -731,8 +753,9 @@ impl Hub {
                         .child(ui::truncated(title).flex_1().text_size(px(15.)).font_semibold())
                         .child(ui::ghost_icon("composer-cancel", IconName::X).tooltip_key("Cancel", "Esc").on_click(cx.listener(|this, _, _, cx| this.cancel_composer(cx)))),
                 )
+                // All of it, scrolling when long: it's what you answer.
                 .when_some(quote, |el, quote| {
-                    el.child(div().pl_3().border_l_2().border_color(c(BORDER)).text_size(px(13.)).text_color(c(TEXT_MUTED)).line_clamp(2).child(quote))
+                    el.child(div().id("composer-quote").max_h(px(120.)).overflow_y_scroll().pl_3().border_l_2().border_color(c(BORDER)).text_size(px(13.)).text_color(c(TEXT_MUTED)).child(quote))
                 })
                 .child(Textarea::new(text))
                 .map(|el| match (&open.error, note) {
@@ -767,7 +790,7 @@ fn take_back_tip(provider: Provider, what: &str) -> String {
 }
 
 /// A comment as the preview lists it: who, when (or that it is on its way), the file it is
-/// about and what it says; `extra` ends its first line (Reply).
+/// about and all it says (the preview scrolls); `extra` ends its first line (Reply).
 fn comment_card(author: &str, when: SharedString, file: Option<&str>, text: &str, extra: Option<AnyElement>) -> Div {
     v_flex()
         .px_5()
@@ -783,7 +806,7 @@ fn comment_card(author: &str, when: SharedString, file: Option<&str>, text: &str
                 .children(extra),
         )
         .when_some(file, |el, file| el.child(ui::truncated(format!("on {file}")).text_size(px(12.)).text_color(c(TEXT_FAINT))))
-        .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).line_clamp(3).child(text.to_string()))
+        .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text.to_string()))
 }
 
 /// [`failure`], and whether only the reason of a change request didn't post: the request

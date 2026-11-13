@@ -12,7 +12,7 @@ use ultira_forge::{Found, PullRequest};
 use crate::hub::{Hub, View};
 use crate::jira_status::Trouble;
 use crate::progress::Next;
-use crate::pulls::{PrTab, pr_row, standing_summary, unavailable};
+use crate::pulls::{PrTab, pr_row, standing_summary};
 use crate::settings::SettingsSection;
 use crate::shell::{page_body, page_header};
 use crate::theme::{self, GREEN, TEXT, TEXT_FAINT, TEXT_MUTED, c};
@@ -97,7 +97,7 @@ impl Hub {
 
         let caption = |text: String| div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(text);
         // An overview card's caption: why its number is missing, else `known`.
-        let pr_caption = |found: &Found, known: String| match unavailable(found) {
+        let pr_caption = |found: &Found, known: String| match self.unavailable(found) {
             Some(note) => caption(note).text_color(c(theme::AMBER)),
             None if self.forges.is_empty() && self.forges_checked => caption("no provider connected".into()),
             None if !self.overview_known(found) => caption("loading…".into()),

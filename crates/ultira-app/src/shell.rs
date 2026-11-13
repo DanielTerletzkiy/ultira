@@ -27,7 +27,7 @@ impl Hub {
             (note, _) if doing > 0 => Some((doing.to_string(), format!("Tickets · {doing} in progress{}", note.map(|n| format!(" · {n}")).unwrap_or_default()))),
             _ => None,
         };
-        let prs = match (self.review_count(), crate::pulls::unavailable(&self.reviewing)) {
+        let prs = match (self.review_count(), self.unavailable(&self.reviewing)) {
             (None, Some(note)) => Some(("—".to_string(), format!("Pull requests · {note}"))),
             (Some(n), note) if n > 0 => Some((n.to_string(), format!("Pull requests · {n} need{} your review{}", if n == 1 { "s" } else { "" }, note.map(|n| format!(" · {n}")).unwrap_or_default()))),
             _ => None,
@@ -192,7 +192,7 @@ impl Hub {
             .filter(|i| !agent_keys.contains(&i.key) && !mentions.iter().any(|(k, _)| *k == i.key))
             .cloned()
             .collect();
-        let reviews_trouble = crate::pulls::unavailable(&self.reviewing);
+        let reviews_trouble = self.unavailable(&self.reviewing);
         let jira_trouble = self.jira_note();
         if agents.is_empty() && reviews.is_empty() && blocked.is_empty() && mentions.is_empty() && fresh.is_empty() && reviews_trouble.is_none() && jira_trouble.is_none() {
             return out;

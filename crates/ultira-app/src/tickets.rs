@@ -103,9 +103,15 @@ impl Hub {
                     }
                 }
                 match (&result, assigned) {
-                    (_, Some(Ok(assigned))) => this.assigned = assigned,
+                    (_, Some(Ok(assigned))) => {
+                        this.ticket_lists.insert(IssueQuery::Assigned, (std::time::Instant::now(), assigned.clone()));
+                        this.assigned = assigned;
+                    }
                     (Ok(issues), None) => this.assigned = issues.clone(),
                     _ => {}
+                }
+                if let Ok(issues) = &result {
+                    this.ticket_lists.insert(query, (std::time::Instant::now(), issues.clone()));
                 }
                 if this.query != query {
                     return;
@@ -246,9 +252,16 @@ impl Hub {
         });
     }
 
+    /// How old the list shown is, while Jira doesn't answer: each view has its own answer.
+    fn list_age(&self) -> Option<String> {
+        self.jira_trouble.as_ref()?;
+        Some(ui::since(self.ticket_lists.get(&self.query)?.0.elapsed()))
+    }
+
+    /// Shows the view's last answer until Jira gives a new one (or doesn't).
     pub(crate) fn set_query(&mut self, query: IssueQuery, cx: &mut Context<Self>) {
         self.query = query;
-        self.issues.clear();
+        self.issues = self.ticket_lists.get(&query).map(|(_, list)| list.clone()).unwrap_or_default();
         self.load_issues(cx);
     }
 
@@ -393,7 +406,7 @@ impl Hub {
             .child(
                 ui::card_header(self.query.label(), {
                     let count = if shown == self.issues.len() { ui::count(shown, "ticket") } else { format!("{shown} of {}", ui::count(self.issues.len(), "ticket")) };
-                    match self.tickets_age() {
+                    match self.list_age() {
                         _ if self.issues.is_empty() && note.is_some() => String::new(),
                         Some(age) => format!("{count} · as of {age}"),
                         None => count,
@@ -481,9 +494,10 @@ impl Hub {
     }
 
     /// The ticket you opened is still loading, and its own page says so
-    /// ([`Hub::render_ticket_loading`]) rather than the list meanwhile.
+    /// ([`Hub::render_ticket_loading`]) rather than the list meanwhile. A reload of the ticket
+    /// already shown keeps its page: the comment box you may be typing in stays put.
     pub(crate) fn ticket_loading_shown(&self) -> bool {
-        self.ticket_open && self.issue_loading.is_some() && self.issue_loading == self.selected_issue
+        self.ticket_open && self.issue_loading.is_some() && self.issue_loading == self.selected_issue && self.current_issue().is_none()
     }
 
     /// The page of a ticket that is still loading (opened from a link, the sidebar or Cmd-K):

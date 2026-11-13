@@ -466,8 +466,14 @@ pub fn table_row(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .border_t_1()
         .border_color(c(theme::BORDER_SUBTLE))
         .cursor_pointer()
-        .when(selected, |el| el.bg(c(HOVER)))
+        .when(selected, selected_row)
         .hover(|el| el.bg(c(HOVER)))
+}
+
+/// The row the keys (j/k, Enter) act on: an accent bar on its left, never to be mistaken for
+/// the one under the pointer.
+pub fn selected_row<E: Styled>(el: E) -> E {
+    el.bg(c(SELECTED)).shadow(vec![BoxShadow::new(px(3.), px(0.), c(theme::accent())).inset()])
 }
 
 /// Amber notice for providers that didn't answer, e.g. "Bitbucket Cloud: too many requests (429)…".

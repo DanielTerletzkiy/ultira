@@ -227,6 +227,7 @@ impl Hub {
             if this.config.jira.as_ref() != Some(&config) {
                 this.issues.clear();
                 this.assigned.clear();
+                this.ticket_lists.clear();
                 this.tickets_synced = None;
             }
             this.config.jira = Some(config.clone());
@@ -248,6 +249,7 @@ impl Hub {
         self.tickets_synced = None;
         self.issues.clear();
         self.assigned.clear();
+        self.ticket_lists.clear();
         self.issue = None;
         self.context = None;
         self.toast(ToastKind::Done, "Jira disconnected, its token removed from the keychain", None);

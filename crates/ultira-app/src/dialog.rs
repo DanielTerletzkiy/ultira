@@ -31,6 +31,8 @@ pub struct PrDialog {
     unpushed: Option<usize>,
     /// Commits the target lacks, as (target, count): with none there is nothing to review.
     ahead: Option<(String, u32)>,
+    /// Uncommitted files where the branch is checked out (`" M src/a.rs"`): the PR won't have them.
+    uncommitted: Vec<String>,
     pub(crate) busy: bool,
     error: Option<SharedString>,
     pub(crate) modal: ModalFocus,
@@ -70,6 +72,8 @@ impl Hub {
         };
         let unpushed = ultira_git::unpushed(&p.path, &branch);
         let ahead = ultira_git::ahead_of(&p.path, &branch, &default_target).ok().map(|n| (default_target.clone(), n));
+        let checkout = p.status.as_ref().and_then(|s| s.worktree_for(&branch)).map(|w| w.path.clone());
+        let uncommitted = checkout.and_then(|path| ultira_git::changed_files(&path)).unwrap_or_default();
         let title = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let modal = ModalFocus::new(cx).first(title.read(cx).focus_handle(cx));
         self.pr_dialog = Some(PrDialog {
@@ -82,6 +86,7 @@ impl Hub {
             draft: false,
             unpushed,
             ahead,
+            uncommitted,
             busy: false,
             error: None,
             modal,
@@ -247,6 +252,7 @@ impl Hub {
                                         .child("Open as draft"),
                                 )
                                 .when_some(push_note, |el, note| el.child(ui::faint(note)))
+                                .when(!dialog.uncommitted.is_empty(), |el| el.child(uncommitted_note(&dialog.uncommitted)))
                                 .when(ahead == Some(0), |el| el.child(div().text_size(px(13.)).text_color(c(AMBER)).child(nothing_to_review(&dialog.source, &target))))
                                 .when(!supported, |el| {
                                     el.child(div().text_size(px(13.)).text_color(c(RED)).child(format!(
@@ -316,6 +322,22 @@ pub(crate) fn open_pull_request(path: &Path, repo: &RepoRef, forges: &Forges, pr
             text.strip_prefix("HTTP 400: ").or(text.strip_prefix("HTTP 422: ")).map_or(text.clone(), |t| format!("{} said: {t}", repo.provider.label()))
         }
     })
+}
+
+/// Only commits are pushed: what is still uncommitted where the branch is checked out stays out
+/// of the PR, which is easy to miss when an agent did the work.
+fn uncommitted_note(files: &[String]) -> impl IntoElement {
+    const SHOWN: usize = 4;
+    v_flex()
+        .gap_1()
+        .text_size(px(13.))
+        .text_color(c(AMBER))
+        .child(format!("{} where the branch is checked out won't be in the PR. Commit them first to include them.", ui::count(files.len(), "uncommitted file")))
+        .children(files.iter().take(SHOWN).map(|f| {
+            let (what, path) = crate::agents::file_change(f);
+            ui::truncated(format!("{what} {path}")).pl_2().text_color(c(TEXT_MUTED))
+        }))
+        .when(files.len() > SHOWN, |el| el.child(div().pl_2().text_color(c(TEXT_MUTED)).child(format!("and {} more", files.len() - SHOWN))))
 }
 
 fn nothing_to_review(source: &str, target: &str) -> String {

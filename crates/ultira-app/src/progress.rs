@@ -68,8 +68,9 @@ impl Hub {
         let has_pr = prs.iter().any(|p| p.state != PrState::Declined);
         let merged = prs.iter().any(|p| p.state == PrState::Merged);
         let open = prs.iter().find(|p| p.state.is_open());
-        // A pushed branch without commits of its own has nothing on origin to review.
-        let pushed = has_pr || branches.iter().any(|b| live(b) && !info(b).empty);
+        // A pushed branch without commits of its own has nothing on origin to review, and one
+        // with commits origin lacks is still to push, as "Next up" says.
+        let pushed = has_pr || branches.iter().any(|b| live(b) && !info(b).empty && self.to_push(b.0, &b.1) == 0);
         let steps = [
             ("Branch", has_pr || !branches.is_empty()),
             ("Push", pushed),

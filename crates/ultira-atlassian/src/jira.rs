@@ -18,7 +18,7 @@ const ISSUE_FIELDS: &[&str] = &[
 ];
 
 /// Saved searches offered in the ticket list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IssueQuery {
     Assigned,
     Reported,

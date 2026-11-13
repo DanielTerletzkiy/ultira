@@ -307,8 +307,9 @@ impl Hub {
                 let new: Vec<u32> = live.iter().filter(|a| a.surface == Surface::Cli).filter_map(|a| a.pid).filter(|pid| !known.contains(pid)).collect();
                 let terminals = if new.is_empty() { Vec::new() } else { ultira_agents::terminal_apps(&new) };
                 // Sessions shown as running whose processes still run them: one that exited may
-                // have left its number to another program.
-                let running: HashSet<String> = shown.iter().filter(|a| ultira_agents::runs(a)).map(|a| a.session_id.clone()).collect();
+                // have left its number to another program. One whose folder went away has nothing
+                // left to work in, like those in `gone`.
+                let running: HashSet<String> = shown.iter().filter(|a| a.cwd.exists() && ultira_agents::runs(a)).map(|a| a.session_id.clone()).collect();
                 (live, gone, reread(ended), reread(left), running, terminals)
             },
             |this, (live, gone, ended, left, running, terminals), cx| {
@@ -1224,7 +1225,7 @@ impl Hub {
 }
 
 /// A `git status --short` line as (what happened, path): `"?? notes.md"` is a new file.
-fn file_change(line: &str) -> (&'static str, &str) {
+pub(crate) fn file_change(line: &str) -> (&'static str, &str) {
     let (code, path) = (line.get(..2).unwrap_or(""), line.get(3..).unwrap_or(line));
     let what = match code {
         "??" => "new",

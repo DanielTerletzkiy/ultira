@@ -6,6 +6,7 @@
 //! Claude app, a terminal that takes no typing, a prompt that never reached it) the row says so
 //! and offers the way there instead, and so does its notification.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::IconName;
@@ -115,6 +116,9 @@ pub(crate) struct Answering {
     /// The session whose reply box a notification's Reply… asked for, opened at the next render:
     /// focusing its field needs the window.
     reply_asked: Option<String>,
+    /// Requests answered from Ultira: a second answer from a stale notification says where the
+    /// first one came from.
+    answered_here: HashSet<u64>,
 }
 
 impl Answering {
@@ -217,10 +221,12 @@ impl Hub {
 
     fn decide(&mut self, agent: &Agent, id: u64, verdict: Verdict, cx: &mut App) {
         let Some(at) = self.answering.asks.iter().position(|a| a.id == id && a.session_id == agent.session_id) else {
-            self.toast(ToastKind::Info, "That prompt was answered meanwhile, in its session", None);
+            let place = if self.answering.answered_here.contains(&id) { "here in Ultira: nothing more was sent" } else { "in its session" };
+            self.toast(ToastKind::Info, format!("That prompt was answered already, {place}"), None);
             return;
         };
         let ask = self.answering.asks.remove(at);
+        self.answering.answered_here.insert(id);
         crate::sandbox::dismiss_notification(cx, &ask.link().tag());
         if self.answering.composer.as_ref().is_some_and(|c| c.purpose == Purpose::DenyNote(id)) {
             self.answering.composer = None;

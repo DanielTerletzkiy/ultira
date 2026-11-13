@@ -30,6 +30,10 @@ pub(crate) type AfterCheckout = Box<dyn FnOnce(&mut Hub, &mut Context<Hub>)>;
 enum Way {
     /// As [`RepoStatus::checkout_plan`] says.
     Plan(Switching),
+    /// A switch, or the branch where it already is, as the plan the user saw said. Should git
+    /// now want a new worktree (changes the watcher hadn't caught yet), nothing happens and the
+    /// user is asked after all.
+    Switch(Switching),
     /// Stash the main checkout's changes and switch it.
     Stash,
     /// A new worktree, asked for by name: the main checkout stays as it is.
@@ -79,7 +83,7 @@ impl Hub {
             // An agent works there, whatever else: its files never change under it.
             Plan::NewWorktree(_) if self.switching(index) == Switching::Never => NewWorktreeReason::MainCheckoutBusy,
             Plan::NewWorktree(reason) => reason,
-            _ => return self.checkout(index, branch, Way::Plan(self.switching(index)), open, then, cx),
+            _ => return self.checkout(index, branch, Way::Switch(self.switching(index)), open, then, cx),
         };
         let (path, name) = (p.path.clone(), p.name.clone());
         let current = p.branch().unwrap_or("a detached HEAD").to_string();
@@ -95,6 +99,7 @@ impl Hub {
                 // An agent may have started in the main checkout while the question was open.
                 let way = match way {
                     Way::Plan(_) | Way::Stash if this.switching(index) == Switching::Never => Way::Plan(Switching::Never),
+                    Way::Switch(_) if this.switching(index) == Switching::Never => Way::Switch(Switching::Never),
                     way => way,
                 };
                 this.checkout(index, branch, way, open, then.take(), cx);
@@ -112,7 +117,7 @@ impl Hub {
                 let files = ui::count(n, "untracked file");
                 Confirm::new(about, IconName::TriangleAlert, AMBER, format!("Take {files} to {branch}?"), format!("{name} · on {current}"), "New worktree")
                     .note(format!("Git keeps untracked files when it switches branches, so they would show up on {branch} as if they belonged there. {worktree_note}"))
-                    .alternative("Switch anyway", way(Way::Plan(Switching::CarryUntracked)))
+                    .alternative("Switch anyway", way(Way::Switch(Switching::CarryUntracked)))
             }
             reason => Confirm::new(about, IconName::FolderGit2, AMBER, format!("Open {branch} in a new worktree?"), format!("{}.", self.worktree_reason(index, reason)), "New worktree")
                 .note(worktree_note),
@@ -149,18 +154,31 @@ impl Hub {
             cx,
             move || {
                 let result = match way {
-                    Way::Plan(switching) => ultira_git::checkout_branch(&work_repo, &work_branch, switching, None),
-                    Way::Stash => ultira_git::stash_and_switch(&work_repo, &work_branch),
-                    Way::Worktree => ultira_git::checkout_branch(&work_repo, &work_branch, Switching::Never, None),
+                    Way::Plan(switching) => Some(ultira_git::checkout_branch(&work_repo, &work_branch, switching, None)),
+                    Way::Switch(switching) => match ultira_git::status(&work_repo) {
+                        Ok(now) if matches!(now.checkout_plan(&work_branch, switching), Plan::NewWorktree(_)) => None,
+                        _ => Some(ultira_git::checkout_branch(&work_repo, &work_branch, switching, None)),
+                    },
+                    Way::Stash => Some(ultira_git::stash_and_switch(&work_repo, &work_branch)),
+                    Way::Worktree => Some(ultira_git::checkout_branch(&work_repo, &work_branch, Switching::Never, None)),
                 };
                 // Changes stashed when you left this branch wait for you here.
-                let waiting = result.as_ref().is_ok_and(|o| matches!(o.checkout, Checkout::Switched(_))).then(|| ultira_git::left_stash(&work_repo, &work_branch)).flatten();
+                let waiting = result.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|o| matches!(o.checkout, Checkout::Switched(_))).then(|| ultira_git::left_stash(&work_repo, &work_branch)).flatten();
                 (result, waiting, scan::project(&catalog, &work_repo))
             },
             move |this, (result, waiting, refreshed), cx| {
                 this.settle_message(&busy);
                 // By path: a rescan meanwhile (a folder hidden or added) moves the projects around.
                 let at = this.projects.iter().position(|p| p.path == repo);
+                let Some(result) = result else {
+                    // The checkout changed since the user looked: ask about it as it is now.
+                    this.put_project(refreshed);
+                    this.apply_filter(cx);
+                    if let Some(at) = this.projects.iter().position(|p| p.path == repo) {
+                        this.get_branch(at, branch, open, then, cx);
+                    }
+                    return;
+                };
                 // Described before the refresh: the reason is about the checkout as it was.
                 let result = result.map(|opened| {
                     let how = match &opened.checkout {

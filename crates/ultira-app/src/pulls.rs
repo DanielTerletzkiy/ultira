@@ -989,7 +989,7 @@ impl Hub {
                     IconName::Eye,
                     "Needs your review",
                     self.review_count_label(),
-                    match unavailable(&self.reviewing) {
+                    match self.unavailable(&self.reviewing) {
                         Some(note) => caption(note).text_color(c(theme::AMBER)),
                         None => caption(format!("of {asked} asking you{}", self.reviews_age().map(|age| format!(" · updated {age}")).unwrap_or_default())),
                     },
@@ -1003,7 +1003,7 @@ impl Hub {
                     IconName::GitPullRequest,
                     "Opened by you",
                     self.overview_count(&self.mine),
-                    match unavailable(&self.mine) {
+                    match self.unavailable(&self.mine) {
                         Some(note) => caption(note).text_color(c(theme::AMBER)),
                         None => caption(standing_summary(open_mine.iter().copied())),
                     },
@@ -1159,7 +1159,7 @@ impl Hub {
                 let review = queues[i].or_else(|| self.review_of(pr));
                 rows.push(
                     pr_row(i, pr, review, preview.is_none(), &me)
-                        .when(selected || previewed, |el| el.bg(c(theme::SELECTED)))
+                        .when(selected || previewed, ui::selected_row)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.pr_cursor = Some(id.clone());
                             this.preview_pr(id.clone(), cx);
@@ -1464,8 +1464,23 @@ impl Hub {
     /// "rate limited · retrying at 14:32" while a connected provider's lists don't answer.
     pub(crate) fn provider_trouble(&self, provider: Provider) -> Option<String> {
         let error = [&self.reviewing, &self.mine].into_iter().find_map(|found| found.failed.iter().zip(&found.errors).find(|(p, _)| **p == provider).map(|(_, e)| e))?;
+        Some(self.trouble_note(error.contains("(429)")))
+    }
+
+    /// "Bitbucket Cloud rate limited · retrying at 14:32" while a provider of `found` doesn't
+    /// answer: the same words and time as the PR page's header.
+    pub(crate) fn unavailable(&self, found: &Found) -> Option<String> {
+        if found.errors.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = found.failed.iter().map(|p| p.label()).collect();
+        let names = if names.is_empty() { "A provider".to_string() } else { names.join(", ") };
+        Some(format!("{names} {}", self.trouble_note(found.errors.iter().all(|e| e.contains("(429)")))))
+    }
+
+    fn trouble_note(&self, rate_limited: bool) -> String {
         let retry = self.next_check.map_or("retrying".into(), ui::retry_note);
-        Some(if error.contains("(429)") { format!("rate limited · {retry}") } else { format!("unavailable · {retry}") })
+        if rate_limited { format!("rate limited · {retry}") } else { format!("unavailable · {retry}") }
     }
 
     /// A provider's Settings status: its login, unless its lists don't answer right now.
@@ -1722,14 +1737,6 @@ pub(crate) fn write_hint(err: &anyhow::Error, provider: Provider) -> String {
     }
 }
 
-/// "Bitbucket Cloud unavailable · retrying" while a provider of `found` doesn't answer.
-pub(crate) fn unavailable(found: &Found) -> Option<String> {
-    if found.errors.is_empty() {
-        return None;
-    }
-    let names: Vec<&str> = found.failed.iter().map(|p| p.label()).collect();
-    Some(format!("{} unavailable · retrying", if names.is_empty() { "A provider".to_string() } else { names.join(", ") }))
-}
 
 /// Provider row for Settings: status dot + message.
 pub(crate) fn status_line(status: Option<&ForgeStatus>) -> impl IntoElement {

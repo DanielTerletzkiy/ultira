@@ -127,10 +127,11 @@ impl Hub {
     /// shows tickets from an earlier answer), and where to fix it.
     pub(crate) fn render_jira_trouble(&self, id: &'static str, stale: bool, cx: &mut Context<Self>) -> Option<Div> {
         let t = self.jira_trouble.as_ref()?;
+        // An error status already names Jira ("Jira returned 503: …"); the network doesn't.
+        let outage = t.trouble == Trouble::Down && t.detail.starts_with("Jira");
         let headline = match t.trouble {
             Trouble::Rejected => "Jira doesn't accept the saved token any more (401)".to_string(),
-            // An error status already names Jira ("Jira returned 503: …"); the network doesn't.
-            Trouble::Down if t.detail.starts_with("Jira") => t.detail.to_string(),
+            Trouble::Down if outage => t.detail.to_string(),
             Trouble::Down => format!("Jira didn't answer: {}", t.detail),
             Trouble::Forbidden | Trouble::RateLimited => t.detail.to_string(),
         };
@@ -139,8 +140,9 @@ impl Hub {
             (Trouble::Rejected, Some(shown)) => format!("{shown}. Paste a new API token in Settings."),
             (Trouble::Rejected, None) => "Paste a new API token in Settings to see your tickets.".to_string(),
             (Trouble::Forbidden, shown) => {
-                // Background checks don't ask again after a 403 (see `jira_resting`).
-                let fix = "Check the email and API token in Settings, or log in to Jira in a browser once, then refresh.";
+                // Background checks don't ask again after a 403 (see `jira_resting`): only this
+                // page's refresh does, and the notice shows on Home and Tickets only.
+                let fix = "Check the email and API token in Settings, or log in to Jira in a browser once, then refresh this page (⌘R).";
                 shown.map_or(fix.to_string(), |shown| format!("{shown}. {fix}"))
             }
             (_, shown) => format!("{}; Ultira is {}.", shown.unwrap_or_else(|| "Your tickets show up once it answers".into()), ui::retry_note(t.retry_at)),
@@ -164,8 +166,9 @@ impl Hub {
                         .text_color(c(AMBER))
                         .child(Icon::new(IconName::TriangleAlert).small().mt(px(2.)))
                         .child(div().flex_1().min_w_0().child(headline))
-                        // Nothing to fix in Settings about a rate limit.
-                        .when(t.trouble != Trouble::RateLimited, |el| {
+                        // Nothing to fix in Settings about a rate limit or Jira's own outage;
+                        // no answer at all may be a wrong site address.
+                        .when(t.trouble != Trouble::RateLimited && !outage, |el| {
                             el.child(ui::outline_button(id, None, "Fix in Settings").h(px(26.)).text_size(px(13.)).on_click(cx.listener(|this, _, _, cx| this.fix_jira_in_settings(cx))))
                         }),
                 )
