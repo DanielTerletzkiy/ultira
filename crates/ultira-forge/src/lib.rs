@@ -8,6 +8,7 @@ mod bitbucket_server;
 pub mod dev_status;
 mod github;
 mod http;
+mod merge_checks;
 mod remote;
 mod review;
 
@@ -17,6 +18,7 @@ pub use bitbucket_cloud::BitbucketCloud;
 pub use bitbucket_server::BitbucketServer;
 pub use github::GitHub;
 pub use http::Rejected;
+pub use merge_checks::{CheckKind, CheckStatus, MergeCheck, MergeChecks, MergeRefused};
 pub use remote::{Provider, RepoRef};
 pub use review::ReasonNotPosted;
 
@@ -93,6 +95,8 @@ pub struct PullRequest {
     pub from_fork: bool,
     /// Who merged or declined it (a display name or login), where the provider's details say.
     pub closed_by: Option<String>,
+    /// The provider's own merge checks (open, non-draft PRs with details).
+    pub merge_checks: MergeChecks,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -182,6 +186,7 @@ impl PullRequest {
         self.build = earlier.build;
         self.checks = earlier.checks.clone();
         self.open_tasks = earlier.open_tasks.clone();
+        self.merge_checks = earlier.merge_checks.clone();
         self.head = self.head.take().or_else(|| earlier.head.clone());
         self.source_branch = self.source_branch.take().or_else(|| earlier.source_branch.clone());
         self.target_branch = self.target_branch.take().or_else(|| earlier.target_branch.clone());
@@ -199,22 +204,42 @@ impl PullRequest {
     }
 
     /// Where the PR stands, as one answer. Without details (build and tasks unknown) an approved
-    /// PR is never called ready: it waits for its build as far as Ultira knows.
+    /// PR is never called ready: it waits for its build as far as Ultira knows. Ready means the
+    /// provider's merge checks were read and every one passes; unread ones leave it at
+    /// [`Standing::ChecksUnknown`].
     pub fn standing(&self) -> Standing {
+        self.standing_with(true)
+    }
+
+    /// Whether Merge may try: it is ready, or only the provider's merge checks are unknown, or
+    /// only checks the provider doesn't enforce fail (it would merge, as its own page would).
+    pub fn mergeable(&self) -> bool {
+        matches!(self.standing_with(false), Standing::Ready | Standing::ChecksUnknown)
+    }
+
+    /// `strict`: a failed merge check counts even where the provider doesn't enforce it.
+    fn standing_with(&self, strict: bool) -> Standing {
         match self.state {
             PrState::Draft => return Standing::Draft,
             PrState::Merged => return Standing::Merged,
             PrState::Declined => return Standing::Declined,
             PrState::Open => {}
         }
+        let build_running = self.build.is_some_and(|b| b.state == BuildState::Running);
         let failed = self.build.is_some_and(|b| b.state == BuildState::Failed);
         let tasks_open = self.tasks.is_some_and(|t| t.open > 0);
-        if failed || tasks_open || self.reviewers.iter().any(|r| r.review == Review::ChangesRequested) {
+        let stopping = self.merge_checks.stopping(strict);
+        // A check still running, or "needs a passing build" while one runs, waits for the build.
+        let waits = |c: &&MergeCheck| c.status == CheckStatus::Pending || (c.kind == CheckKind::Builds && build_running);
+        let blocks = stopping.iter().any(|c| c.kind != CheckKind::Approvals && !waits(c));
+        if failed || tasks_open || blocks || self.reviewers.iter().any(|r| r.review == Review::ChangesRequested) {
             Standing::Blocked
-        } else if self.approvers().is_empty() {
+        } else if self.approvers().is_empty() || stopping.iter().any(|c| c.kind == CheckKind::Approvals) {
             Standing::WaitingForReview
-        } else if !self.details || self.build.is_some_and(|b| b.state == BuildState::Running) {
+        } else if !self.details || build_running || stopping.iter().any(waits) {
             Standing::WaitingForBuild
+        } else if self.merge_checks.known().is_none_or(|checks| checks.iter().any(|c| c.status == CheckStatus::Unknown)) {
+            Standing::ChecksUnknown
         } else {
             Standing::Ready
         }
@@ -245,13 +270,18 @@ impl PullRequest {
 /// Where an open PR stands: what happens next, one answer per PR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Standing {
-    /// Changes requested, a failed build or open tasks.
+    /// Changes requested, a failed build, open tasks or a failing merge check other than
+    /// approvals.
     Blocked,
-    /// Approved, nothing blocks it and its build passed (or it has none).
+    /// Approved, nothing blocks it, its build passed (or it has none) and every one of the
+    /// provider's merge checks passes.
     Ready,
+    /// Like [`Standing::Ready`] as far as Ultira sees, but the provider's merge checks couldn't
+    /// be read: it may still refuse the merge.
+    ChecksUnknown,
     /// Approved and unblocked; the build is still running.
     WaitingForBuild,
-    /// Nobody approved it yet.
+    /// Nobody approved it yet, or not as many as its merge checks ask for.
     WaitingForReview,
     Draft,
     Merged,
@@ -383,6 +413,7 @@ impl PullRequest {
             self.build = other.build;
             self.checks = other.checks;
             self.open_tasks = other.open_tasks;
+            self.merge_checks = other.merge_checks;
             self.comments = other.comments.or(self.comments);
             self.details = other.details;
         }
@@ -556,14 +587,44 @@ impl Forges {
 
     /// Merges the PR with `strategy` (as [`Forges::merge_strategy`] named it to you), only while
     /// its head is still the commit Ultira showed: commits pushed since were never reviewed here.
+    ///
+    /// When the provider refuses, its merge checks are read again: the error is then a
+    /// [`MergeRefused`] naming the check that fails, with the checks as they are now.
     pub fn merge(&self, pr: &PullRequest, strategy: &MergeStrategy) -> anyhow::Result<()> {
         let Some(head) = pr.head.as_deref() else { anyhow::bail!("its latest commit isn't known: refresh and try again") };
-        match pr.provider {
+        let result = match pr.provider {
             Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.merge(pr, head, strategy)),
             Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.merge(pr, head, strategy)),
             Provider::GitHub => self.github.as_ref().map(|c| c.merge(pr, head, strategy)),
         }
-        .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()))
+        .unwrap_or_else(|| anyhow::bail!("{} is not connected", pr.provider.label()));
+        let Err(err) = result else { return Ok(()) };
+        let text = format!("{err:#}");
+        // A moved head, a refused login, a rate limit or an outage say all there is to say.
+        if err.is::<Rejected>() || text == head_moved().to_string() || text.contains("(403)") || text.contains("(429)") || text.starts_with("HTTP 5") {
+            return Err(err);
+        }
+        let said = merge_checks::without_code(&text);
+        let checks = match self.merge_checks(pr)? {
+            // Unreadable now: what the refusal itself names ("1 failed merge check: 2+ approvals").
+            MergeChecks::Unknown(why) => merge_checks::named_in(&said).unwrap_or(MergeChecks::Unknown(why)),
+            checks => checks,
+        };
+        Err(MergeRefused { provider: pr.provider, checks, said }.into())
+    }
+
+    /// The provider's merge checks for the PR as they are now (see [`MergeChecks`]); ones it
+    /// won't show are [`MergeChecks::Unknown`], with why.
+    pub fn merge_checks(&self, pr: &PullRequest) -> anyhow::Result<MergeChecks> {
+        let read = match pr.provider {
+            Provider::BitbucketCloud => self.bitbucket_cloud.as_ref().map(|c| c.merge_checks(pr)),
+            Provider::BitbucketServer => self.bitbucket_server.as_ref().map(|c| c.merge_checks(pr)),
+            Provider::GitHub => self.github.as_ref().map(|c| c.merge_checks(pr)),
+        };
+        match read {
+            Some(read) => Ok(read.unwrap_or_else(|e| MergeChecks::Unknown(merge_checks::unknown_because(&e)))),
+            None => anyhow::bail!("{} is not connected", pr.provider.label()),
+        }
     }
 
     /// Fills in reviewers' verdicts, tasks and build status for up to 60 PRs, in parallel.
@@ -779,6 +840,7 @@ mod tests {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+            merge_checks: MergeChecks::default(),
         }
     }
 
@@ -879,6 +941,9 @@ mod tests {
         let mut p = pr("https://x/1", PrState::Open, "");
         p.details = true;
         p.reviewers = vec![reviewer("Alex", Review::Approved), reviewer("Maria", Review::Pending)];
+        assert_eq!(p.standing(), Standing::ChecksUnknown, "one approval, but the provider's merge checks weren't read");
+        assert!(p.mergeable(), "Merge may try: the provider decides");
+        p.merge_checks = MergeChecks::Known(Vec::new());
         assert_eq!(p.standing(), Standing::Ready, "one approval, nothing blocks");
         p.build = Some(Build { state: BuildState::Running, passed: 1, total: 2 });
         assert_eq!(p.standing(), Standing::WaitingForBuild);
@@ -913,6 +978,37 @@ mod tests {
         assert!(Queue::Updated.needs_you() && !Queue::WaitingOnAuthor.needs_you());
         p.state = PrState::Draft;
         assert_eq!(p.queue(&me, None), Queue::Draft);
+    }
+
+    /// check24/thv-infrastructure #192: build passed, one approval of the two its branch asks
+    /// for. Ultira called it "Ready to merge"; Bitbucket refused the merge.
+    #[test]
+    fn needing_a_second_approval_is_not_ready() {
+        let mut p = pr("https://bitbucket.org/check24/thv-infrastructure/pull-requests/192", PrState::Open, "");
+        p.provider = Provider::BitbucketCloud;
+        p.details = true;
+        p.reviewers = vec![reviewer("Jonas", Review::Approved), reviewer("Priya", Review::Pending), reviewer("Alex", Review::Pending)];
+        p.build = Some(Build { state: BuildState::Passed, passed: 1, total: 1 });
+        p.merge_checks = MergeChecks::Known(merge_checks::parse_cloud(&merge_checks::tests::pr_192()));
+        assert_eq!(p.standing(), Standing::WaitingForReview, "never Ready while a check fails");
+        assert!(!p.mergeable(), "Merge isn't offered: Bitbucket enforces the check");
+        assert_eq!(p.merge_checks.summary(false).as_deref(), Some("Needs 2 approvals (has 1)"));
+        p.reviewers[1].review = Review::Approved;
+        p.merge_checks = MergeChecks::Known(merge_checks::parse_cloud(&serde_json::json!({ "values": [] })));
+        assert_eq!(p.standing(), Standing::Ready, "read again after the second approval: all pass");
+
+        // A check that isn't approvals blocks; an unknown one keeps it from Ready only.
+        let check = |kind, status, blocking| MergeCheck { kind, name: "x".into(), status, blocking, problem: None, precondition: false };
+        p.merge_checks = MergeChecks::Known(vec![check(CheckKind::CommitsBehind, CheckStatus::Failed, true)]);
+        assert_eq!(p.standing(), Standing::Blocked);
+        p.merge_checks = MergeChecks::Known(vec![check(CheckKind::Comments, CheckStatus::Failed, false)]);
+        assert_eq!((p.standing(), p.mergeable()), (Standing::Blocked, true), "not enforced: not ready, but Bitbucket would merge it");
+        p.merge_checks = MergeChecks::Known(vec![check(CheckKind::Builds, CheckStatus::Pending, true)]);
+        assert_eq!(p.standing(), Standing::WaitingForBuild);
+        p.merge_checks = MergeChecks::Known(vec![check(CheckKind::Conflicts, CheckStatus::Unknown, false)]);
+        assert_eq!(p.standing(), Standing::ChecksUnknown);
+        p.merge_checks = MergeChecks::Unknown("403".into());
+        assert_eq!((p.standing(), p.mergeable()), (Standing::ChecksUnknown, true));
     }
 
     fn reviewer(name: &str, review: Review) -> Reviewer {

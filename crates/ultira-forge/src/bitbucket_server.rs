@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, Call, encode};
+use crate::merge_checks::{self, MergeChecks};
 use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, ReasonNotPosted, RepoRef, Review, Reviewer, Tasks, parallel};
 
 pub struct BitbucketServer {
@@ -106,7 +107,16 @@ impl BitbucketServer {
                 .collect();
             pr.build = Build::combine(pr.checks.iter().map(|c| c.state));
         }
+        pr.merge_checks = match pr.state {
+            PrState::Open => self.merge_checks(pr).unwrap_or_else(|e| MergeChecks::Unknown(merge_checks::unknown_because(&e))),
+            _ => MergeChecks::NotLoaded,
+        };
         Ok(())
+    }
+
+    /// Whether Bitbucket would merge it now, and the vetoes of the checks that fail.
+    pub fn merge_checks(&self, pr: &PullRequest) -> Result<MergeChecks> {
+        Ok(MergeChecks::Known(merge_checks::parse_server(&self.get(&format!("{}/merge", Self::pr_path(pr)))?)))
     }
 
     /// The latest comments, newest first, from the PR's activity.
@@ -319,6 +329,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         open_tasks: Vec::new(),
         from_fork: v["fromRef"]["repository"]["id"].as_u64().is_some_and(|from| Some(from) != repo["id"].as_u64()),
         closed_by: None,
+        merge_checks: MergeChecks::NotLoaded,
     })
 }
 

@@ -11,7 +11,7 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use crate::theme::px;
-use ultira_forge::{BuildState, Comment, Forges, Found, PrState, Provider, PullRequest, ReasonNotPosted, Review, Reviewer, Standing};
+use ultira_forge::{BuildState, Comment, Forges, Found, PrState, Provider, PullRequest, ReasonNotPosted, Review, Reviewer};
 
 use crate::confirm::Confirm;
 use crate::hub::{Hub, View};
@@ -360,7 +360,7 @@ impl Hub {
     }
 
     /// Changes every copy of the PR Ultira holds: the overview lists and the tickets' lookups.
-    fn edit_pr(&mut self, id: &str, change: impl Fn(&mut PullRequest)) {
+    pub(crate) fn edit_pr(&mut self, id: &str, change: impl Fn(&mut PullRequest)) {
         for found in [&mut self.mine, &mut self.reviewing].into_iter().chain(self.ticket_prs.values_mut()) {
             found.pull_requests.iter_mut().filter(|pr| pr.identity() == id).for_each(&change);
         }
@@ -620,7 +620,7 @@ impl Hub {
         };
         let mut buttons = Vec::new();
         if self.is_mine(pr) {
-            if pr.standing() == Standing::Ready {
+            if pr.mergeable() {
                 buttons.push(act(ui::accent_button("preview-merge", Some(IconName::GitMerge), "Merge"), Hub::merge_pr, cx).tooltip_key("Merge it (asks first)", "M"));
             }
             if pr.state == PrState::Draft {

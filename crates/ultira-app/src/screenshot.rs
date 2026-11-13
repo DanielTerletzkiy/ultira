@@ -215,6 +215,7 @@ fn demo_prs(key: &str) -> ultira_forge::Found {
         open_tasks: Vec::new(),
         from_fork: false,
         closed_by: None,
+        merge_checks: Default::default(),
     };
     let mut found = ultira_forge::Found::default();
     found.merge([
@@ -263,6 +264,7 @@ fn demo_reviews() -> ultira_forge::Found {
         open_tasks: Vec::new(),
         from_fork: false,
         closed_by: None,
+        merge_checks: Default::default(),
     };
     let mut found = ultira_forge::Found::default();
     found.merge([

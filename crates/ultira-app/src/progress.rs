@@ -2,7 +2,7 @@
 //! Home's Working-on card and the sidebar card both read it, so they never disagree.
 
 use ultira_atlassian::StatusCategory;
-use ultira_forge::{BuildState, PrState, PullRequest, Standing};
+use ultira_forge::{BuildState, CheckKind, PrState, PullRequest, Standing};
 
 use crate::hub::Hub;
 
@@ -132,10 +132,18 @@ fn pr_todo(pr: &PullRequest) -> &'static str {
         Standing::Draft => "mark ready for review",
         Standing::Blocked if !pr.changes_requested_by().is_empty() => "address review",
         Standing::Blocked if failed => "fix build",
-        Standing::Blocked => "resolve tasks",
+        Standing::Blocked if pr.tasks.is_some_and(|t| t.open > 0) => "resolve tasks",
+        Standing::Blocked => match crate::pulls::check_blockers(pr).first().map(|c| c.kind) {
+            Some(CheckKind::CommitsBehind) => "update branch",
+            Some(CheckKind::Conflicts) => "resolve conflicts",
+            Some(CheckKind::Comments) => "resolve comments",
+            Some(CheckKind::Tasks) => "resolve tasks",
+            _ => "fix merge checks",
+        },
         Standing::WaitingForReview => "get reviews",
         Standing::WaitingForBuild => "wait for build",
-        Standing::Ready => "merge",
+        // Bitbucket decides, and says why if it refuses.
+        Standing::Ready | Standing::ChecksUnknown => "merge",
         Standing::Merged | Standing::Declined => "nothing",
     }
 }
@@ -191,6 +199,7 @@ mod tests {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+            merge_checks: Default::default(),
         }
     }
 

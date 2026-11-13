@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::http::{self, Call, encode};
+use crate::merge_checks::{self, MergeChecks};
 use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, ReasonNotPosted, RepoRef, Review, Reviewer, Tasks, parallel};
 
 const API: &str = "https://api.bitbucket.org/2.0";
@@ -138,7 +139,17 @@ impl BitbucketCloud {
             })
             .collect();
         pr.build = Build::combine(pr.checks.iter().map(|c| c.state));
+        // Best effort: unread checks only keep it from reading "Ready to merge".
+        pr.merge_checks = match pr.state {
+            PrState::Open => self.merge_checks(pr).unwrap_or_else(|e| MergeChecks::Unknown(merge_checks::unknown_because(&e))),
+            _ => MergeChecks::NotLoaded,
+        };
         Ok(())
+    }
+
+    /// What the merge endpoint checks before merging, as Bitbucket evaluates it now.
+    pub fn merge_checks(&self, pr: &PullRequest) -> Result<MergeChecks> {
+        Ok(MergeChecks::Known(merge_checks::parse_cloud(&self.get(&format!("{}/mergeability/checks", pr_api(pr)))?)))
     }
 
     /// The latest comments, newest first; deleted ones are left out.
@@ -342,6 +353,7 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
         head: v["source"]["commit"]["hash"].as_str().map(str::to_string),
         checks: Vec::new(),
         open_tasks: Vec::new(),
+        merge_checks: MergeChecks::NotLoaded,
         from_fork: v["source"]["repository"]["full_name"].as_str().is_some_and(|source| Some(source) != v["destination"]["repository"]["full_name"].as_str()),
         closed_by: v["closed_by"]["display_name"].as_str().map(str::to_string),
     })

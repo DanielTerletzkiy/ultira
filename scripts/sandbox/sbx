@@ -11,7 +11,8 @@ socket. See README.md next to this script.
                    | key COMBO | type TEXT | wait MS | size | quit         (click: --mods cmd-shift)
   sbx shot <name> [path]                 (same as: sbx drive <name> shot [path])
   sbx log <name> [-n N] [-f] [--mock|--app]
-  sbx ctl <name> state | events | event NAME | ratelimit on|off|auto | jira 401|403|429|503|slow|off | log
+  sbx ctl <name> state | events | event NAME | ratelimit on|off|auto | jira 401|403|429|503|slow|off
+                 | mergeability 403|404|500|off | log
                  | ask AGENT [COMMAND…] | notification ACTION|click [TAG]
   sbx env <name> | sbx path <name>
 """
@@ -660,11 +661,13 @@ def cmd_ctl(args):
         url = "/__control/ratelimit?on=" + {"on": "1", "off": "0", "auto": "auto"}[args.arg]
     elif what == "jira" and args.arg in ("401", "403", "429", "503", "slow", "off"):
         url = "/__control/jira?fail=" + args.arg
+    elif what == "mergeability" and args.arg in ("403", "404", "500", "off"):
+        url = "/__control/mergeability?fail=" + args.arg
     elif what == "ask" and args.arg:
         url = "/__control/ask?" + urllib.parse.urlencode({"agent": args.arg, "command": " ".join(args.more)})
     else:
-        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto | jira 401|403|429|503|slow|off | ask AGENT [COMMAND…]"
-            " | notification ACTION|click [TAG]")
+        die("usage: sbx ctl NAME state | events | log | event NAME | ratelimit on|off|auto | jira 401|403|429|503|slow|off | mergeability 403|404|500|off"
+            " | ask AGENT [COMMAND…] | notification ACTION|click [TAG]")
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}{url}", timeout=10) as resp:
             body = json.loads(resp.read().decode())
@@ -736,8 +739,8 @@ def main():
     p.add_argument("--app", action="store_true", help="the app's stdout/stderr instead")
     p.set_defaults(func=cmd_log)
 
-    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, jira 401|403|429|503|slow|off, ask AGENT [COMMAND…], "
-                                   "notification ACTION|click [TAG], log")
+    p = sub.add_parser("ctl", help="the fake world's controls: state, events, event NAME, ratelimit on|off|auto, jira 401|403|429|503|slow|off, mergeability 403|404|500|off, "
+                                   "ask AGENT [COMMAND…], notification ACTION|click [TAG], log")
     p.add_argument("name")
     p.add_argument("what")
     p.add_argument("arg", nargs="?")

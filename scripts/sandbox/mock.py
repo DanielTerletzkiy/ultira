@@ -8,8 +8,8 @@ Serves on 127.0.0.1 only:
   /bitbucket/2.0/...     Bitbucket Cloud REST 2.0
   /github/...            GitHub REST
   /bitbucket-server/...  404 (Acme has no Bitbucket Data Center)
-  /__control/...         state, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|slow|off, event?name=…,
-                         events, log?n=…  (no auth)
+  /__control/...         state, ratelimit?on=1|0|auto, jira?fail=401|403|429|503|slow|off,
+                         mergeability?fail=403|404|500|off, event?name=…, events, log?n=…  (no auth)
 
 Starts from SBX/world.json (or SBX/state.json from an earlier run of the same world) and keeps all
 changes in memory, flushed to SBX/state.json. Writes SBX/mock.json ({port, pid, url}) once
@@ -1327,7 +1327,7 @@ class Mock:
             if rest == "/pullrequests" and method == "POST":
                 pr = self.bb_create(repo, body if isinstance(body, dict) else {})
                 return 201, self.bb_pr_json(pr), {"Location": f"{BB_API}/repositories/{ws}/{repo}/pullrequests/{pr['id']}"}
-            m = re.fullmatch(r"/pullrequests/(\d+)(/tasks|/statuses|/comments|/activity|/approve|/request-changes|/decline|/merge)?", rest)
+            m = re.fullmatch(r"/pullrequests/(\d+)(/tasks|/statuses|/comments|/activity|/approve|/request-changes|/decline|/merge|/mergeability/checks)?", rest)
             if m:
                 pr = self.state["prs"].get(f"{repo}#{m.group(1)}")
                 if not pr:
@@ -1353,9 +1353,25 @@ class Mock:
                     return self.bb_verdict(pr, sub[1:], method)
                 if sub == "/decline" and method == "POST":
                     return 200, self.bb_decline(pr, data), {}
+                if sub == "/mergeability/checks" and method == "GET":
+                    fail = self.state.get("mergeability_fail")
+                    if fail == 403:
+                        raise bb_error(403, "Your credentials lack one or more required privilege scopes.", detail="read:pullrequest:bitbucket")
+                    if fail == 404:
+                        raise bb_error(404, "Resource not found")
+                    if fail == 500:
+                        raise bb_error(500, "Custom merge check results are not available right now.")
+                    checks = [{k: v for k, v in c.items() if k != "label"} for c in self.bb_merge_checks(pr)]
+                    return 200, {"size": len(checks), "values": checks}, {}
                 if sub == "/merge" and method == "POST":
                     if pr["state"] != "OPEN" or pr.get("draft"):
                         raise bb_error(400, "This pull request can't be merged: it is a draft or not open.")
+                    # Like Bitbucket with "Prevent a merge with unresolved merge checks": the
+                    # message counts them, `fields` names them.
+                    failed = [c for c in self.bb_merge_checks(pr) if c["type"] == "standard_merge_check" and c["blocking"]]
+                    if failed:
+                        n = len(failed)
+                        raise bb_error(400, f"{n} failed merge check{'' if n == 1 else 's'}", fields={"merge_checks": [c["label"] for c in failed]})
                     options = body if isinstance(body, dict) else {}
                     strategy = options.get("merge_strategy") or self.bb_default_strategy(repo)
                     if strategy not in BB_STRATEGIES:
@@ -1520,6 +1536,58 @@ class Mock:
 
     def bb_default_strategy(self, repo):
         return self.world["bitbucket"]["repos"][repo].get("merge_strategy") or "merge_commit"
+
+    def bb_merge_checks(self, pr):
+        """GET …/mergeability/checks: the state, permission and Git checks, then one
+        standard_merge_check per merge check the repository sets (content.py `merge_checks`),
+        evaluated now. `label` is the mock's own (what a failed merge names in `fields`)."""
+        repo = pr["repo"]
+        info = self.world["bitbucket"]["repos"][repo]
+        rules = info.get("merge_checks") or {}
+        enforced = bool(rules.get("enforce", True))
+        self.resolve_statuses(pr)
+        open_ = pr["state"] == "OPEN" and not pr.get("draft")
+        state = "DRAFT" if pr.get("draft") and pr["state"] == "OPEN" else pr["state"]
+        checks = [
+            {"type": "pullrequest_state_check", "status": "PASSED" if open_ else "FAILED", "state": state, "blocking": not open_, "required": True},
+            {"type": "current_user_permission_check", "status": "PASSED", "blocking": False, "required": True},
+            {"type": "git_mergeability_check", "status": "PASSED", "reason": "clean", "blocking": False, "required": True},
+        ]
+        approved = [r for r in pr["reviewers"] if r["state"] == "approved"]
+        defaults = set(info.get("default_reviewers") or [])
+        builds = sum(1 for s in pr["statuses"] if s["state"] == "SUCCESSFUL")
+        open_tasks = sum(1 for t in pr["tasks"] if t["state"] == "UNRESOLVED")
+        bare = info["bare"]
+        behind = self.ahead_count(bare, pr["source"], pr["destination"]) if pr["state"] == "OPEN" else 0
+
+        def standard(kind, label, ok, requirement, observed):
+            checks.append({"type": "standard_merge_check", "status": "PASSED" if ok else "FAILED", "required": enforced,
+                           "blocking": enforced and not ok, "check": {"type": "standard_merge_check_definition", "kind": kind},
+                           "requirement": requirement, "observed": observed, "label": label})
+
+        if "minimum_approvals" in rules:
+            n = rules["minimum_approvals"]
+            standard("minimum_approvals", f"{n}+ approval{'' if n == 1 else 's'}", len(approved) >= n, {"minimum_approvals": n}, {"approval_count": len(approved)})
+        if "maximum_commits_behind" in rules:
+            n = rules["maximum_commits_behind"]
+            standard("maximum_commits_behind", f"Up to {n} commits behind the destination branch", behind <= n, {"maximum_commits_behind": n}, {"commits_behind": behind})
+        if "minimum_default_reviewer_approvals" in rules:
+            n = rules["minimum_default_reviewer_approvals"]
+            have = sum(1 for r in approved if r["user"] in defaults)
+            standard("minimum_default_reviewer_approvals", f"{n}+ approval{'' if n == 1 else 's'} from default reviewers", have >= n,
+                     {"minimum_default_reviewer_approvals": n}, {"approval_count": have})
+        if "minimum_successful_builds" in rules:
+            n = rules["minimum_successful_builds"]
+            standard("minimum_successful_builds", f"{n}+ successful build{'' if n == 1 else 's'}", builds >= n, {"minimum_successful_builds": n}, {"successful_build_count": builds})
+        if rules.get("no_changes_requested"):
+            requested = sum(1 for r in pr["reviewers"] if r["state"] == "changes_requested")
+            standard("no_changes_requested", "No changes requested", requested == 0, {}, {"changes_requested_count": requested})
+        if rules.get("resolved_comments"):
+            unresolved = pr.get("unresolved_comments", 0)
+            standard("resolved_comments", "All comments resolved", unresolved == 0, {}, {"unresolved_count": unresolved})
+        if rules.get("resolved_tasks"):
+            standard("resolved_tasks", "All tasks resolved", open_tasks == 0, {}, {"unresolved_count": open_tasks})
+        return checks
 
     @staticmethod
     def thread(pr, count, people):
@@ -1714,6 +1782,8 @@ class Mock:
                 rest = (m.group(3) or "").rstrip("/")
                 if rest == "":
                     return 200, self.gh_repo_json(full), {}
+                if rest.startswith("/rules/branches/") and method == "GET":
+                    return 200, [], {}
                 if rest == "/pulls" and method == "POST":
                     pr = self.gh_create(full, body if isinstance(body, dict) else {})
                     return 201, self.gh_pr_json(pr), {"Location": f"{GH_API}/repos/{full}/pulls/{pr['number']}"}
@@ -1807,6 +1877,8 @@ class Mock:
             "draft": bool(p.get("draft")), "merged": bool(p.get("merged")), "comments": p.get("comments", 0), "review_comments": len(self.gh_review_comments(p)),
             "merged_by": self.gh_user(p["closed_by"]) if p.get("merged") and p.get("closed_by") else None,
             "commits": 1, "additions": 12, "deletions": 3, "changed_files": 1,
+            # Personal repository without rules: only drafts and closed PRs aren't clean.
+            "mergeable": p["state"] == "open" or None, "mergeable_state": ("draft" if p.get("draft") else "clean") if p["state"] == "open" else "unknown",
             "head": {"label": f"{full.split('/')[0]}:{p['head']}", "ref": p["head"], "sha": self.gh_head_sha(p), "repo": self.gh_repo_json(full)},
             "base": {"label": f"{full.split('/')[0]}:{p['base']}", "ref": p["base"], "sha": self.branch_sha(bare, p["base"]) or "", "repo": self.gh_repo_json(full)},
         }
@@ -2584,6 +2656,15 @@ class Mock:
                 self.touch()
                 self.log_line("CONTROL", f"jira fail={self.state['jira_fail']}")
                 return 200, {"ok": True, "jira_fail": self.state["jira_fail"]}, {}
+        if path == "/mergeability":
+            fail = (q("fail", "") or "").lower()
+            if fail not in ("403", "404", "500", "off"):
+                raise ApiError(400, {"ok": False, "error": "mergeability?fail=403|404|500|off"})
+            with self.lock:
+                self.state["mergeability_fail"] = None if fail == "off" else int(fail)
+                self.touch()
+                self.log_line("CONTROL", f"mergeability fail={self.state['mergeability_fail']}")
+                return 200, {"ok": True, "mergeability_fail": self.state["mergeability_fail"]}, {}
         if path == "/event":
             name = q("name", "")
             event = next((e for e in self.events() if e["name"] == name), None)

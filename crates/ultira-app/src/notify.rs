@@ -574,6 +574,7 @@ mod tests {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+            merge_checks: Default::default(),
         };
         let left = |why: Left, pending: bool| Event::LeftQueue { pr: PrSnapshot::of(&pr, true, &[]), why, pending };
         assert!(announced(&left(Left::Removed, false)));

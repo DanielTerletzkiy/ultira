@@ -87,6 +87,18 @@ pub(crate) fn pr_line(pr: &PullRequest) -> String {
             .into(),
         );
     }
+    match &pr.merge_checks {
+        ultira_forge::MergeChecks::Known(_) => {
+            let (passed, total) = pr.merge_checks.tally();
+            match pr.merge_checks.summary(true) {
+                Some(failing) => notes.push(format!("merge checks {passed}/{total} pass (failing: {failing})")),
+                None if total > 0 => notes.push(format!("merge checks {passed}/{total} pass")),
+                None => {}
+            }
+        }
+        ultira_forge::MergeChecks::Unknown(why) => notes.push(format!("merge checks unknown ({why})")),
+        ultira_forge::MergeChecks::NotLoaded => {}
+    }
     let branches = match (&pr.source_branch, &pr.target_branch) {
         (Some(from), Some(to)) => format!(" `{from}` → `{to}`"),
         _ => String::new(),

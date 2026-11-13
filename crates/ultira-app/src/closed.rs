@@ -288,6 +288,7 @@ fn from_json(v: &Value) -> Option<Departed> {
         open_tasks: Vec::new(),
         from_fork: false,
         closed_by: None,
+        merge_checks: Default::default(),
     };
     let why = match v["why"].as_str()? {
         "merged" => Left::Merged,
@@ -331,6 +332,7 @@ mod tests {
             open_tasks: Vec::new(),
             from_fork: false,
             closed_by: None,
+            merge_checks: Default::default(),
         }
     }
 
