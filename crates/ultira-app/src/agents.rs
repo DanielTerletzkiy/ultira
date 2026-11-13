@@ -215,6 +215,11 @@ struct Changes {
     upstream: Option<Upstream>,
 }
 
+/// Reads with git what the checkout at `cwd` holds that isn't on the server.
+fn read_changes(cwd: &Path) -> Changes {
+    Changes { files: ultira_git::changed_files(cwd), commits: ultira_git::unpushed_commits(cwd), upstream: ultira_git::upstream_state(cwd) }
+}
+
 /// What an agent's checkout has that the server lacks, in words that agree with git: a heading
 /// for its unpushed commits (`None` without any), and a line about its branch (`None` when the
 /// files and commits say it all). "On the server" only for a branch pushed under its own name.
@@ -329,6 +334,13 @@ impl Hub {
         let left: Vec<Agent> = self.agent_tracking.left_behind.clone();
         let shown: Vec<Agent> = self.agents.iter().filter(|a| a.state != State::Done).cloned().collect();
         let known: Vec<u32> = self.agent_tracking.terminals.keys().copied().collect();
+        // What's unfolded is read again with the rows, so it never disagrees with their chips.
+        let unfolded: Vec<(&'static str, String, PathBuf)> = self
+            .agents_page
+            .unfolded
+            .iter()
+            .filter_map(|(place, (id, _))| self.agents.iter().chain(&self.agent_tracking.left_behind).find(|a| a.session_id == *id).map(|a| (*place, id.clone(), a.cwd.clone())))
+            .collect();
         self.background(
             cx,
             move || {
@@ -351,10 +363,18 @@ impl Hub {
                 // have left its number to another program. One whose folder went away has nothing
                 // left to work in, like those in `gone`.
                 let running: HashSet<String> = shown.iter().filter(|a| a.cwd.exists() && ultira_agents::runs(a)).map(|a| a.session_id.clone()).collect();
-                (live, gone, reread(ended), reread(left), running, terminals)
+                let unfolded: Vec<(&'static str, String, Changes)> = unfolded.into_iter().map(|(place, id, cwd)| (place, id, read_changes(&cwd))).collect();
+                (live, gone, reread(ended), reread(left), running, terminals, unfolded)
             },
-            |this, (live, gone, ended, left, running, terminals), cx| {
+            |this, (live, gone, ended, left, running, terminals, unfolded), cx| {
                 this.agent_tracking.refreshing = false;
+                for (place, id, changes) in unfolded {
+                    if let Some((open, slot)) = this.agents_page.unfolded.get_mut(place)
+                        && *open == id
+                    {
+                        *slot = Some(changes);
+                    }
+                }
                 // Dismissed meanwhile: kept as they were until the next read.
                 let kept = std::mem::take(&mut this.agent_tracking.left_behind);
                 this.agent_tracking.left_behind =
@@ -700,7 +720,8 @@ impl Hub {
     }
 
     /// Unfolds (or folds) at `place` the files an agent's checkout has uncommitted and the
-    /// commits it didn't push. Other places keep theirs as they are.
+    /// commits it didn't push. Other places keep theirs as they are. Each refresh of the agents
+    /// reads them again while they stay unfolded.
     pub(crate) fn toggle_agent_changes(&mut self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) {
         if self.unfolded(place, agent) {
             self.agents_page.unfolded.remove(place);
@@ -711,7 +732,7 @@ impl Hub {
         self.agents_page.unfolded.insert(place, (id.clone(), None));
         self.background(
             cx,
-            move || Changes { files: ultira_git::changed_files(&cwd), commits: ultira_git::unpushed_commits(&cwd), upstream: ultira_git::upstream_state(&cwd) },
+            move || read_changes(&cwd),
             move |this, changes, _| {
                 if let Some((open, slot)) = this.agents_page.unfolded.get_mut(place)
                     && *open == id
