@@ -6,6 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::*;
+use crate::theme::px;
 use gpui_kit::prelude::FluentBuilder as _;
 use ultira_atlassian::{StatusCategory, Transition};
 

@@ -14,6 +14,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_agents::{Agent, Agents, NotEnded};
 use ultira_atlassian::{IssueSummary, Status, StatusCategory, Transition};
 use ultira_forge::{PrState, PullRequest};
@@ -891,6 +892,8 @@ impl Hub {
                         }))
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.wrap_up_key(&event.keystroke.key, window, cx)))
                         .w(px(600.))
+                        // Never wider than the window (a high zoom, a small window).
+                        .max_w(relative(0.94))
                         .max_h(relative(0.94))
                         .rounded(px(14.))
                         .overflow_hidden()

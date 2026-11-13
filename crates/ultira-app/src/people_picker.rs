@@ -12,6 +12,7 @@ use gpui_kit::component::input::{IndentInline, InlineToken, MoveDown, MoveUp};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_adf::MentionSpan;
 use ultira_atlassian::User;
 

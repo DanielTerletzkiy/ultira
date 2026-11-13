@@ -26,6 +26,9 @@ pub struct Config {
     /// Accent colour as `#rrggbb`; `None` uses the default.
     #[serde(default)]
     pub accent: Option<String>,
+    /// UI zoom in percent (80…200), like an IDE's zoom.
+    #[serde(default = "default_zoom")]
+    pub zoom: u32,
     /// How often each project (by path) was opened through Ultira, for "most used" sorting.
     #[serde(default)]
     pub open_counts: std::collections::BTreeMap<String, u32>,
@@ -169,6 +172,10 @@ fn default_stalled_minutes() -> u32 {
     10
 }
 
+fn default_zoom() -> u32 {
+    100
+}
+
 fn default_dormant_days() -> u32 {
     90
 }
@@ -186,6 +193,7 @@ impl Default for Config {
             bitbucket_server_url: None,
             github_use_gh: true,
             accent: None,
+            zoom: default_zoom(),
             open_counts: Default::default(),
             notifications: true,
             refresh_secs: default_refresh(),

@@ -14,6 +14,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use serde_json::Value;
 use ultira_agents::{Agent, Keys, Seat, State, Surface, Terminal};
 use ultira_mcp::hook::Verdict;

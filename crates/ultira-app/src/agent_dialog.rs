@@ -9,6 +9,7 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_agents::{Agent, Start, Started, Target, Terminal, Tool};
 use ultira_atlassian::{Issue, IssueSummary};
 use ultira_git::{Plan, Switching};
@@ -276,6 +277,8 @@ impl Hub {
                     v_flex()
                         .id("agent-dialog")
                         .w(px(560.))
+                        // Never wider than the window (a high zoom, a small window).
+                        .max_w(relative(0.94))
                         // A short window scrolls the form, never the buttons out of reach.
                         .max_h(relative(0.94))
                         .rounded(px(14.))

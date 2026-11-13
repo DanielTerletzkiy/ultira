@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 
 use crate::hub::Hub;
 use crate::modal::ModalElement;
@@ -169,6 +170,8 @@ impl Hub {
                     v_flex()
                         .id("confirm")
                         .w(px(520.))
+                        // Never wider than the window (a high zoom, a small window).
+                        .max_w(relative(0.94))
                         .rounded(px(14.))
                         .overflow_hidden()
                         .bg(c(CARD))

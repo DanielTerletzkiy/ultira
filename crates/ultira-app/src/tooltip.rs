@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
+use crate::theme::px;
 
 /// How long the pointer rests on a trigger before its tooltip shows (GPUI's default).
 const DELAY: Duration = Duration::from_millis(500);

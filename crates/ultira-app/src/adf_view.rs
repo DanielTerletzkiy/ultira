@@ -7,6 +7,7 @@ use std::rc::Rc;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_adf::{Block, Inline, PanelKind, StatusColor};
 
 use crate::doc_links::{Links, Target};

@@ -85,8 +85,9 @@ fn main() {
     }
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
-        let accent = ultira_atlassian::Config::load().accent.as_deref().and_then(theme::parse_hex).unwrap_or(theme::DEFAULT_ACCENT);
-        theme::init(cx, accent);
+        let config = ultira_atlassian::Config::load();
+        let accent = config.accent.as_deref().and_then(theme::parse_hex).unwrap_or(theme::DEFAULT_ACCENT);
+        theme::init(cx, accent, config.zoom);
         shortcuts::bind_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {

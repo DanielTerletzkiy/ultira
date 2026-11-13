@@ -13,6 +13,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_git::{DeletedBranch, Kept, PullBlocker, PullPlan};
 use ultira_ide::Catalog;
 
@@ -741,6 +742,8 @@ impl Hub {
                     v_flex()
                         .id("bulk-cleanup")
                         .w(px(620.))
+                        // Never wider than the window (a high zoom, a small window).
+                        .max_w(relative(0.94))
                         .max_h(relative(0.9))
                         .rounded(px(14.))
                         .overflow_hidden()

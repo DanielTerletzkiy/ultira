@@ -8,6 +8,7 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_adf::Block;
 use ultira_atlassian::{Issue, IssueQuery, IssueSummary, Jira, JiraConfig};
 use ultira_forge::dev_status;
@@ -368,6 +369,7 @@ impl Hub {
         let query_text = self.ticket_query(cx).to_uppercase();
         let direct_key = ultira_git::issue_key(&query_text).filter(|k| *k == query_text && !issues.iter().any(|i| &i.key == k));
         let shown = issues.len();
+        let narrow = theme::narrow();
 
         // Named like the other sections; the views switch in the sidebar.
         let header = page_header(format!("Tickets · {}", self.query.label()), query_note(self.query))
@@ -392,6 +394,7 @@ impl Hub {
         };
         let stats = h_flex()
             .flex_shrink_0()
+            .flex_wrap()
             .gap_4()
             .child(ui::stat_card(IconName::CircleDot, "In progress", stat(doing), first_caption))
             .child(ui::stat_card(IconName::ListTodo, "To do", stat(todo), stat_caption(if done > 0 { format!("{done} done") } else { "not started".into() })))
@@ -424,8 +427,10 @@ impl Hub {
                     .gap_4()
                     .child(ui::th("Ticket").flex_1())
                     .child(ui::th("Status").w(px(150.)))
-                    .child(ui::th("Priority").w(px(90.)))
-                    .when(self.query != IssueQuery::Assigned, |el| el.child(ui::th("Assignee").w(px(170.))))
+                    // Narrow (a high zoom, a small window): the title keeps the room, priority
+                    // moves under it and the assignee is left out.
+                    .when(!narrow, |el| el.child(ui::th("Priority").w(px(90.))))
+                    .when(!narrow && self.query != IssueQuery::Assigned, |el| el.child(ui::th("Assignee").w(px(170.))))
                     .child(ui::th("Updated").w(px(80.)).text_right()),
             )
             .when_some(direct_key, |el, key| {
@@ -458,6 +463,7 @@ impl Hub {
         let pinned = self.context.as_ref().is_some_and(|c| c.key == issue.key);
         let key = issue.key.clone();
         let assignee = issue.assignee.as_ref().map(|a| (a.name.clone(), a.avatar.clone()));
+        let narrow = theme::narrow();
         ui::table_row(SharedString::from(format!("issue-{}", issue.key)), self.selected_issue.as_deref() == Some(issue.key.as_str()))
             .on_click(cx.listener(move |this, _, _, cx| this.open_ticket(key.clone(), cx)))
             .child(
@@ -476,15 +482,16 @@ impl Hub {
                                     .text_size(px(13.))
                                     .text_color(c(TEXT_FAINT))
                                     .child(issue.key.clone())
+                                    .when(narrow, |el| el.child(priority_badge(issue.priority.as_deref()).text_size(px(13.))))
                                     .when(pinned, |el| el.child(ui::dot_pill("working on", theme::accent()).h(px(18.)).text_size(px(11.))))
                                     .children(self.ticket_agent_mark("tickets", &issue.key)),
                             ),
                     ),
             )
             .child(h_flex().w(px(150.)).child(ui::pill(issue.status.name.clone(), theme::status_hex(issue.status.category))))
-            .child(h_flex().w(px(90.)).child(priority_badge(issue.priority.as_deref())))
+            .when(!narrow, |el| el.child(h_flex().w(px(90.)).child(priority_badge(issue.priority.as_deref()))))
             // All yours in Assigned: the column would repeat your name on every row.
-            .when(self.query != IssueQuery::Assigned, |el| {
+            .when(!narrow && self.query != IssueQuery::Assigned, |el| {
                 el.child(h_flex().w(px(170.)).gap_2().text_size(px(14.)).text_color(c(TEXT_MUTED)).map(|el| match assignee {
                     Some((name, avatar)) => el.child(ui::avatar_img(&name, avatar.as_deref(), 22.)).child(div().truncate().child(name)),
                     None => el.child("Unassigned"),
@@ -613,6 +620,8 @@ impl Hub {
                     .px_8()
                     .pb_8()
                     .gap_5()
+                    // Too narrow for the side column beside the text (a high zoom): it goes under it.
+                    .when(crate::details::side_stacked(), |el| el.flex_col().items_stretch())
                     .child(v_flex().flex_1().min_w_0().gap_5().child(description).child(activity))
                     .child(self.render_ticket_side(cx)),
             )

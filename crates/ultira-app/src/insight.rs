@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_agents::{Agent, State, StepKind};
 
 use crate::agents::{HOME_PLACE, PAGE_PLACE, TICKET_PLACE};
@@ -112,9 +113,10 @@ impl Hub {
 }
 
 /// Whether an agent list has room for the stats and the peek button next to the state: Home's
-/// card and a ticket's side column don't, the agent's own title and place would be cut away.
+/// card and a ticket's side column don't, the agent's own title and place would be cut away; nor
+/// does a narrow page (a high zoom, a small window).
 pub(crate) fn roomy(place: &str) -> bool {
-    !matches!(place, HOME_PLACE | TICKET_PLACE)
+    !matches!(place, HOME_PLACE | TICKET_PLACE) && !crate::theme::narrow()
 }
 
 /// How long the session has run: since it started, until now or, once it ended, its last sign

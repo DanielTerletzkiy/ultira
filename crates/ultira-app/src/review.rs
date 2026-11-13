@@ -10,6 +10,7 @@ use gpui_kit::component::input::{Enter, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_forge::{BuildState, Comment, Forges, Found, PrState, Provider, PullRequest, ReasonNotPosted, Review, Reviewer, Standing};
 
 use crate::confirm::Confirm;
