@@ -124,7 +124,7 @@ impl Hub {
                     }),
                 ),
                 "home-stat-review",
-                "Show the pull requests waiting for your review",
+                "Show your review requests, the ones that need you first",
                 PrTab::Reviewing,
             ))
             .child(open_list(

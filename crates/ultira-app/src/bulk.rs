@@ -154,8 +154,8 @@ struct AskRepo {
     name: String,
     /// What they are merged into ("main").
     default: String,
-    /// Each branch, ticked to go, with when it was last committed on.
-    branches: Vec<(String, bool, i64)>,
+    /// Each branch, ticked to go, with how old it is ("last commit 3d ago").
+    branches: Vec<(String, bool, String)>,
     left_alone: Vec<(String, String)>,
 }
 
@@ -409,13 +409,15 @@ impl Hub {
             .filter_map(|&i| {
                 let p = &self.projects[i];
                 let status = p.status.as_ref()?;
-                let committed = |b: &str| status.branch_info.get(b).map_or(0, |info| info.last_commit);
-                let branches: Vec<(String, bool, i64)> = self
+                // Worded as on the Worktrees rows: never the default branch's commit time for one
+                // without commits of its own.
+                let age = |b: &str| status.branch_info.get(b).and_then(crate::cleanup::branch_age).unwrap_or_default();
+                let branches: Vec<(String, bool, String)> = self
                     .cleanup_branches(i)
                     .into_iter()
                     .map(|b| {
-                        let last = committed(&b);
-                        (b, true, last)
+                        let age = age(&b);
+                        (b, true, age)
                     })
                     .collect();
                 let left_alone = self.left_alone(i);
@@ -482,9 +484,14 @@ impl Hub {
         };
         let busy_tip = |tip: String| if running { "Another run is going; wait or cancel it first".to_string() } else { tip };
         let clean_tip = match (to_clean, worktrees) {
-            (0, 0) => "Nothing to clean up in the listed projects".to_string(),
+            (0, 0) => "Nothing to clean up in the listed projects: no merged branches to delete and no finished worktrees to remove".to_string(),
             (0, w) => format!("No merged branches to delete; {} can go in Agents › Worktrees", ui::count(w, "finished worktree")),
             (b, _) => format!("Deletes {} after one confirm that names each; never the current, pinned or a worktree's branch, nor one without commits of its own", branches(b)),
+        };
+        let clean_label = match (to_clean, worktrees) {
+            (0, 0) => "Nothing to clean up".to_string(),
+            (0, _) => "Clean up".to_string(),
+            (b, _) => format!("Clean up {}", branches(b)),
         };
         let can = !running && listed > 0;
         let can_clean = !running && to_clean + worktrees > 0;
@@ -505,7 +512,7 @@ impl Hub {
                 .when(can, |el| el.on_click(cx.listener(|this, _, _, cx| this.pull_all(&this.visible.clone(), cx)))),
             )
             .child(
-                action("clean-up", IconName::BrushCleaning, if to_clean > 0 { format!("Clean up {}", branches(to_clean)) } else { "Clean up".into() }, busy_tip(clean_tip), can_clean)
+                action("clean-up", IconName::BrushCleaning, clean_label, busy_tip(clean_tip), can_clean)
                     .when(can_clean, |el| el.on_click(cx.listener(|this, _, _, cx| this.ask_branch_cleanup(&this.visible.clone(), cx)))),
             )
     }
@@ -692,9 +699,7 @@ impl Hub {
                     .child(div().font_semibold().child(repo.name.clone()))
                     .child(div().text_color(c(TEXT_FAINT)).child(format!("merged into {}", repo.default))),
             );
-            for (b, (branch, on, last)) in repo.branches.iter().enumerate() {
-                let when = std::time::UNIX_EPOCH + Duration::from_secs(u64::try_from(*last).unwrap_or(0));
-                let age = if *last > 0 { format!("last commit {}", crate::tickets::ago_time(when)) } else { String::new() };
+            for (b, (branch, on, age)) in repo.branches.iter().enumerate() {
                 group = group.child(
                     h_flex()
                         .id(SharedString::from(format!("cleanup-branch-{n}-{b}")))
@@ -708,7 +713,7 @@ impl Hub {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_cleanup_branch(n, b, cx)))
                         .child(ui::checkbox(*on))
                         .child(ui::truncated(branch.clone()).flex_1().text_size(px(14.)).when(!on, |el| el.text_color(c(TEXT_FAINT))))
-                        .child(div().flex_shrink_0().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(age)),
+                        .child(div().flex_shrink_0().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(age.clone())),
                 );
             }
             groups.push(group);

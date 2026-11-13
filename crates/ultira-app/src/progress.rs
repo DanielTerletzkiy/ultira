@@ -68,9 +68,13 @@ impl Hub {
         let has_pr = prs.iter().any(|p| p.state != PrState::Declined);
         let merged = prs.iter().any(|p| p.state == PrState::Merged);
         let open = prs.iter().find(|p| p.state.is_open());
+        // The open PR's branch here, and the commits it has that origin lacks.
+        let local = open.and_then(|pr| branches.iter().find(|(project, branch)| pr.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(pr, *project)));
+        let ahead = local.map_or(0, |(project, branch)| self.to_push(*project, branch));
         // A pushed branch without commits of its own has nothing on origin to review, and one
-        // with commits origin lacks is still to push, as "Next up" says.
-        let pushed = has_pr || branches.iter().any(|b| live(b) && !info(b).empty && self.to_push(b.0, &b.1) == 0);
+        // with commits origin lacks is still to push, as "Next up" says: an open PR doesn't
+        // tick Push while its branch here is ahead.
+        let pushed = ahead == 0 && (has_pr || branches.iter().any(|b| live(b) && !info(b).empty && self.to_push(b.0, &b.1) == 0));
         let steps = [
             ("Branch", has_pr || !branches.is_empty()),
             ("Push", pushed),
@@ -80,8 +84,6 @@ impl Hub {
 
         let (next, pr_note) = match open {
             Some(pr) => {
-                let local = branches.iter().find(|(project, branch)| pr.source_branch.as_deref() == Some(branch.as_str()) && self.pr_in_project(pr, *project));
-                let ahead = local.map_or(0, |(project, branch)| self.to_push(*project, branch));
                 let mut note = pr_note(pr);
                 if ahead > 0 {
                     note.push(format!("{ahead} to push"));

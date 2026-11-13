@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use notify::{RecursiveMode, Watcher};
 use ultira_agents::{Agent, FOLDER_GONE, Focused, Started, State, Surface, Tool};
+use ultira_git::Upstream;
 
 use crate::hub::{Hub, View};
 use crate::theme::{AMBER, BLUE, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
@@ -210,6 +211,37 @@ struct Changes {
     files: Option<Vec<String>>,
     /// Unpushed commits, `"a1b2c3d subject"`.
     commits: Vec<String>,
+    /// Where its branch stands against the server; `None` when git couldn't tell.
+    upstream: Option<Upstream>,
+}
+
+/// What an agent's checkout has that the server lacks, in words that agree with git: a heading
+/// for its unpushed commits (`None` without any), and a line about its branch (`None` when the
+/// files and commits say it all). "On the server" only for a branch that was pushed and is level.
+fn sync_words(upstream: Option<Upstream>, files: usize, commits: usize) -> (Option<String>, Option<String>) {
+    if commits > 0 {
+        let heading = match upstream {
+            Some(Upstream::NeverPushed) => format!("{} only on this machine: never pushed", ui::count(commits, "commit")),
+            Some(Upstream::Gone) => format!("{} the server doesn't have: its remote branch was deleted", ui::count(commits, "commit")),
+            _ => ui::count(commits, "unpushed commit"),
+        };
+        return (Some(heading), None);
+    }
+    let clean = files == 0;
+    let line = match upstream {
+        Some(Upstream::Tracking { behind: 0, .. }) if clean => "Nothing uncommitted or unpushed: it's all on the server.".to_string(),
+        Some(Upstream::Tracking { behind, .. }) if clean => format!("Nothing uncommitted or unpushed · the server has {} this branch lacks.", ui::count(behind as usize, "newer commit")),
+        Some(Upstream::Tracking { .. }) => "Every commit is on the server.".to_string(),
+        Some(Upstream::NeverPushed) if clean => "No changes yet · the branch is local only, never pushed.".to_string(),
+        Some(Upstream::NeverPushed) => "No commits of its own yet · the branch is local only, never pushed.".to_string(),
+        Some(Upstream::Gone) if clean => "Nothing uncommitted · its remote branch was deleted (merged or dropped).".to_string(),
+        Some(Upstream::Gone) => "Its remote branch was deleted (merged or dropped).".to_string(),
+        Some(Upstream::Detached) if clean => "Nothing uncommitted · no branch checked out, and every commit is on the server.".to_string(),
+        Some(Upstream::Detached) => "No branch checked out.".to_string(),
+        None if clean => "Nothing uncommitted or unpushed.".to_string(),
+        None => return (None, None),
+    };
+    (None, Some(line))
 }
 
 /// Bookkeeping between agent refreshes.
@@ -670,7 +702,7 @@ impl Hub {
         self.agents_page.unfolded.insert(place, (id.clone(), None));
         self.background(
             cx,
-            move || Changes { files: ultira_git::changed_files(&cwd), commits: ultira_git::unpushed_commits(&cwd) },
+            move || Changes { files: ultira_git::changed_files(&cwd), commits: ultira_git::unpushed_commits(&cwd), upstream: ultira_git::upstream_state(&cwd) },
             move |this, changes, _| {
                 if let Some((open, slot)) = this.agents_page.unfolded.get_mut(place)
                     && *open == id
@@ -855,27 +887,28 @@ impl Hub {
             None => v_flex().child(ui::faint("Reading the checkout…")),
             // Not "nothing left": what git can't read may still hold work.
             Some(Changes { files: None, .. }) => v_flex().child(ui::faint(if agent.cwd.exists() { "Couldn't read the checkout with git." } else { "Its folder is gone: nothing left to show." })),
-            Some(Changes { files: Some(files), commits }) if files.is_empty() && commits.is_empty() => {
-                v_flex().child(ui::faint("Nothing uncommitted or unpushed: it's all on the server."))
+            Some(Changes { files: Some(files), commits, upstream }) => {
+                let (heading, branch) = sync_words(*upstream, files.len(), commits.len());
+                v_flex()
+                    .gap_1()
+                    .when(!files.is_empty(), |el| {
+                        el.child(ui::faint(ui::count(files.len(), "uncommitted file")))
+                            .children(files.iter().take(SHOWN).map(|f| {
+                                let (what, path) = file_change(f);
+                                line(what.into(), path.to_string())
+                            }))
+                            .when(files.len() > SHOWN, |el| el.child(ui::faint(format!("+{} more", files.len() - SHOWN))))
+                    })
+                    .when_some(heading, |el, heading| {
+                        el.child(div().when(!files.is_empty(), |el| el.pt_1()).child(ui::faint(heading)))
+                            .children(commits.iter().take(SHOWN).map(|commit| {
+                                let (sha, subject) = commit.split_once(' ').unwrap_or((commit, ""));
+                                line(sha.to_string().into(), subject.to_string())
+                            }))
+                            .when(commits.len() > SHOWN, |el| el.child(ui::faint(format!("+{} more", commits.len() - SHOWN))))
+                    })
+                    .when_some(branch, |el, branch| el.child(div().when(!files.is_empty(), |el| el.pt_1()).child(ui::faint(branch))))
             }
-            Some(Changes { files: Some(files), commits }) => v_flex()
-                .gap_1()
-                .when(!files.is_empty(), |el| {
-                    el.child(ui::faint(ui::count(files.len(), "uncommitted file")))
-                        .children(files.iter().take(SHOWN).map(|f| {
-                            let (what, path) = file_change(f);
-                            line(what.into(), path.to_string())
-                        }))
-                        .when(files.len() > SHOWN, |el| el.child(ui::faint(format!("+{} more", files.len() - SHOWN))))
-                })
-                .when(!commits.is_empty(), |el| {
-                    el.child(div().pt_1().child(ui::faint(ui::count(commits.len(), "unpushed commit"))))
-                        .children(commits.iter().take(SHOWN).map(|commit| {
-                            let (sha, subject) = commit.split_once(' ').unwrap_or((commit, ""));
-                            line(sha.to_string().into(), subject.to_string())
-                        }))
-                        .when(commits.len() > SHOWN, |el| el.child(ui::faint(format!("+{} more", commits.len() - SHOWN))))
-                }),
         };
         // Without a known IDE `open_in` does nothing: no button then.
         let ide = self.agent_project(agent).and_then(|i| self.projects[i].preferred.as_ref()).map(|p| p.0.clone()).filter(|_| agent.cwd.exists());
@@ -1304,7 +1337,28 @@ mod tests {
 
     use ultira_agents::{Agent, State, Surface, Tool};
 
-    use super::{AgentCounts, AgentFilter, in_main_checkout};
+    use ultira_git::Upstream;
+
+    use super::{AgentCounts, AgentFilter, in_main_checkout, sync_words};
+
+    #[test]
+    fn says_on_the_server_only_for_a_pushed_branch() {
+        let level = Some(Upstream::Tracking { ahead: 0, behind: 0 });
+        assert_eq!(sync_words(level, 0, 0), (None, Some("Nothing uncommitted or unpushed: it's all on the server.".into())));
+        // A fresh agent branch: no upstream, nothing of its own.
+        let (heading, line) = sync_words(Some(Upstream::NeverPushed), 0, 0);
+        assert_eq!((heading, line.as_deref()), (None, Some("No changes yet · the branch is local only, never pushed.")));
+        assert_eq!(sync_words(Some(Upstream::NeverPushed), 0, 2).0.as_deref(), Some("2 commits only on this machine: never pushed"));
+        assert!(sync_words(Some(Upstream::Gone), 0, 0).1.unwrap().contains("remote branch was deleted"));
+        assert_eq!(sync_words(Some(Upstream::Tracking { ahead: 1, behind: 0 }), 0, 1).0.as_deref(), Some("1 unpushed commit"));
+        for upstream in [Some(Upstream::NeverPushed), Some(Upstream::Gone), Some(Upstream::Detached), None] {
+            for (files, commits) in [(0, 0), (2, 0), (0, 1)] {
+                let (heading, line) = sync_words(upstream, files, commits);
+                let said = format!("{heading:?} {line:?}");
+                assert!(!said.contains("all on the server"), "{upstream:?}: {said}");
+            }
+        }
+    }
 
     #[test]
     fn every_count_says_the_same_about_who_needs_you() {

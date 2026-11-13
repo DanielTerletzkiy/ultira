@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use ultira_agents::{Agent, NotEnded, State};
 use ultira_forge::PrState;
-use ultira_git::Worktree;
+use ultira_git::{BranchInfo, Worktree};
 
 use crate::hub::Hub;
 use crate::theme::{AMBER, GREEN, RED, TEXT_FAINT, TEXT_MUTED, c};
@@ -38,11 +38,13 @@ pub(crate) struct Armed {
     pub delete_branch: bool,
 }
 
-/// What the cleanup leaves out.
+/// What the cleanup leaves out, or takes besides what it suggests.
 #[derive(Default)]
 pub(crate) struct Cleanup {
     /// Worktrees you chose to keep; not suggested again until Ultira restarts.
     pub kept: HashSet<PathBuf>,
+    /// Worktrees it doesn't suggest (see [`Verdict::suggested`]) that you ticked anyway.
+    pub picked: HashSet<PathBuf>,
     /// Sessions without a folder you chose to leave running, by id; likewise.
     pub spared: HashSet<String>,
 }
@@ -51,8 +53,52 @@ pub(crate) struct Cleanup {
 pub(crate) struct Verdict {
     pub label: String,
     pub hex: u32,
-    /// Safe and sensible to remove.
+    /// Safe and sensible to remove: it can be ticked for the cleanup.
     pub cleanable: bool,
+    /// Ticked for the cleanup unless you untick it. Not a stale worktree whose branch has
+    /// commits that aren't pushed: that work may not be over, so it waits for you to tick it.
+    pub suggested: bool,
+}
+
+/// The one rule for a linked worktree that no agent works in: why it counts as finished
+/// (`None`: it doesn't), from git's view of its branch (`info`), whether that branch's work
+/// landed (`finished`, a merged PR counts) and has commits no remote has (`unpushed`), at `now`
+/// (Unix seconds). Agents › Worktrees, the Projects page and both cleanups go by it.
+pub(crate) fn verdict_for(wt: &Worktree, info: Option<&BranchInfo>, finished: bool, unpushed: bool, now: i64) -> Option<Verdict> {
+    if wt.missing {
+        // The folder is gone already; only git's record of it (and maybe the branch) is left.
+        return Some(Verdict { label: "folder deleted".into(), hex: TEXT_MUTED, cleanable: true, suggested: true });
+    }
+    if wt.dirty_files > 0 {
+        return Some(Verdict { label: format!("{} uncommitted", wt.dirty_files), hex: AMBER, cleanable: false, suggested: false });
+    }
+    wt.branch.as_deref()?;
+    let info = info.cloned().unwrap_or_default();
+    let days = (now - info.last_commit) / 86_400;
+    let (label, hex, suggested) = if finished {
+        ("merged".to_string(), GREEN, true)
+    } else if info.upstream_gone {
+        ("remote branch deleted".to_string(), GREEN, true)
+    } else if info.empty {
+        // New and untouched: nothing to clean, nothing to say.
+        return None;
+    } else if info.last_commit > 0 && days >= STALE_DAYS {
+        (format!("untouched {days}d"), TEXT_FAINT, !unpushed)
+    } else {
+        return None;
+    };
+    Some(Verdict { label, hex, cleanable: true, suggested })
+}
+
+/// How old a worktree's branch is, for its row: "last commit 3h ago", or for one without
+/// commits of its own (its last commit is the default branch's, however old) "no commits yet ·
+/// created 2m ago", without the time when git no longer knows it.
+pub(crate) fn branch_age(info: &BranchInfo) -> Option<String> {
+    let ago = |t: i64| crate::tickets::ago_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t.unsigned_abs()));
+    if info.empty {
+        return Some(info.created.map_or_else(|| "no commits yet".to_string(), |t| format!("no commits yet · created {}", ago(t))));
+    }
+    (info.last_commit > 0).then(|| format!("last commit {}", ago(info.last_commit)))
 }
 
 impl Hub {
@@ -62,7 +108,7 @@ impl Hub {
         }
         if let Some(agent) = self.agent_in_worktree(&wt.path) {
             let label = format!("{} {}", agent.tool.name(), agent.state.label().to_lowercase());
-            return Some(Verdict { label, hex: crate::agents::state_hex(agent.state), cleanable: false });
+            return Some(Verdict { label, hex: crate::agents::state_hex(agent.state), cleanable: false, suggested: false });
         }
         self.finished_verdict(project, wt)
     }
@@ -70,30 +116,11 @@ impl Hub {
     /// Why a linked worktree counts as finished, whoever works in it.
     pub(crate) fn finished_verdict(&self, project: usize, wt: &Worktree) -> Option<Verdict> {
         let status = self.projects[project].status.as_ref()?;
-        if wt.missing {
-            // The folder is gone already; only git's record of it (and maybe the branch) is left.
-            return Some(Verdict { label: "folder deleted".into(), hex: TEXT_MUTED, cleanable: true });
-        }
-        if wt.dirty_files > 0 {
-            return Some(Verdict { label: format!("{} uncommitted", wt.dirty_files), hex: AMBER, cleanable: false });
-        }
-        let branch = wt.branch.as_deref()?;
-        let info = status.branch_info.get(branch).cloned().unwrap_or_default();
-        let days = (chrono::Utc::now().timestamp() - info.last_commit) / 86_400;
-        let finished = self.branch_finished(project, branch);
-        let (label, hex) = if finished {
-            ("merged".to_string(), GREEN)
-        } else if info.upstream_gone {
-            ("remote branch deleted".to_string(), GREEN)
-        } else if info.empty {
-            // New and untouched: nothing to clean, nothing to say.
-            return None;
-        } else if info.last_commit > 0 && days >= STALE_DAYS {
-            (format!("untouched {days}d"), TEXT_FAINT)
-        } else {
-            return None;
-        };
-        Some(Verdict { label, hex, cleanable: true })
+        let branch = wt.branch.as_deref();
+        let info = branch.and_then(|b| status.branch_info.get(b));
+        let finished = branch.is_some_and(|b| self.branch_finished(project, b));
+        let unpushed = branch.is_some_and(|b| status.has_unpushed(b));
+        verdict_for(wt, info, finished, unpushed, chrono::Utc::now().timestamp())
     }
 
     /// A live agent (not just its ended session) working in the worktree at `path`.
@@ -318,4 +345,60 @@ pub(crate) fn agent_doing(agent: &Agent) -> &'static str {
 /// and the worktree it works in.
 pub(crate) fn busy(agent: &Agent) -> bool {
     matches!(agent.state, State::Working | State::NeedsInput | State::YourTurn)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use ultira_git::{BranchInfo, Worktree};
+
+    use super::{branch_age, verdict_for};
+
+    const DAY: i64 = 86_400;
+    const NOW: i64 = 1_800_000_000;
+
+    fn worktree(branch: &str) -> Worktree {
+        Worktree { path: PathBuf::from("/p/app.worktrees/x"), branch: Some(branch.into()), is_main: false, dirty_files: 0, missing: false, detached_at: None }
+    }
+
+    #[test]
+    fn a_stale_worktree_with_unpushed_commits_is_listed_not_ticked() {
+        let stale = BranchInfo { last_commit: NOW - 63 * DAY, ..Default::default() };
+        let wt = worktree("spike/vault-agent");
+        let v = verdict_for(&wt, Some(&stale), false, true, NOW).unwrap();
+        assert_eq!((v.label.as_str(), v.cleanable, v.suggested), ("untouched 63d", true, false));
+        let v = verdict_for(&wt, Some(&stale), false, false, NOW).unwrap();
+        assert!(v.cleanable && v.suggested, "everything pushed: suggested");
+        // Merged, or its remote branch deleted: suggested whatever git counts as unpushed.
+        assert!(verdict_for(&wt, Some(&stale), true, true, NOW).unwrap().suggested);
+        let gone = BranchInfo { upstream_gone: true, last_commit: NOW, ..Default::default() };
+        assert!(verdict_for(&wt, Some(&gone), false, false, NOW).unwrap().suggested);
+    }
+
+    #[test]
+    fn fresh_dirty_and_empty_worktrees_are_not_finished() {
+        let fresh = BranchInfo { last_commit: NOW - DAY, ..Default::default() };
+        assert!(verdict_for(&worktree("PAY-1"), Some(&fresh), false, true, NOW).is_none());
+        // An agent's new branch sits on main's old commit: not stale, just new.
+        let empty = BranchInfo { empty: true, in_default: true, last_commit: NOW - 90 * DAY, ..Default::default() };
+        assert!(verdict_for(&worktree("PAY-2"), Some(&empty), false, false, NOW).is_none());
+        let dirty = Worktree { dirty_files: 2, ..worktree("PAY-3") };
+        let v = verdict_for(&dirty, Some(&fresh), true, false, NOW).unwrap();
+        assert!(!v.cleanable && !v.suggested && v.label == "2 uncommitted");
+        let missing = Worktree { missing: true, ..worktree("PAY-4") };
+        assert!(verdict_for(&missing, None, false, true, NOW).unwrap().suggested);
+    }
+
+    #[test]
+    fn a_branch_without_commits_of_its_own_says_when_it_was_made() {
+        let now = chrono::Utc::now().timestamp();
+        let empty = BranchInfo { empty: true, last_commit: now - 10 * 3600, created: Some(now - 120), ..Default::default() };
+        assert_eq!(branch_age(&empty).as_deref(), Some("no commits yet · created 2m ago"));
+        let unknown = BranchInfo { created: None, ..empty.clone() };
+        assert_eq!(branch_age(&unknown).as_deref(), Some("no commits yet"), "never main's commit time");
+        let worked = BranchInfo { last_commit: now - 3 * 3600, ..Default::default() };
+        assert_eq!(branch_age(&worked).as_deref(), Some("last commit 3h ago"));
+        assert_eq!(branch_age(&BranchInfo::default()), None);
+    }
 }

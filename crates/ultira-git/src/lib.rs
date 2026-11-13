@@ -58,8 +58,13 @@ pub struct BranchInfo {
     /// Commits the upstream lacks / has that the branch lacks (0 without upstream).
     pub ahead: u32,
     pub behind: u32,
-    /// Last commit, Unix seconds.
+    /// Last commit, Unix seconds. For an [`empty`](Self::empty) branch that is the default
+    /// branch's commit it starts at, not work of its own: say [`created`](Self::created) then.
     pub last_commit: i64,
+    /// When the branch was made here, Unix seconds, from the first entry of its reflog. Only
+    /// worked out for [`empty`](Self::empty) branches, and `None` when the reflog doesn't go back
+    /// that far.
+    pub created: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,7 +134,7 @@ impl RepoStatus {
     /// The worktree `branch` is checked out in. One whose folder was deleted by hand holds
     /// nothing: [`checkout_branch`] drops git's record of it.
     pub fn worktree_for(&self, branch: &str) -> Option<&Worktree> {
-        self.worktrees.iter().find(|w| !w.missing && w.branch.as_deref() == Some(branch))
+        worktree_with(&self.worktrees, branch)
     }
 
     /// The one rule for deleting merged branches, one project's or every project's: the branches
@@ -185,6 +190,40 @@ pub fn unpushed_commits(path: &Path) -> Vec<String> {
         .or_else(|_| git(path, &["log", "--format=%h %s", "HEAD", "--not", "--remotes"]))
         .map(|out| out.lines().map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+/// Where the branch checked out at `path` stands against the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream {
+    /// It tracks a remote branch: commits it has that one lacks, and the other way round.
+    Tracking { ahead: u32, behind: u32 },
+    /// It tracked a remote branch that was deleted since (typically on PR merge).
+    Gone,
+    /// Never pushed: it tracks no remote branch.
+    NeverPushed,
+    /// No branch checked out.
+    Detached,
+}
+
+/// Where the checkout at `path` stands against its upstream, from one `git status`; `None` when
+/// git can't read it.
+pub fn upstream_state(path: &Path) -> Option<Upstream> {
+    git(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=no"]).ok().map(|out| parse_upstream(&out))
+}
+
+/// [`upstream_state`] from `git status --porcelain=v2 --branch`: git names the upstream while it
+/// is configured, and counts ahead and behind only while it still exists.
+fn parse_upstream(status: &str) -> Upstream {
+    let header = |key: &str| status.lines().find_map(|l| l.strip_prefix("# ")?.strip_prefix(key)?.strip_prefix(' '));
+    if header("branch.head") == Some("(detached)") {
+        return Upstream::Detached;
+    }
+    if header("branch.upstream").is_none() {
+        return Upstream::NeverPushed;
+    }
+    let Some(ab) = header("branch.ab") else { return Upstream::Gone };
+    let mut counts = ab.split_whitespace().map(|n| n.trim_start_matches(['+', '-']).parse().unwrap_or(0));
+    Upstream::Tracking { ahead: counts.next().unwrap_or(0), behind: counts.next().unwrap_or(0) }
 }
 
 /// Whether `path` is inside a linked worktree (not a repository's main checkout).
@@ -407,7 +446,9 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         let in_default = in_base.get(name).filter(|_| status.default_branch.as_deref() != Some(name));
         let base = in_default.filter(|_| !behind_origin);
         let empty = base.is_some_and(|base| !committed_on(common.as_deref(), name) && on_first_parent_line(repo, base, tip));
+        let created = if empty { common.as_deref().and_then(|c| std::fs::read_to_string(c.join("logs/refs/heads").join(name)).ok()).and_then(|log| created_at(&log)) } else { None };
         let mut info = BranchInfo {
+            created,
             in_default: in_default.is_some(),
             merged: base.is_some() && !empty,
             empty,
@@ -464,6 +505,19 @@ fn committed_on(common: Option<&Path>, branch: &str) -> bool {
     let Some(common) = common else { return false };
     let log = std::fs::read_to_string(common.join("logs/refs/heads").join(branch)).unwrap_or_default();
     log.lines().filter_map(|l| l.split_once('\t')).any(|(_, what)| ["commit", "cherry-pick", "revert"].iter().any(|w| what.starts_with(w)))
+}
+
+/// When a branch was created, from its reflog (`logs/refs/heads/<branch>`): the first entry, if
+/// it is the one that made the branch (from the all-zero commit). Old entries expire, and then
+/// nobody knows.
+fn created_at(reflog: &str) -> Option<i64> {
+    let (entry, _) = reflog.lines().next()?.split_once('\t')?;
+    let mut parts = entry.split_whitespace();
+    if !parts.next()?.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    // `<old> <new> Name <email> <unix> <zone>`: the name may have spaces, the time is second last.
+    entry.split_whitespace().rev().nth(1)?.parse().ok()
 }
 
 /// Whether the commit `tip` is one the commit `base` made on its own line (its first parents),
@@ -523,6 +577,12 @@ fn default_branch(repo: &Path) -> Option<String> {
         .into_iter()
         .find(|b| git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_ok())
         .map(str::to_string)
+}
+
+/// The worktree among `worktrees` (from [`worktrees`]) that `branch` is checked out in, the main
+/// checkout included. One whose folder was deleted by hand holds nothing.
+pub fn worktree_with<'a>(worktrees: &'a [Worktree], branch: &str) -> Option<&'a Worktree> {
+    worktrees.iter().find(|w| !w.missing && w.branch.as_deref() == Some(branch))
 }
 
 pub fn worktrees(repo: &Path) -> Result<Vec<Worktree>> {
@@ -1356,6 +1416,59 @@ mod tests {
         assert!(!status(&repo).unwrap().branches.contains(&"ABC-3-done".to_string()));
         assert!(remove_worktree(&repo, &repo, false).is_err(), "the main checkout is never removed");
         assert!(!st.branch_info["ABC-3-done"].has_upstream);
+    }
+
+    #[test]
+    fn an_empty_branch_knows_when_it_was_made() {
+        let (_tmp, repo) = fixture();
+        let before = now_secs();
+        sh(&repo, &["worktree", "add", "-q", "-b", "ABC-1-agent", repo.with_file_name("wt").to_str().unwrap(), "main"]);
+        sh(&repo, &["switch", "-q", "-c", "ABC-2-work"]);
+        commit(&repo, "ABC-2 work");
+        sh(&repo, &["switch", "-q", "main"]);
+        let st = status(&repo).unwrap();
+        let created = st.branch_info["ABC-1-agent"].created.expect("from its reflog");
+        assert!(st.branch_info["ABC-1-agent"].empty && (before - 5..=now_secs() + 5).contains(&created), "{created}");
+        assert_eq!(st.branch_info["ABC-2-work"].created, None, "has commits of its own: its last commit says how old it is");
+    }
+
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    }
+
+    #[test]
+    fn reads_creation_from_the_first_reflog_entry_only() {
+        let zero = "0".repeat(40);
+        let log = format!("{zero} 21398dd Dana Q. Doe <d@x> 1794533606 +0100\tbranch: Created from main\n21398dd 10c711f t <t@t> 1794533700 +0100\tcommit: x\n");
+        assert_eq!(created_at(&log), Some(1794533606));
+        assert_eq!(created_at("21398dd 10c711f t <t@t> 1794533700 +0100\tcommit: x\n"), None, "expired: the first entry isn't the creation");
+        assert_eq!(created_at(""), None);
+    }
+
+    #[test]
+    fn tells_never_pushed_from_in_sync_and_gone() {
+        let parse = |lines: &[&str]| parse_upstream(&lines.join("\n"));
+        assert_eq!(parse(&["# branch.oid abc", "# branch.head PAY-1"]), Upstream::NeverPushed);
+        assert_eq!(parse(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1", "# branch.ab +0 -0"]), Upstream::Tracking { ahead: 0, behind: 0 });
+        assert_eq!(parse(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1", "# branch.ab +2 -1", "1 .M N... a b c d e f x"]), Upstream::Tracking { ahead: 2, behind: 1 });
+        assert_eq!(parse(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1"]), Upstream::Gone);
+        assert_eq!(parse(&["# branch.oid abc", "# branch.head (detached)"]), Upstream::Detached);
+    }
+
+    #[test]
+    fn upstream_state_of_real_checkouts() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "-u", "origin", "main"]);
+        assert_eq!(upstream_state(&repo), Some(Upstream::Tracking { ahead: 0, behind: 0 }));
+        sh(&repo, &["switch", "-q", "-c", "PAY-1-new"]);
+        assert_eq!(upstream_state(&repo), Some(Upstream::NeverPushed), "a fresh branch, never pushed");
+        push(&repo, "PAY-1-new").unwrap();
+        sh(&repo, &["push", "-q", "origin", "--delete", "PAY-1-new"]);
+        sh(&repo, &["fetch", "-q", "--prune", "origin"]);
+        assert_eq!(upstream_state(&repo), Some(Upstream::Gone));
     }
 
     #[test]

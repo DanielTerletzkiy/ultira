@@ -769,9 +769,47 @@ impl Hub {
         }
     }
 
+    /// Check out (C, the button, the menu and ⌘K alike): opens the PR's branch where it is checked
+    /// out already, and asks first when that would make a new folder. Git is read again rather
+    /// than the last scan: a worktree made since then already has the branch.
+    pub(crate) fn checkout_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+        let (index, branch) = match self.checkout_target(pr) {
+            Ok(target) => target,
+            Err(why) => {
+                self.toast_about(pr.repo.clone(), ToastKind::Failed, format!("Can't check out #{}: {why}", pr.number), None);
+                cx.notify();
+                return;
+            }
+        };
+        let about = format!("check out {}", pr.url);
+        if self.asking(&about).is_some() {
+            return;
+        }
+        let project = &self.projects[index];
+        let (repo, name, ide) = (project.path.clone(), project.name.clone(), project.preferred.as_ref().map(|(id, _)| ultira_ide::product_name(id).to_string()));
+        let pr = pr.clone();
+        let lookup = (repo.clone(), branch.clone());
+        self.background(
+            cx,
+            move || ultira_git::worktrees(&lookup.0).ok().and_then(|all| checked_out_in(&all, &lookup.1)),
+            move |this, there, cx| {
+                if there.is_some() {
+                    return this.check_out_pr_now(&pr, cx);
+                }
+                let folder = short_home(&ultira_git::worktree_path(&repo, &branch));
+                let mut ask = Confirm::new(about, IconName::FolderGit2, theme::accent(), format!("Check out #{} in a new worktree?", pr.number), format!("{} · {}", pr.title, pr.repo), "Check out");
+                for (label, value) in checkout_facts(&branch, &folder, ide.as_deref()) {
+                    ask = ask.fact(label, value);
+                }
+                let note = format!("{name} itself stays as it is: the branch gets its own folder next to it.");
+                this.ask(ask.note(note).run(move |this, cx| this.check_out_pr_now(&pr, cx)), cx);
+            },
+        );
+    }
+
     /// Checks the PR's branch out next to your own work (a worktree, the main checkout stays as it
     /// is) and opens it in the project's IDE.
-    pub(crate) fn checkout_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
+    fn check_out_pr_now(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
         let (index, branch) = match self.checkout_target(pr) {
             Ok(target) => target,
             Err(why) => {
@@ -959,7 +997,7 @@ impl Hub {
         };
         let asked = self.overview_count(&self.reviewing);
         let mut segmented = ui::segmented()
-            .child(seg("prs-reviewing", format!("Review · {}", self.review_count_label()), PrTab::Reviewing, format!("Needs your review · {asked} asked for it in all"), "1"))
+            .child(seg("prs-reviewing", format!("Review · {}", self.review_count_label()), PrTab::Reviewing, review_split(&self.review_count_label(), &asked), "1"))
             .child(seg("prs-mine", format!("Mine · {}", self.overview_count(&self.mine)), PrTab::Mine, "Opened by you".into(), "2"));
         if let Some(key) = &ticket {
             segmented = segmented.child(seg("prs-ticket", format!("Ticket: {key}"), PrTab::Ticket, "Linked to this ticket".into(), "3"));
@@ -991,10 +1029,10 @@ impl Hub {
                     self.review_count_label(),
                     match self.unavailable(&self.reviewing) {
                         Some(note) => caption(note).text_color(c(theme::AMBER)),
-                        None => caption(format!("of {asked} asking you{}", self.reviews_age().map(|age| format!(" · updated {age}")).unwrap_or_default())),
+                        None => caption(format!("of {asked} review requests{}", self.reviews_age().map(|age| format!(" · updated {age}")).unwrap_or_default())),
                     },
                 ),
-                "Show the pull requests waiting for your review",
+                "Show your review requests, the ones that need you first",
                 (PrTab::Reviewing, PrFilter::All),
             ))
             .child(stat(
@@ -1025,7 +1063,8 @@ impl Hub {
             ));
 
         let title = match tab {
-            PrTab::Reviewing => "Needs your review".to_string(),
+            // All of them, not only the ones that need you: the header says what the list holds.
+            PrTab::Reviewing => "Review requests".to_string(),
             PrTab::Mine => "Opened by you".to_string(),
             PrTab::Ticket => format!("Linked to {}", ticket.clone().unwrap_or_default()),
         };
@@ -1186,6 +1225,10 @@ impl Hub {
         } else {
             format!("{} of {}", shown.len(), found.pull_requests.len())
         };
+        let count = match (tab, self.review_count()) {
+            (PrTab::Reviewing, Some(needs)) if count != "—" => with_needs_you(count, needs),
+            _ => count,
+        };
         let table = ui::card()
             .flex_shrink_0()
             .child(ui::card_header(title, count).child(
@@ -1338,7 +1381,7 @@ impl Hub {
                     .flex_wrap()
                     .child(act(ui::outline_button("preview-checkout", Some(IconName::GitBranch), "Check out"), Hub::checkout_pr, cx).tooltip_key(
                         match self.checkout_target(pr) {
-                            Ok((i, _)) => format!("Check the branch out in a worktree next to {} and open it in the IDE", self.projects[i].name),
+                            Ok((i, _)) => format!("Open the branch in the IDE, in a worktree next to {} (asks before making a new folder)", self.projects[i].name),
                             Err(why) => why,
                         },
                         "C",
@@ -1601,6 +1644,38 @@ fn hidden_note(hidden: &[&PullRequest], me: &[String], narrowing: Narrowing) -> 
         .child(div().flex_1().min_w_0().child(text))
 }
 
+/// Where `branch` is checked out already, the main checkout included; a worktree whose folder
+/// was deleted by hand holds nothing.
+fn checked_out_in(worktrees: &[ultira_git::Worktree], branch: &str) -> Option<PathBuf> {
+    ultira_git::worktree_with(worktrees, branch).map(|w| w.path.clone())
+}
+
+/// What Check out's question names: the branch, the folder it makes and the IDE that opens.
+fn checkout_facts(branch: &str, folder: &str, ide: Option<&str>) -> [(&'static str, String); 3] {
+    [
+        ("Branch", branch.to_string()),
+        ("New folder", folder.to_string()),
+        ("Opens in", ide.map_or_else(|| "no IDE: none is set for this project".to_string(), str::to_string)),
+    ]
+}
+
+/// The Review tab's tooltip: how many need your review out of all review requests, so its count
+/// and the list's ("Review requests 5") read as the two numbers they are.
+fn review_split(needs: &str, asked: &str) -> String {
+    let verb = if needs == "1" { "needs" } else { "need" };
+    format!("{needs} {verb} your review · {asked} review requests in all")
+}
+
+/// The review list's count with how many of them need you ("5 · 2 need you"); only the count
+/// when none do, so it never sits over "Nothing needs your review" claiming otherwise.
+fn with_needs_you(count: String, needs: usize) -> String {
+    match needs {
+        0 => count,
+        1 => format!("{count} · 1 needs you"),
+        n => format!("{count} · {n} need you"),
+    }
+}
+
 /// The PR's one badge: where it stands, or for one of your review requests (`review`) where it
 /// stands for you. A reviewer reads "Blocked" as nothing to do, so that stays for authors.
 pub(crate) fn badge(pr: &PullRequest, review: Option<Queue>) -> (&'static str, u32) {
@@ -1853,7 +1928,7 @@ pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], review: Option<Queue>, c
 
 #[cfg(test)]
 mod tests {
-    use super::{PrFilter, PrFilters, PrTab, badge, facts, pr_matches_text, review_note, standing_summary};
+    use super::{PrFilter, PrFilters, PrTab, badge, checked_out_in, checkout_facts, facts, pr_matches_text, review_note, review_split, standing_summary, with_needs_you};
     use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Queue, Review, Reviewer, Standing, Tasks};
 
     fn pr() -> PullRequest {
@@ -1963,5 +2038,33 @@ mod tests {
         assert_eq!(filters.of(PrTab::Reviewing).names(), "the “Open tasks” filter and Hide drafts");
         assert!(!PrFilter::chips(PrTab::Reviewing).contains(&PrFilter::Blocked), "where a request stands for you is its group");
         assert_eq!([PrFilter::OpenTasks.next(PrTab::Reviewing), PrFilter::Blocked.next(PrTab::Mine)], [PrFilter::All, PrFilter::ChangesRequested]);
+    }
+
+    #[test]
+    fn needs_your_review_only_ever_counts_what_needs_you() {
+        assert_eq!(review_split("2", "5"), "2 need your review · 5 review requests in all");
+        assert_eq!(review_split("1", "5"), "1 needs your review · 5 review requests in all");
+        assert_eq!(with_needs_you("5".into(), 2), "5 · 2 need you");
+        assert_eq!(with_needs_you("3 of 5".into(), 1), "3 of 5 · 1 needs you");
+        assert_eq!(with_needs_you("5".into(), 0), "5", "never a number over “Nothing needs your review”");
+    }
+
+    #[test]
+    fn check_out_asks_only_before_making_a_folder() {
+        let wt = |path: &str, branch: Option<&str>, missing: bool| ultira_git::Worktree {
+            path: path.into(),
+            branch: branch.map(str::to_string),
+            is_main: path == "/r/shop",
+            dirty_files: 0,
+            missing,
+            detached_at: None,
+        };
+        let all = [wt("/r/shop", Some("main"), false), wt("/r/shop.worktrees/gone", Some("SHOP-9"), true), wt("/r/shop.worktrees/SHOP-142", Some("SHOP-142"), false)];
+        assert_eq!(checked_out_in(&all, "SHOP-142"), Some("/r/shop.worktrees/SHOP-142".into()), "already there: just open it");
+        assert_eq!(checked_out_in(&all, "main"), Some("/r/shop".into()), "the main checkout counts too");
+        assert_eq!(checked_out_in(&all, "SHOP-9"), None, "a deleted folder holds nothing: ask");
+        let facts = checkout_facts("feature/x", "~/r/shop.worktrees/feature-x", Some("WebStorm"));
+        assert_eq!(facts.map(|(_, v)| v), ["feature/x", "~/r/shop.worktrees/feature-x", "WebStorm"]);
+        assert_eq!(checkout_facts("b", "f", None)[2].1, "no IDE: none is set for this project");
     }
 }

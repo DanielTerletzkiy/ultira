@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
@@ -62,6 +61,42 @@ impl Hub {
             && !matches!(self.removals.get(&wt.path), Some(Removal::Running))
     }
 
+    /// Whether the cleanup takes this worktree as things are ticked: one it suggests unless you
+    /// unticked it, one it doesn't suggest only if you ticked it.
+    fn ticked(&self, project: usize, wt: &Worktree) -> bool {
+        let suggested = self.finished_verdict(project, wt).is_some_and(|v| v.suggested);
+        self.cleanable(project, wt) && if suggested { !self.cleanup.kept.contains(&wt.path) } else { self.cleanup.picked.contains(&wt.path) }
+    }
+
+    /// Ticks a worktree in or out of the cleanup.
+    fn toggle_tick(&mut self, path: &Path, cx: &mut Context<Self>) {
+        // By path: a rescan may have renumbered the projects since the row rendered.
+        let Some((project, wt)) = self.linked_worktrees().find(|(_, w)| w.path == path) else { return };
+        let suggested = self.finished_verdict(project, wt).is_some_and(|v| v.suggested);
+        let set = if suggested { &mut self.cleanup.kept } else { &mut self.cleanup.picked };
+        if !set.remove(path) {
+            set.insert(path.to_path_buf());
+        }
+        cx.notify();
+    }
+
+    /// Why a worktree the cleanup could take stays out of it, for its row (`None`: it goes, or
+    /// it isn't finished at all).
+    fn kept_because(&self, project: usize, wt: &Worktree) -> Option<String> {
+        let verdict = self.finished_verdict(project, wt).filter(|v| v.cleanable)?;
+        if let Some(agent) = self.busy_agent_in(&wt.path) {
+            return Some(format!("Kept: {} {} inside", agent.tool.name(), agent_doing(agent)));
+        }
+        if self.ticked(project, wt) || matches!(self.removals.get(&wt.path), Some(Removal::Running)) {
+            return None;
+        }
+        Some(if verdict.suggested {
+            "Kept: you unticked it · not suggested again until Ultira restarts".to_string()
+        } else {
+            "Kept: unpushed commits · tick it to clean up the folder anyway; the branch and its commits stay".to_string()
+        })
+    }
+
     /// The sessions still open inside a worktree (also dismissed ones).
     pub(crate) fn sessions_inside(&self, path: &Path) -> Vec<&Agent> {
         self.agents.iter().filter(|a| a.state != State::Done && a.cwd.starts_with(path)).collect()
@@ -112,11 +147,12 @@ impl Hub {
         }
     }
 
-    /// One project's worktrees the cleanup takes: finished, nobody at work inside, not kept.
-    /// The Projects page counts these too.
+    /// One project's worktrees the cleanup takes: finished, nobody at work inside, ticked (see
+    /// [`Self::ticked`]). What "finished" counts everywhere: the Projects page, Agents ›
+    /// Worktrees, its Clean up button and Home's hint.
     pub(crate) fn finished_worktrees(&self, project: usize) -> Vec<&Worktree> {
         let linked = self.projects[project].status.iter().flat_map(|s| s.worktrees.iter().filter(|w| !w.is_main && (w.missing || w.path.exists())));
-        linked.filter(|w| self.cleanable(project, w) && !self.cleanup.kept.contains(&w.path)).collect()
+        linked.filter(|w| self.ticked(project, w)).collect()
     }
 
     /// What the cleanup takes: the ticked finished worktrees and sessions without a folder, but
@@ -277,22 +313,34 @@ impl Hub {
         let running = self.removals.values().any(|r| matches!(r, Removal::Running));
         let mut projects: Vec<usize> = all.iter().map(|&(p, _)| p).collect::<BTreeSet<_>>().into_iter().collect();
         projects.sort_by_key(|&p| self.projects[p].name.to_lowercase());
-        let finished = all.iter().filter(|&&(p, w)| self.finished_verdict(p, w).is_some_and(|v| v.cleanable)).count();
-        let mut subtitle = vec![format!("{} in {}", ui::count(all.len(), "worktree"), ui::count(projects.len(), "project")), format!("{finished} finished")];
+        // "Finished" is what the Clean up button takes: the same worktrees, never more.
+        let kept = all.iter().filter(|&&(p, w)| self.kept_because(p, w).is_some()).count();
+        let mut subtitle = vec![format!("{} in {}", ui::count(all.len(), "worktree"), ui::count(projects.len(), "project")), format!("{} finished", planned.len())];
+        if kept > 0 {
+            subtitle.push(format!("{kept} kept"));
+        }
         if !orphans.is_empty() {
             subtitle.push(format!("{} without a folder", ui::count(orphans.len(), "session")));
         }
         let n = planned.len() + ending.len();
-        let header = crate::shell::page_header("Worktrees", subtitle.join(" · ")).child(
+        let button = if n == 0 && !running {
+            let tip = if kept > 0 {
+                "Nothing ticked. Each kept worktree says why on its row; tick one to clean it up anyway."
+            } else {
+                "A worktree counts once its branch is merged or its remote branch deleted, its folder was deleted, or it was untouched for 30 days with every commit pushed. Never with uncommitted files or an agent at work."
+            };
+            ui::outline_button("worktrees-clean-up", Some(IconName::BrushCleaning), "Nothing to clean up").opacity(0.5).cursor_default().tooltip_text(tip)
+        } else {
             ui::accent_button("worktrees-clean-up", Some(IconName::BrushCleaning), if running { "Cleaning up…".to_string() } else { format!("Clean up {n}") })
-                .when(n == 0 || running, |el| el.opacity(0.5).cursor_default())
-                .tooltip_text(if n == 0 { "Nothing ticked to clean up" } else { "Asks first, listing every worktree, branch and session it takes" })
+                .when(running, |el| el.opacity(0.5).cursor_default())
+                .tooltip_text("Asks first, listing every worktree, branch and session it takes")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !running {
                         this.ask_cleanup(cx);
                     }
-                })),
-        );
+                }))
+        };
+        let header = crate::shell::page_header("Worktrees", subtitle.join(" · ")).child(button);
         let mut row = 0;
         let mut cards: Vec<AnyElement> = projects
             .into_iter()
@@ -343,37 +391,32 @@ impl Hub {
         let p = &self.projects[project];
         let status = p.status.as_ref();
         let cleanable = self.cleanable(project, wt);
-        let ticked = cleanable && !self.cleanup.kept.contains(&wt.path);
+        let ticked = self.ticked(project, wt);
+        let suggested = self.finished_verdict(project, wt).is_some_and(|v| v.suggested);
         let inside = self.sessions_inside(&wt.path);
-        let last_commit = wt.branch.as_deref().and_then(|b| status?.branch_info.get(b)).map(|i| i.last_commit).filter(|t| *t > 0);
         let unpushed = wt.branch.as_deref().is_some_and(|b| status.is_some_and(|s| s.has_unpushed(b)));
         let pill = self.finished_verdict(project, wt).map(|v| (v.label, v.hex)).or_else(|| unpushed.then(|| ("unpushed".to_string(), AMBER)));
-        let mut about = Vec::new();
-        if let Some(t) = last_commit {
-            about.push(format!("last commit {}", crate::tickets::ago_time(SystemTime::UNIX_EPOCH + Duration::from_secs(t.unsigned_abs()))));
-        }
+        let mut about: Vec<String> = wt.branch.as_deref().and_then(|b| status?.branch_info.get(b)).and_then(crate::cleanup::branch_age).into_iter().collect();
         about.extend(inside.iter().map(|a| format!("{} {} inside: “{}”", a.tool.name(), agent_doing(a), a.title())));
-        let fate = cleanable.then(|| {
-            let ends = if inside.is_empty() { "" } else { " · the session inside ends with it" };
-            format!("{}{ends}", self.leftovers(project, wt))
+        // What the cleanup does with it, or why it stays out.
+        let fate = self.kept_because(project, wt).or_else(|| {
+            ticked.then(|| {
+                let ends = if inside.is_empty() { "" } else { " · the session inside ends with it" };
+                format!("{}{ends}", self.leftovers(project, wt))
+            })
         });
         let tick = {
             let path = wt.path.clone();
+            let tip = match (ticked, suggested) {
+                (true, _) => "Goes with the cleanup; untick to keep it",
+                (false, true) => "Kept: left out of the cleanup and not suggested until Ultira restarts",
+                (false, false) => "Not ticked by default: its branch has commits that aren't pushed. Tick to remove the folder anyway; the branch and its commits stay.",
+            };
             div()
                 .id(SharedString::from(format!("wtv-tick-{n}")))
                 .flex_shrink_0()
                 .size(px(18.))
-                .when(cleanable, |el| {
-                    el.cursor_pointer()
-                        .child(ui::checkbox(ticked))
-                        .tooltip_text(if ticked { "Goes with the cleanup; untick to keep it" } else { "Kept: left out of the cleanup and not suggested until Ultira restarts" })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.cleanup.kept.remove(&path) {
-                                this.cleanup.kept.insert(path.clone());
-                            }
-                            cx.notify();
-                        }))
-                })
+                .when(cleanable, |el| el.cursor_pointer().child(ui::checkbox(ticked)).tooltip_text(tip).on_click(cx.listener(move |this, _, _, cx| this.toggle_tick(&path, cx))))
         };
         let ide = p.preferred.as_ref().map(|i| i.0.clone()).unwrap_or_default();
         let (open_path, remove_path) = (wt.path.clone(), wt.path.clone());
@@ -410,7 +453,7 @@ impl Hub {
                     })
                     .child(
                         ui::ghost_icon(SharedString::from(format!("wtv-remove-{n}")), IconName::Trash)
-                            .when(cleanable, |el| el.text_color(c(GREEN)))
+                            .when(ticked, |el| el.text_color(c(GREEN)))
                             .tooltip_text(remove_tip)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 // A rescan may have renumbered the projects since this rendered.
@@ -510,7 +553,7 @@ impl Hub {
                 .cursor_pointer()
                 .bg(c(theme::SURFACE))
                 .hover(|el| el.bg(c(theme::HOVER)))
-                .tooltip_text("Merged, remote branch deleted, folder deleted or untouched for 30 days — and nothing uncommitted. Click to see every worktree and clean up.")
+                .tooltip_text("Merged, remote branch deleted, folder deleted, or untouched for 30 days with every commit pushed — and nothing uncommitted. Click to see every worktree and clean up.")
                 .on_click(cx.listener(|this, _, _, cx| this.show_worktrees(cx)))
                 .child(gpui_kit::component::Icon::new(IconName::Trash).size(px(14.)).text_color(c(GREEN)))
                 .child(

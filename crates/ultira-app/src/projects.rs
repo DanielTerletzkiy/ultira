@@ -731,7 +731,8 @@ impl Hub {
                     let ide = project.preferred.as_ref().map(|p| p.0.clone()).unwrap_or_default();
                     let verdict = self.worktree_verdict(index, wt);
                     let remove_path = wt.path.clone();
-                    let suggest = verdict.as_ref().is_some_and(|v| v.cleanable);
+                    // As Agents › Worktrees ticks it: not a stale one with unpushed commits.
+                    let suggest = verdict.as_ref().is_some_and(|v| v.suggested);
                     let agent = self.agent_in_worktree(&wt.path);
                     let place = if wt.is_main { format!("primary · {}", short_home(&wt.path)) } else { short_path(&wt.path, &project.path) };
                     ui::table_row(("wt", i), false)
