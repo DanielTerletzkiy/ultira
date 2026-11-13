@@ -27,6 +27,10 @@ pub(crate) struct Page {
 pub(crate) struct History {
     pages: Vec<Page>,
     at: usize,
+    /// Pages dropped from the start (past [`MAX_PAGES`]), so a page's place stays the same.
+    dropped: usize,
+    /// The place of the PR page a ticket was opened from (its chip, `T`, ⌘K).
+    ticket_from: Option<usize>,
 }
 
 impl History {
@@ -41,13 +45,22 @@ impl History {
         self.pages.push(page);
         if self.pages.len() > MAX_PAGES {
             self.pages.remove(0);
+            self.dropped += 1;
         }
         self.at = self.pages.len() - 1;
     }
 
-    /// The page before the current one opened a pull request's page over its view.
+    /// A ticket is opened from the current page, a PR page: the page after it came from there.
+    fn open_from_pr_page(&mut self) {
+        self.ticket_from = self.pages.get(self.at).is_some_and(|page| page.pr.is_some()).then_some(self.dropped + self.at);
+    }
+
+    /// The current page is the one opened from the PR page just before it (not one that page was
+    /// opened over: closing a PR page opened over a ticket returns to that ticket, and Esc there
+    /// leaves the ticket).
     fn after_pr_page(&self) -> bool {
-        self.at.checked_sub(1).and_then(|at| self.pages.get(at)).is_some_and(|page| page.pr.is_some())
+        let Some(at) = self.at.checked_sub(1) else { return false };
+        self.ticket_from == Some(self.dropped + at) && self.pages.get(at).is_some_and(|page| page.pr.is_some())
     }
 
     /// Moves one step back (`-1`) or forward (`1`) and returns the page there.
@@ -72,6 +85,11 @@ impl Hub {
     pub(crate) fn record_page(&mut self) {
         let page = self.page();
         self.history.visit(page);
+    }
+
+    /// A ticket is being opened from the PR page on screen (its chip, `T`, ⌘K).
+    pub(crate) fn open_ticket_from_pr_page(&mut self) {
+        self.history.open_from_pr_page();
     }
 
     /// The open ticket page was reached from a PR's page (its chip, `T`): Esc and the back
@@ -115,7 +133,7 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use super::{History, Page};
+    use super::{History, MAX_PAGES, Page};
     use crate::hub::View;
 
     fn page(view: View) -> Page {
@@ -143,19 +161,64 @@ mod tests {
         assert_eq!(h.step(-1), Some(page(View::Tickets)));
     }
 
+    fn ticket(key: &str, pr: Option<&str>) -> Page {
+        Page { ticket: Some(key.into()), pr: pr.map(str::to_string), ..page(View::Tickets) }
+    }
+
     #[test]
     fn a_ticket_opened_from_a_pr_page_knows_it() {
         let mut h = History::default();
         h.visit(page(View::Home));
         h.visit(Page { pr: Some("pr-1".into()), ..page(View::Home) });
         assert!(!h.after_pr_page());
-        h.visit(Page { ticket: Some("PAY-1".into()), ..page(View::Tickets) });
+        h.open_from_pr_page();
+        h.visit(ticket("PAY-1", None));
         assert!(h.after_pr_page());
-        // Esc (one step back) lands on the PR page, not the ticket list.
+        // Esc (one step back) lands on the PR page, not the ticket list; forward again still knows.
         assert_eq!(h.step(-1).and_then(|p| p.pr), Some("pr-1".to_string()));
+        assert_eq!(h.step(1), Some(ticket("PAY-1", None)));
+        assert!(h.after_pr_page());
         // A ticket opened from the list doesn't.
         h.visit(page(View::Tickets));
-        h.visit(Page { ticket: Some("PAY-2".into()), ..page(View::Tickets) });
+        h.visit(ticket("PAY-2", None));
         assert!(!h.after_pr_page());
+    }
+
+    /// A PR page opened over a ticket's page (its PR rows, ⌘K) and closed again returns to the
+    /// ticket, and Esc there leaves the ticket: it never opens the PR page again.
+    #[test]
+    fn closing_a_pr_page_over_a_ticket_is_not_coming_from_it() {
+        let mut h = History::default();
+        h.visit(page(View::Tickets));
+        h.visit(ticket("PAY-1", None));
+        h.visit(ticket("PAY-1", Some("pr-1")));
+        h.visit(ticket("PAY-1", None));
+        assert!(!h.after_pr_page());
+        // Even when that ticket was itself opened from another PR page.
+        let mut h = History::default();
+        h.visit(Page { pr: Some("pr-0".into()), ..page(View::Home) });
+        h.open_from_pr_page();
+        h.visit(ticket("PAY-1", None));
+        assert!(h.after_pr_page());
+        h.visit(ticket("PAY-1", Some("pr-1")));
+        h.visit(ticket("PAY-1", None));
+        assert!(!h.after_pr_page());
+        // And one opened from that PR page with T does.
+        h.visit(ticket("PAY-1", Some("pr-1")));
+        h.open_from_pr_page();
+        h.visit(ticket("PAY-2", None));
+        assert!(h.after_pr_page());
+    }
+
+    #[test]
+    fn places_hold_past_the_page_limit() {
+        let mut h = History::default();
+        for i in 0..MAX_PAGES {
+            h.visit(ticket(&format!("PAY-{i}"), None));
+        }
+        h.visit(Page { pr: Some("pr-1".into()), ..page(View::Home) });
+        h.open_from_pr_page();
+        h.visit(ticket("PAY-X", None));
+        assert!(h.after_pr_page());
     }
 }

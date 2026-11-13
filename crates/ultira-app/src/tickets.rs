@@ -199,6 +199,7 @@ impl Hub {
         };
         self.background(cx, work, move |this, result, cx| {
             this.settle_message(&busy);
+            let moved = result.is_ok();
             match result {
                 Ok(back) => {
                     let undo = back.map(|back| {
@@ -209,7 +210,7 @@ impl Hub {
                 }
                 Err(err) => this.toast(ToastKind::Failed, format!("Couldn't move {key} to {name}: {err:#}"), None),
             }
-            this.ticket_moved(&key, cx);
+            this.ticket_moved(&key, moved.then_some(name.as_str()), cx);
             // Undo runs from wherever you are now: re-read the ticket, never open it again.
             if this.selected_issue.as_deref() == Some(key.as_str()) {
                 this.select_issue(key, cx);

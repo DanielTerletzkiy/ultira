@@ -662,6 +662,20 @@ impl Hub {
         let scroll = page.head_scroll.clone();
         let (offset, max) = (scroll.offset().y, scroll.max_offset().y);
         let more_below = max > gpui_kit::px(1.) && -offset < max - gpui_kit::px(1.);
+        // Those are the last frame's measures: when this frame's layout (a section unfolded or
+        // folded, the window resized) changes the answer, the page is drawn again with it.
+        let (measured, hub) = (page.head_scroll.clone(), cx.entity_id());
+        let remeasure = canvas(
+            move |_, window, _| {
+                let (offset, max) = (measured.offset().y, measured.max_offset().y);
+                if (max > gpui_kit::px(1.) && -offset < max - gpui_kit::px(1.)) != more_below {
+                    window.on_next_frame(move |_, cx| cx.notify(hub));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
         let head = div()
             .relative()
             .flex_shrink_0()
@@ -669,6 +683,7 @@ impl Hub {
             .flex()
             .flex_col()
             .child(v_flex().id("pr-page-head").min_h_0().track_scroll(&page.head_scroll).overflow_y_scroll().pb_1().child(facts).children(tickets).child(actions).children(checks).children(description))
+            .child(remeasure)
             .when(more_below, |el| {
                 el.child(div().absolute().left_0().right_0().bottom_0().h(px(28.)).bg(linear_gradient(180., linear_color_stop(tint(theme::MAIN, 0.), 0.), linear_color_stop(c(theme::MAIN), 1.)))).child(
                     h_flex()
