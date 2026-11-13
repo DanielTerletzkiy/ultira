@@ -5,6 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 
 use ultira_atlassian::{IssueQuery, IssueSummary, StatusCategory};
 use ultira_forge::PullRequest;
@@ -309,7 +310,7 @@ impl Hub {
         let list = self.render_view_list(cx);
 
         v_flex()
-            .w(px(256.))
+            .w(crate::theme::sidebar_width())
             .flex_shrink_0()
             .h_full()
             .px_3()
@@ -347,7 +348,7 @@ impl Hub {
                     .hover(|el| el.bg(c(theme::HOVER)).text_color(c(TEXT_MUTED)))
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))
                     .child(Icon::new(IconName::Search).small())
-                    .child(div().flex_1().text_size(px(14.)).child("Search or run…"))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child("Search or run…"))
                     .child(ui::kbd("⌘K")),
             )
             .child(v_flex().id("view-list").flex_1().min_h_0().overflow_y_scroll().gap(px(2.)).children(list))
@@ -442,10 +443,12 @@ impl Hub {
                     .child(div().text_size(px(14.)).font_semibold().truncate().child(name))
                     .child(div().id("account-status").text_size(px(12.)).text_color(c(TEXT_MUTED)).truncate().tooltip_text(status.clone()).child(status)),
             )
-            .child(ui::ghost_icon("shortcuts", IconName::Keyboard).tooltip_text("Keyboard shortcuts (?)").on_click(cx.listener(|this, _, _, cx| {
-                this.shortcuts_open = true;
-                cx.notify();
-            })))
+            .when(!crate::theme::sidebar_tight(), |el| {
+                el.child(ui::ghost_icon("shortcuts", IconName::Keyboard).tooltip_text("Keyboard shortcuts (?)").on_click(cx.listener(|this, _, _, cx| {
+                    this.shortcuts_open = true;
+                    cx.notify();
+                })))
+            })
             .child(ui::ghost_icon("refresh", IconName::RefreshCw).tooltip_text("Refresh everything").on_click(cx.listener(|this, _, _, cx| {
                 this.rescan(cx);
                 if this.jira.is_some() {
@@ -506,6 +509,8 @@ fn with_key(key: Option<String>, text: String) -> String {
 pub(crate) fn page_header(title: impl Into<SharedString>, subtitle: impl Into<SharedString>) -> Div {
     h_flex()
         .flex_shrink_0()
+        // Where the controls leave the title too little room (a high zoom), they go under it.
+        .flex_wrap()
         .px_8()
         .pt_5()
         .pb_5()
@@ -513,7 +518,7 @@ pub(crate) fn page_header(title: impl Into<SharedString>, subtitle: impl Into<Sh
         .child(
             v_flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(220.))
                 .gap_1()
                 .child(ui::truncated(title).text_size(px(22.)).font_semibold())
                 .child(ui::truncated(subtitle).text_size(px(14.)).text_color(c(TEXT_MUTED))),

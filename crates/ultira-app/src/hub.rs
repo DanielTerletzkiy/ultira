@@ -309,7 +309,10 @@ impl Hub {
                 }
                 _ => {}
             }),
+            // Narrow layouts (see `theme::narrow`) follow the window's width.
+            cx.observe_window_bounds(window, |_, window, _| crate::theme::note_window(window)),
         ];
+        crate::theme::note_window(window);
 
         let mut hub = Self {
             view: View::Home,

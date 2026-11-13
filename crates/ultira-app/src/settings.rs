@@ -7,6 +7,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_atlassian::{Config, JiraConfig, delete_secret, load_secret, secret, store_secret};
 use ultira_forge::Provider;
 
@@ -67,7 +68,7 @@ impl SettingsSection {
             SettingsSection::Projects => "Where Ultira looks for repositories, and what it leaves out",
             SettingsSection::Updates => "How often Ultira checks for changes, and which ones notify you",
             SettingsSection::Agents => "How agents start, when they count as stalled, and what they can do through Ultira",
-            SettingsSection::Appearance => "The accent colour",
+            SettingsSection::Appearance => "The zoom and the accent colour",
         }
     }
 
@@ -574,6 +575,30 @@ impl Hub {
         cx.notify();
     }
 
+    /// Applies and saves a zoom (clamped to 80…200 %); everything re-lays out at once.
+    fn apply_zoom(&mut self, percent: u32, cx: &mut Context<Self>) -> u32 {
+        let applied = crate::theme::set_zoom(cx, percent);
+        if self.config.zoom != applied {
+            self.config.zoom = applied;
+            self.save_config();
+        }
+        cx.notify();
+        applied
+    }
+
+    /// ⌘+ / ⌘- (one step either way) and ⌘0 (`0`: back to 100 %), with a toast saying where it is.
+    pub(crate) fn zoom_by(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let target = if delta == 0 { crate::theme::DEFAULT_ZOOM } else { crate::theme::zoom_percent().saturating_add_signed(delta) };
+        let applied = self.apply_zoom(target, cx);
+        let edge = match applied {
+            crate::theme::MAX_ZOOM if delta > 0 => " (the largest)",
+            crate::theme::MIN_ZOOM if delta < 0 => " (the smallest)",
+            _ => "",
+        };
+        let text = if delta == 0 { format!("Back to {applied} %") } else { format!("{applied} %{edge} · ⌘0 resets") };
+        self.toast_replacing("Zoom", ToastKind::Info, text);
+    }
+
     fn render_updates(&self, cx: &mut Context<Self>) -> Div {
         let current = self.config.refresh_secs;
         let on = self.config.notifications;
@@ -646,10 +671,40 @@ impl Hub {
 
     fn render_appearance(&self, cx: &mut Context<Self>) -> Div {
         let current = crate::theme::accent();
+        let zoom = crate::theme::zoom_percent();
+        let step = |id: &'static str, icon: IconName, tip: &'static str, keys: &'static str, to: u32, enabled: bool| {
+            ui::outline_button(id, Some(icon), "")
+                .when(!enabled, |el| el.opacity(0.4).cursor_default())
+                .tooltip_key(tip, keys)
+                .when(enabled, |el| el.on_click(cx.listener(move |this, _, _, cx| {
+                    this.apply_zoom(to, cx);
+                })))
+        };
         v_flex()
             .gap_5()
-            .child(ui::muted("The accent colours the logo, the active navigation item, the working-on progress and the main call to action."))
+            .child(ui::label("Zoom"))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(step("zoom-out", IconName::Minus, "Zoom out", "⌘-", zoom.saturating_sub(crate::theme::ZOOM_STEP), zoom > crate::theme::MIN_ZOOM))
+                            .child(div().min_w(px(64.)).text_center().text_size(px(16.)).font_semibold().child(format!("{zoom} %")))
+                            .child(step("zoom-in", IconName::Plus, "Zoom in", "⌘+", zoom + crate::theme::ZOOM_STEP, zoom < crate::theme::MAX_ZOOM))
+                            .child(
+                                ui::outline_button("zoom-reset", None, "Reset to 100 %")
+                                    .when(zoom == crate::theme::DEFAULT_ZOOM, |el| el.opacity(0.4).cursor_default())
+                                    .when(zoom != crate::theme::DEFAULT_ZOOM, |el| el.on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_zoom(crate::theme::DEFAULT_ZOOM, cx);
+                                    }))),
+                            ),
+                    )
+                    .child(ui::faint("The size of the whole window: text, rows, icons and spacing, 80 – 200 %. ⌘+ and ⌘- zoom anywhere, ⌘0 goes back to 100 %.")),
+            )
             .child(ui::label("Accent"))
+            .child(ui::muted("The accent colours the logo, the active navigation item, the working-on progress and the main call to action."))
             .child(h_flex().flex_wrap().gap_3().children(crate::theme::ACCENTS.iter().map(|(name, hex)| {
                 let hex = *hex;
                 let active = hex == current;

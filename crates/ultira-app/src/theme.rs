@@ -48,6 +48,79 @@ pub const ACCENTS: &[(&str, u32)] = &[
 
 static ACCENT: AtomicU32 = AtomicU32::new(DEFAULT_ACCENT);
 
+/// UI zoom in percent (Settings → Appearance, ⌘+ / ⌘- / ⌘0), like an IDE's zoom.
+pub const DEFAULT_ZOOM: u32 = 100;
+pub const MIN_ZOOM: u32 = 80;
+pub const MAX_ZOOM: u32 = 200;
+pub const ZOOM_STEP: u32 = 10;
+
+static ZOOM: AtomicU32 = AtomicU32::new(DEFAULT_ZOOM);
+
+/// The current zoom in percent.
+pub fn zoom_percent() -> u32 {
+    ZOOM.load(Ordering::Relaxed)
+}
+
+/// A zoom in percent, kept within 80…200 % and on a 10 % step.
+pub fn clamp_zoom(percent: u32) -> u32 {
+    let stepped = (percent + ZOOM_STEP / 2) / ZOOM_STEP * ZOOM_STEP;
+    stepped.clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// The window's width in real pixels, kept by `note_window`.
+static WINDOW_WIDTH: AtomicU32 = AtomicU32::new(1280);
+
+/// Notes the window's width (on opening and on every resize).
+pub fn note_window(window: &Window) {
+    WINDOW_WIDTH.store(f32::from(window.viewport_size().width).round() as u32, Ordering::Relaxed);
+}
+
+/// The window's width as the layout sees it: at 150 % zoom a 1280 px window lays out like an
+/// 853 px one.
+pub fn layout_width() -> f32 {
+    WINDOW_WIDTH.load(Ordering::Relaxed) as f32 * 100. / zoom_percent() as f32
+}
+
+/// The page's width beside the rail and the sidebar, as the layout sees it.
+pub fn page_width() -> f32 {
+    let sidebar = 256. * zoom_percent().min(SIDEBAR_ZOOM) as f32 / zoom_percent() as f32;
+    layout_width() - 72. - sidebar
+}
+
+/// Too narrow for the full layout (a high zoom or a small window): tables leave out columns
+/// that only add detail, agent rows their stats.
+pub fn narrow() -> bool {
+    page_width() < 680.
+}
+
+/// Narrower still (about 200 % in the default window): rows also leave out their decoration.
+pub fn cramped() -> bool {
+    page_width() < 520.
+}
+
+/// The sidebar grows with the zoom up to this, then stays, so at 160 – 200 % the page keeps the
+/// room (the sidebar's rows truncate rather than the page's content).
+const SIDEBAR_ZOOM: u32 = 150;
+
+/// The sidebar's width in real pixels.
+pub fn sidebar_width() -> Pixels {
+    gpui_kit::px(256. * (zoom_percent().min(SIDEBAR_ZOOM) as f32 / 100.))
+}
+
+/// Above `SIDEBAR_ZOOM` the sidebar has less room than its contents want: it leaves out what is
+/// also elsewhere (the shortcuts button: `?`).
+pub fn sidebar_tight() -> bool {
+    zoom_percent() > SIDEBAR_ZOOM
+}
+
+/// Pixels at the current zoom. The app's modules import this in place of GPUI's `px`, so every
+/// fixed size (text, rows, icons, padding, radii) grows with the zoom; the rem-based helpers
+/// (`px_5`, `h_8`, gpui-kit's components) follow the theme's font size, which zooms the same.
+/// Sizes that must stay real pixels (the window, the sandbox driver) use `gpui_kit::px`.
+pub fn px(pixels: f32) -> Pixels {
+    gpui_kit::px(pixels * zoom_percent() as f32 / 100.)
+}
+
 /// The current accent colour.
 pub fn accent() -> u32 {
     ACCENT.load(Ordering::Relaxed)
@@ -106,16 +179,26 @@ pub fn status_hex(category: StatusCategory) -> u32 {
 }
 
 /// Loads the bundled font once and applies the palette.
-pub fn init(cx: &mut App, accent_hex: u32) {
+pub fn init(cx: &mut App, accent_hex: u32, zoom: u32) {
     let fonts = FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
     if let Err(err) = cx.text_system().add_fonts(fonts) {
         eprintln!("could not load bundled fonts: {err:#}");
     }
     Theme::change(ThemeMode::Dark, None, cx);
+    ZOOM.store(clamp_zoom(zoom), Ordering::Relaxed);
     set_accent(cx, accent_hex);
 }
 
-/// Changes the accent and re-maps gpui-kit's theme (inputs, buttons, focus rings) onto it.
+/// Changes the zoom (clamped) and re-lays out every window; returns the zoom applied.
+pub fn set_zoom(cx: &mut App, percent: u32) -> u32 {
+    let percent = clamp_zoom(percent);
+    ZOOM.store(percent, Ordering::Relaxed);
+    set_accent(cx, accent());
+    percent
+}
+
+/// Changes the accent and re-maps gpui-kit's theme (inputs, buttons, focus rings) onto it, at the
+/// current zoom: the font size is also the window's rem, so gpui-kit's components scale with it.
 pub fn set_accent(cx: &mut App, accent_hex: u32) {
     ACCENT.store(accent_hex, Ordering::Relaxed);
     let theme = Theme::global_mut(cx);
@@ -186,7 +269,16 @@ pub fn set_accent(cx: &mut App, accent_hex: u32) {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that would pull in GPUI's own `test` macro and shadow `#[test]`.
-    use super::{DEFAULT_ACCENT, hex_string, on, parse_hex};
+    use super::{DEFAULT_ACCENT, clamp_zoom, hex_string, on, parse_hex};
+
+    #[test]
+    fn zoom_stays_in_range_on_steps() {
+        assert_eq!(clamp_zoom(100), 100);
+        assert_eq!(clamp_zoom(114), 110);
+        assert_eq!(clamp_zoom(115), 120);
+        assert_eq!(clamp_zoom(0), 80);
+        assert_eq!(clamp_zoom(500), 200);
+    }
 
     #[test]
     fn picks_readable_text_on_accent() {

@@ -5,6 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_agents::State;
 use ultira_forge::{PrState, PullRequest, Queue, RepoRef, same_repo};
 use ultira_git::{NewWorktreeReason, Plan, RepoStatus, Switching};
@@ -83,7 +84,9 @@ impl Hub {
             }));
 
         let agents = self.render_agents_panel(crate::agents::TICKET_PLACE, self.agents_for_ticket(&s.key), true, cx);
-        v_flex().w(px(380.)).flex_shrink_0().gap_5().child(details).child(branches).child(pulls).child(agents).into_any_element()
+        let side = v_flex().flex_shrink_0().gap_5();
+        let side = if side_stacked() { side.w_full() } else { side.w(px(380.)) };
+        side.child(details).child(branches).child(pulls).child(agents).into_any_element()
     }
 
     /// Local checkouts of the ticket's branches, with open / create-PR actions.
@@ -420,4 +423,10 @@ fn compact_pr(index: usize, pr: &PullRequest, review: Option<Queue>, me: &[Strin
                 .child(crate::pulls::pr_facts(pr, me, review, false).flex_wrap()),
         )
         .child(ui::pill(badge, hex))
+}
+
+/// The ticket page's side column (Details, branches, PRs, agents) goes under the description
+/// where the page can't hold both side by side (a high zoom, a small window).
+pub(crate) fn side_stacked() -> bool {
+    crate::theme::page_width() < 820.
 }

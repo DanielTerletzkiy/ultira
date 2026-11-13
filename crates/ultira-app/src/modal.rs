@@ -9,6 +9,7 @@ use std::rc::Rc;
 use gpui_kit::component::FocusTrapElement;
 use gpui_kit::component::input::{Enter, IndentInline, OutdentInline};
 use gpui_kit::*;
+use crate::theme::px;
 
 use crate::hub::Hub;
 use crate::shortcuts::ConfirmDialog;

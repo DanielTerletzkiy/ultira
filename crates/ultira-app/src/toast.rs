@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 
 use crate::hub::Hub;
 use crate::theme::{self, BORDER, CARD, GREEN, RED, TEXT, TEXT_FAINT, TEXT_MUTED, c};
@@ -24,7 +25,6 @@ const MAX: usize = 4;
 /// and the rail's Settings stay in sight.
 const MARGIN: f32 = 12.;
 const FOOTER: f32 = 65.;
-const WIDTH: f32 = 72. + 256. - 2. * MARGIN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToastKind {
@@ -83,6 +83,14 @@ impl Hub {
         self.push_toast(Some(about.into()), kind, text.into(), action);
     }
 
+    /// A toast about `about` that takes the place of the last one about it, so a key pressed
+    /// again and again (zoom) shows one toast, not a stack.
+    pub(crate) fn toast_replacing(&mut self, about: impl Into<SharedString>, kind: ToastKind, text: impl Into<SharedString>) {
+        let about = about.into();
+        self.toasts.shown.retain(|t| t.about.as_ref() != Some(&about));
+        self.push_toast(Some(about), kind, text.into(), None);
+    }
+
     fn push_toast(&mut self, about: Option<SharedString>, kind: ToastKind, text: SharedString, action: Option<ToastAction>) {
         let toasts = &mut self.toasts;
         toasts.next += 1;
@@ -137,7 +145,8 @@ impl Hub {
                     };
                     h_flex()
                         .id(("toast", id))
-                        .w(px(WIDTH))
+                        // The sidebar stops growing at a high zoom (`theme::sidebar_width`).
+                        .w(px(72. - 2. * MARGIN) + theme::sidebar_width())
                         .px_3()
                         .py_2p5()
                         .gap_3()

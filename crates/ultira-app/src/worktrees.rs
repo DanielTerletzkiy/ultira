@@ -12,6 +12,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_agents::{Agent, NotEnded, State};
 use ultira_git::Worktree;
 

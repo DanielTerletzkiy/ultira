@@ -9,6 +9,7 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_atlassian::IssueSummary;
 use ultira_forge::{Forges, NewPullRequest, Provider, PullRequest, RepoRef};
 
@@ -196,6 +197,8 @@ impl Hub {
                     v_flex()
                         .id("pr-dialog")
                         .w(px(520.))
+                        // Never wider than the window (a high zoom, a small window).
+                        .max_w(relative(0.94))
                         .rounded(px(14.))
                         .overflow_hidden()
                         .bg(c(CARD))

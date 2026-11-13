@@ -10,6 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_git::{DeletedBranch, NewWorktreeReason, Plan, RepoStatus, Switching};
 
 use crate::confirm::Confirm;

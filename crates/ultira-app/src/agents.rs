@@ -15,6 +15,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use notify::{RecursiveMode, Watcher};
 use ultira_agents::{Agent, FOLDER_GONE, Focused, Started, State, Surface, Tool};
 
@@ -733,7 +734,8 @@ impl Hub {
                     .flex_shrink_0()
                     .gap_2()
                     .child(Icon::new(if self.unfolded(place, agent) { IconName::ChevronDown } else { IconName::ChevronRight }).xsmall().text_color(c(TEXT_FAINT)))
-                    .child(ui::icon_tile(tool_icon(agent.tool), hex, 32.)),
+                    // Very narrow (200 %): the title needs the room more; the state pill has the colour.
+                    .when(!crate::theme::cramped(), |el| el.child(ui::icon_tile(tool_icon(agent.tool), hex, 32.))),
             )
             .child(
                 v_flex()
@@ -778,7 +780,7 @@ impl Hub {
     /// "iTerm"); narrow lists show its icon alone. Enter does the same on the Agents page. Its
     /// place stays empty for an ended session.
     fn jump_button(&self, place: &'static str, agent: &Agent, cx: &mut Context<Self>) -> Div {
-        let roomy = matches!(place, PAGE_PLACE | PROJECT_PLACE);
+        let roomy = matches!(place, PAGE_PLACE | PROJECT_PLACE) && !crate::theme::narrow();
         let button = self.jump(agent).map(|jump| {
             let (icon, name, what) = self.jump_words(agent, &jump);
             let id = SharedString::from(format!("{place}-jump-{}", agent.session_id));

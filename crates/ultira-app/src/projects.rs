@@ -11,6 +11,7 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMe
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_git::{Base, Checkout, NewWorktreeReason, Plan, RepoStatus, Switching};
 use ultira_ide::{product_name, short_label};
 
@@ -467,6 +468,7 @@ impl Hub {
         // Every card filters: the count of repositories is in the header already.
         let stats = h_flex()
             .flex_shrink_0()
+            .flex_wrap()
             .items_stretch()
             .gap_4()
             .child(filter_card(IconName::FilePen, "With changes", changed, "uncommitted work", ProjectFilter::Changed, "Show only projects with uncommitted changes"))

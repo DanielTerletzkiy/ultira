@@ -6,6 +6,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Selectable, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_atlassian::{IssueSummary, StatusCategory};
 use ultira_forge::{Found, PullRequest};
 
@@ -110,6 +111,7 @@ impl Hub {
         // Stretched like the PR page's: a caption saying why Jira is missing can take two lines.
         let stats = h_flex()
             .flex_shrink_0()
+            .flex_wrap()
             .items_stretch()
             .gap_4()
             .child(open_list(
@@ -149,6 +151,7 @@ impl Hub {
                 ui::stat_card(IconName::CircleDot, "Tickets in progress", doing, note)
             })
             .child(self.render_working_tile(cx));
+        let stacked = crate::theme::page_width() < 900.;
 
         v_flex()
             .size_full()
@@ -159,10 +162,13 @@ impl Hub {
                         .flex_shrink_0()
                         .items_start()
                         .gap_5()
+                        // Too narrow for both columns side by side (a high zoom): one under the other.
+                        .when(stacked, |el| el.flex_col().items_stretch())
                         .child(v_flex().flex_1().min_w_0().gap_5().child(self.render_home_tickets(cx)).child(self.render_activity(cx)))
                         .child(
                             v_flex()
-                                .w(px(460.))
+                                .when(stacked, |el| el.w_full())
+                                .when(!stacked, |el| el.w(px(460.)))
                                 .flex_shrink_0()
                                 .gap_5()
                                 .when_some(self.render_working_on(cx), |el, card| el.child(card))

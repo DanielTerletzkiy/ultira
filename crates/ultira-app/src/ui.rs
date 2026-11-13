@@ -5,6 +5,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 
 use crate::theme::{self, AMBER, BORDER, CARD, HOVER, SELECTED, SURFACE, TEXT, TEXT_FAINT, TEXT_MUTED, WHITE, c, tint};
 use crate::tooltip::{self, Tip};
@@ -90,14 +91,16 @@ fn truncated_line(text: SharedString, line: StyledText) -> Stateful<Div> {
 }
 
 /// KPI card: small icon + label, big number, caption underneath, optional trailing visual.
+/// It never gets narrower than its label: a row of them should `flex_wrap`, so in a narrow window
+/// (or at a high zoom) four become two rows of two.
 pub fn stat_card(icon: IconName, label: &str, value: impl Into<SharedString>, caption: impl IntoElement) -> Div {
-    card().flex_1().px_5().py_4().gap_2().child(
+    card().flex_1().min_w(px(180.)).px_5().py_4().gap_2().child(
         h_flex()
             .gap_2()
             .text_size(px(14.))
             .text_color(c(TEXT_MUTED))
-            .child(Icon::new(icon).small())
-            .child(label.to_string()),
+            .child(Icon::new(icon).small().flex_shrink_0())
+            .child(div().min_w_0().truncate().child(label.to_string())),
     )
     .child(div().text_size(px(32.)).font_bold().child(value.into()))
     .child(caption)
@@ -408,6 +411,7 @@ pub fn faint(text: impl Into<SharedString>) -> Div {
 
 pub fn kbd(text: &str) -> Div {
     div()
+        .flex_shrink_0()
         .px(px(5.))
         .h(px(18.))
         .rounded(px(4.))

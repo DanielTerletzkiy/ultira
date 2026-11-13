@@ -13,6 +13,7 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMe
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_agents::State;
 use ultira_atlassian::{load_secret, secret};
 use ultira_forge::{BitbucketCloud, BitbucketServer, BuildState, Forges, Found, GitHub, MergeStrategy, PrState, Provider, PullRequest, Query, Queue, RepoRef, Review, Standing, dev_status};
@@ -981,6 +982,7 @@ impl Hub {
         };
         let stats = h_flex()
             .flex_shrink_0()
+            .flex_wrap()
             .items_stretch()
             .gap_4()
             .child(stat(

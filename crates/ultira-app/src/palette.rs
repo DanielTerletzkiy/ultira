@@ -11,6 +11,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp
 use gpui_kit::component::{Icon, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_atlassian::{IssueSummary, JiraError};
 
 use crate::commands::{Command, Run};
@@ -639,7 +640,10 @@ impl Hub {
                         .id("palette")
                         .key_context(CONTEXT)
                         .w(px(640.))
-                        .max_h(relative(0.8))
+                        // Never wider than the window (a high zoom, a small window).
+                        .max_w(relative(0.94))
+                        // Under its top offset (176 px at 200 %) it still ends inside the window.
+                        .max_h(relative(0.75))
                         .rounded(px(14.))
                         .overflow_hidden()
                         .bg(c(CARD))

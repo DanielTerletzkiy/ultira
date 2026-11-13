@@ -9,6 +9,7 @@ use gpui_kit::component::input::{Enter, Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_atlassian::{IssueSummary, StartPrefs, Status, StatusCategory, Transition, User};
 
 use crate::hub::Hub;

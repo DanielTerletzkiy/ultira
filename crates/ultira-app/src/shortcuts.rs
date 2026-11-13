@@ -9,6 +9,7 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use crate::theme::px;
 use ultira_atlassian::IssueSummary;
 
 use crate::hub::{Hub, ProjectFilter, View};
@@ -59,6 +60,9 @@ actions!(
         OpenBuild,
         MergePr,
         ConfirmDialog,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
         Quit,
     ]
 );
@@ -68,6 +72,8 @@ actions!(
 enum Scope {
     /// Everywhere, even while typing (modifier keys).
     Always,
+    /// Like `Always`, and also in a dialog, the palette or the cheat sheet (zoom).
+    Global,
     /// Everywhere, but not while typing.
     Anywhere,
     /// On these pages, not while typing.
@@ -94,6 +100,7 @@ fn table() -> Vec<Shortcut> {
             // `Modal`: a dialog, the cheat sheet or a dropdown is open — only Esc acts then.
             let context = match scope {
                 Scope::Always if $keys == "escape" => "Ultira".to_string(),
+                Scope::Global => "Ultira".to_string(),
                 Scope::Always => "Ultira && !Modal".to_string(),
                 Scope::Anywhere => "Ultira && !Input && !Modal".to_string(),
                 Scope::Pages(pages) => {
@@ -114,6 +121,11 @@ fn table() -> Vec<Shortcut> {
         s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
         s!("cmd-[", "⌘[", Back, Scope::Always, "Back to the page before"),
         s!("cmd-]", "⌘]", Forward, Scope::Always, "Forward again"),
+        // ⌘+ is ⌘= on a US keyboard and its own key on a German one; ⌘⇧= is bound below too.
+        s!("cmd-+", "⌘+", ZoomIn, Scope::Global, "Zoom in (bigger text and layout)"),
+        s!("cmd-=", "⌘=", ZoomIn, Scope::Global, "Zoom in (bigger text and layout)"),
+        s!("cmd--", "⌘-", ZoomOut, Scope::Global, "Zoom out"),
+        s!("cmd-0", "⌘0", ResetZoom, Scope::Global, "Reset the zoom to 100 %"),
         s!("escape", "Esc", Dismiss, Scope::Always, "Clear the search or filter · leave the field · close · back to the list"),
         // macOS delivers the produced character (Shift+/ on US, Shift+ß on German) as `?`.
         s!("?", "?", ToggleShortcuts, Scope::Anywhere, "Show these shortcuts"),
@@ -157,13 +169,17 @@ pub fn bind_keys(cx: &mut App) {
     // In the open palette, Cmd-K again selects the query, so typing replaces it.
     cx.bind_keys([KeyBinding::new("cmd-k", SearchEverything, Some(crate::palette::CONTEXT))]);
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.bind_keys([KeyBinding::new("cmd-shift-=", ZoomIn, Some("Ultira"))]);
     // In a dialog, Enter runs the primary button unless another button has focus (Enter clicks
     // that one); Cmd-Enter runs it whatever has focus.
     let enter = format!("{} && !{}", crate::modal::DIALOG, crate::modal::CONTROL);
     cx.bind_keys([KeyBinding::new("enter", ConfirmDialog, Some(&enter)), KeyBinding::new("cmd-enter", ConfirmDialog, Some(crate::modal::DIALOG))]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     // macOS people look for Settings… (⌘,) and Quit in the app menu.
-    cx.set_menus([Menu::new("Ultira").items([MenuItem::action("Settings…", GoSettings), MenuItem::separator(), MenuItem::action("Quit Ultira", Quit)])]);
+    cx.set_menus([
+        Menu::new("Ultira").items([MenuItem::action("Settings…", GoSettings), MenuItem::separator(), MenuItem::action("Quit Ultira", Quit)]),
+        Menu::new("View").items([MenuItem::action("Zoom In", ZoomIn), MenuItem::action("Zoom Out", ZoomOut), MenuItem::action("Actual Size", ResetZoom)]),
+    ]);
 }
 
 impl Hub {
@@ -253,6 +269,9 @@ impl Hub {
                 }
             }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh_page(cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom_by(crate::theme::ZOOM_STEP as i32, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom_by(-(crate::theme::ZOOM_STEP as i32), cx)))
+            .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom_by(0, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleShortcuts, _, cx| {
                 this.shortcuts_open = !this.shortcuts_open;
@@ -579,6 +598,8 @@ impl Hub {
                     v_flex()
                         .id("shortcuts")
                         .w(px(520.))
+                        // Never wider than the window (a high zoom, a small window).
+                        .max_w(relative(0.94))
                         // Long pages (Pull requests) list more keys than a small window is tall:
                         // title and footer stay, the lists scroll.
                         .max_h(relative(0.94))
