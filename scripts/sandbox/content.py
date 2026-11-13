@@ -586,9 +586,10 @@ def pull_requests(t):
     P = []
 
     def pr(repo, id, title, author, state, source, created, updated, reviewers=(), description="", draft=False, comments=0, tasks=(), statuses=(),
-           destination=None, closed_by=None, reason="", participants=(), said=(), close_source_branch=True):
+           destination=None, closed_by=None, reason="", participants=(), said=(), close_source_branch=True, inline=()):
         """said: (who, text) of the first comments, oldest first; the mock makes up the rest of `comments`.
-        close_source_branch: Bitbucket deletes the source branch when the PR merges."""
+        close_source_branch: Bitbucket deletes the source branch when the PR merges.
+        inline: comments on diff lines, (who, file, text, nth added line of the file, [(who, reply)])."""
         P.append({
             "repo": repo, "id": id, "title": title, "author": author, "state": state, "draft": draft, "close_source_branch": close_source_branch,
             "source": source, "destination": destination or REPOS[repo]["default"], "created": created, "updated": updated,
@@ -597,6 +598,7 @@ def pull_requests(t):
             "tasks": [{"state": s, "content": c} for s, c in tasks],
             "statuses": [{"key": k, "name": n, "state": s} for k, n, s in statuses],
             "closed_by": closed_by, "reason": reason, "said": [list(c) for c in said],
+            "inline": [[who, path, text, nth, [list(r) for r in replies]] for who, path, text, nth, replies in inline],
         })
 
     # web-shop
@@ -631,7 +633,10 @@ def pull_requests(t):
              ("sam", "Good point, adding a test for expired coupons."),
              ("alex", "Approved, the rest is fine for a first version behind the flag."),
              ("maria", "I'll do a pass on staging this afternoon.")],
-       description="Coupon field in the order summary step, server-side validation (SHOP-143) and the discount line (SHOP-144, in progress).\n\nBehind `checkout_v2`.")
+       inline=[("alex", "src/checkout/useCoupon.ts", "`useCouponCode` here too, so it matches the field?", 1, [("sam", "Done in the rename commit.")]),
+               ("maria", "src/checkout/CouponField.tsx", "Should an expired code keep the text in the field, so people can fix a typo?", 4, []),
+               ("alex", "src/server/coupons.ts", "Nit: `toUpperCase()` before the lookup, codes are printed in caps on the flyers.", 2, [("sam", "Good catch, will do."), ("alex", "👍")])],
+       description="## What\n\nCoupon field in the order summary step, server-side validation (SHOP-143) and the discount line (SHOP-144, in progress).\n\n- Behind `checkout_v2`\n- Codes are case-insensitive\n\n## Test\n\n1. Add anything to the cart\n2. Enter `WELCOME10` in the summary step")
     pr("web-shop", 88, "chore(deps): bump axios from 1.7.2 to 1.7.9", "bot", "OPEN", "deps/axios-1.7.9", t(2, "06:00"), t(2, "06:12"),
        reviewers=[("sam", None, None), ("alex", None, None)],
        statuses=[("build", "Pipeline #2280 · build", "SUCCESSFUL"), ("lint", "Pipeline #2280 · lint", "SUCCESSFUL")],
@@ -655,11 +660,13 @@ def pull_requests(t):
              ("priya", "They do. I'll point them at the new column in the same release."),
              ("sam", "The DST switch on the last Sunday of October moves a payout into the next day for Berlin merchants. Please add a test for it."),
              ("priya", "The integration tests fail on the DST case now, looking into it.")],
+       inline=[("sam", "internal/payouts/report.go", "This uses the server's zone when the merchant has none. Fall back to UTC instead?", 3, [("priya", "Yes, changing it.")])],
        description="`payout_date` in the merchant's timezone, plus a new `payout_date_utc` column.")
     pr("payments-api", 216, "PAY-318 Honour idempotency keys on partial refunds", "sam", "OPEN", "PAY-318-idempotent-partial-refunds", t(3, "11:30"), t(2, "16:45"),
        reviewers=[("priya", "approved", t(2, "16:45")), ("jonas", None, None)], comments=3, close_source_branch=False,
        tasks=[("RESOLVED", "Add a migration for the unique index")],
        statuses=[("unit", "Pipeline #1022 · unit tests", "SUCCESSFUL"), ("integration", "Pipeline #1022 · integration tests", "SUCCESSFUL")],
+       inline=[("jonas", "migrations/0042_refund_idempotency.sql", "Create the index `CONCURRENTLY`, the refunds table is big in prod.", 1, [("sam", "It's in its own migration, so it can. Changed.")])],
        said=[("priya", "The unique index needs a migration, otherwise prod keeps the duplicates."),
              ("sam", "Added the migration."),
              ("priya", "Approved, thanks! Let's get Jonas to look at the migration too.")],

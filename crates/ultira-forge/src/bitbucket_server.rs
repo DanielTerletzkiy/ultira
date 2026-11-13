@@ -35,6 +35,11 @@ impl BitbucketServer {
         &self.auth
     }
 
+    /// `https://bitbucket.example.com`, for requests built elsewhere in the crate.
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
     fn get(&self, path: &str) -> Result<Value> {
         http::get(&self.agent, &format!("{}{path}", self.base), &self.auth)
     }

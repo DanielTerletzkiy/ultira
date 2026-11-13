@@ -17,7 +17,7 @@ use crate::hook_setup::HookSetup;
 use crate::hub::{Hub, View};
 use crate::settings::SettingsSection;
 use crate::shortcuts::{
-    ApprovePr, CheckOutPr, CommentOnPr, CopyBranch, DeclinePr, FocusComment, MergePr, OpenBuild, OpenInBrowser, OpenInIde, OpenSelected, PinTicket, ReadyForReview, RequestChanges, StartAgent, SwitchBranch,
+    ApprovePr, CheckOutPr, CommentOnPr, CopyBranch, DeclinePr, FocusComment, MergePr, OpenBuild, OpenInBrowser, OpenInIde, OpenPrPage, OpenSelected, PinTicket, ReadyForReview, RequestChanges, StartAgent, SwitchBranch,
     UnapprovePr,
 };
 
@@ -69,7 +69,7 @@ impl Hub {
             "ticket" => self.current_issue().map(|i| self.ticket_commands(&i.summary, true)),
             "home" => self.home_cursor().map(|i| self.ticket_commands(i, true)),
             "tickets" => self.ticket_cursor(cx).map(|i| self.ticket_commands(i, true)),
-            "pulls" => self.pr_target(cx).map(|pr| self.pr_commands(&pr)),
+            "pulls" | "pr" => self.pr_target(cx).map(|pr| self.pr_commands(&pr)),
             "project" => self.selected.map(|i| self.project_commands(i, self.branch_cursor.as_deref())),
             "projects" => self.selected.filter(|i| self.visible.contains(i)).map(|i| self.project_commands(i, None)),
             "agents" => self.agent_cursor().map(|a| self.agent_commands(a)),
@@ -125,6 +125,10 @@ impl Hub {
             Command::new(icon, title, move |this, _, cx| run(this, &pr, cx)).keys(self.keys(action))
         };
         let mut commands = Vec::new();
+        if !self.pr_page_shows(&pr.identity()) {
+            let id = pr.identity();
+            commands.push(Command::new(IconName::Maximize2, format!("Open the page of #{n}"), move |this, _, cx| this.open_pr_page(&id, cx)).detail("its changes and timeline").keys(self.keys(&OpenPrPage)));
+        }
         if pr.state == PrState::Merged {
             let merged = pr.clone();
             commands.push(Command::new(IconName::ListChecks, format!("Wrap up after #{n}"), move |this, _, cx| this.open_wrap_up(merged.clone(), cx)).detail("the ticket, the branch, its worktree"));

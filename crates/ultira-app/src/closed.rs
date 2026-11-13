@@ -237,10 +237,12 @@ impl Hub {
                         .child(ui::truncated(details).text_size(px(13.)).text_color(c(TEXT_FAINT))),
                 )
                 .child(ui::pill(label, hex))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_departed(&id, cx);
-                    this.pr_cursor = Some(id.clone());
-                    this.preview_pr(id.clone(), cx);
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if this.click_pr_row(id.clone(), event.click_count(), false, window, cx) {
+                        this.show_departed(&id, cx);
+                        this.pr_cursor = Some(id.clone());
+                        this.preview_pr(id.clone(), cx);
+                    }
                 }))
         });
         Some(v_flex().child(header).when(open, |el| el.children(rows)).into_any_element())

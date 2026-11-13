@@ -967,7 +967,13 @@ def build_web_shop(r, t):
     T.switch("main")
 
     T.branch("deps/axios-1.7.9")
-    T.commit("bot", t(2, "06:00"), "chore(deps): bump axios from 1.7.2 to 1.7.9", files={"package.json": web_package(react="18.3.1", axios="1.7.9")})
+    # A lockfile long enough to be folded on the PR page, and a binary file (git sees the NULs).
+    lock = "".join(f'    "node_modules/pkg-{n:03}": {{\n      "version": "1.{n % 9}.{n % 7}",\n      "integrity": "sha512-{n:064x}"\n    }},\n' for n in range(220))
+    T.commit("bot", t(2, "06:00"), "chore(deps): bump axios from 1.7.2 to 1.7.9", files={
+        "package.json": web_package(react="18.3.1", axios="1.7.9"),
+        "package-lock.json": '{\n  "name": "web-shop",\n  "lockfileVersion": 3,\n  "packages": {\n' + lock + '    "": {}\n  }\n}\n',
+        "public/axios-badge.png": "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10\x08\x06\x00\x00\x00",
+    })
     T.push("deps/axios-1.7.9")
     T.switch("main")
     r.mark("main-before-86", T.tip("main"))

@@ -409,6 +409,7 @@ impl Hub {
     pub(crate) fn open_project(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = Some(index);
         self.project_open = true;
+        self.pr_page.open = None;
         self.branch_cursor = None;
         self.deleted_branches.clear();
         cx.notify();

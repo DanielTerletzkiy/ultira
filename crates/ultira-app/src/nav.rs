@@ -19,6 +19,8 @@ pub(crate) struct Page {
     view: View,
     ticket: Option<String>,
     project: Option<PathBuf>,
+    /// The pull request whose page is open over the view (its identity).
+    pr: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +59,7 @@ impl Hub {
             view: self.view,
             ticket: self.selected_issue.clone().filter(|_| self.view == View::Tickets && self.ticket_open),
             project: self.selected_project().map(|p| p.path.clone()).filter(|_| self.view == View::Projects && self.project_open),
+            pr: self.pr_page.open.as_ref().map(|p| p.id.clone()),
         }
     }
 
@@ -82,6 +85,10 @@ impl Hub {
         } else {
             self.set_view(page.view, cx);
         }
+        match page.pr {
+            Some(id) => self.open_pr_page(&id, cx),
+            None => self.close_pr_page(cx),
+        }
     }
 }
 
@@ -91,7 +98,7 @@ mod tests {
     use crate::hub::View;
 
     fn page(view: View) -> Page {
-        Page { view, ticket: None, project: None }
+        Page { view, ticket: None, project: None, pr: None }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::http::{self, Call, encode};
 use crate::merge_checks::{self, MergeChecks};
 use crate::{Build, BuildState, Check, Comment, MergeStrategy, NewPullRequest, PrState, Provider, PullRequest, Query, ReasonNotPosted, RepoRef, Review, Reviewer, Tasks, parallel};
 
-const API: &str = "https://api.bitbucket.org/2.0";
+pub(crate) const API: &str = "https://api.bitbucket.org/2.0";
 const FIELDS: &str = "next,values.id,values.title,values.state,values.draft,values.author.display_name,values.author.links.avatar.href,\
 values.source.branch.name,values.source.commit.hash,values.source.repository.full_name,values.destination.branch.name,values.destination.repository.full_name,\
 values.links.html.href,values.updated_on,values.comment_count,values.participants.role,\

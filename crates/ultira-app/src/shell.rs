@@ -623,7 +623,10 @@ impl Render for Hub {
         self.settle_composer(window, cx);
         self.open_asked_reply(window, cx);
         self.time_toasts(cx);
+        self.sync_pr_page(cx);
+        // A PR's page covers the view it opened over, which stays as it was underneath.
         let page = match self.view {
+            _ if self.pr_page.open.is_some() => self.render_pr_page(cx),
             View::Home => self.render_home_page(cx),
             View::Tickets if self.ticket_open && self.current_issue().is_some() => self.render_ticket_page(cx),
             View::Tickets if self.ticket_loading_shown() => self.render_ticket_loading(cx),

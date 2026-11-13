@@ -328,6 +328,16 @@ NAME` fires one now.
   `/mergeability?fail=403|404|500|off`, `/log?n=` (no auth).
   Unknown paths answer 404 JSON; a crash in a handler answers 500 JSON and is logged, the server
   keeps going.
+- **What a PR changes** (the PR page): Bitbucket's `…/pullrequests/{id}/diff` (text, answered
+  directly instead of Bitbucket's redirect), `/diffstat` and `/commits`, and GitHub's
+  `pulls/{n}/files` (each file with its patch), all from the bare repo: an open or declined PR's
+  head against its merge base with the target, a merged one's merge commit against its first
+  parent. Bitbucket's `/activity` lists opened, verdicts at their times, comments, merged or
+  declined (newest first); GitHub's `issues/{n}/timeline` commits, comments, reviews, merged and
+  closed. A PR's `inline` comments (`content.py`) sit on the nth added line of their file and come
+  with `/comments` and `/activity` (web-shop#87, payments-api#214 and #216 have some); GitHub's
+  comments on the diff sit on the first added line of their file. web-shop#88 adds a long
+  `package-lock.json` (folded on the PR page) and a binary file.
 
 ## Changing the world
 

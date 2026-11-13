@@ -114,6 +114,30 @@ impl Call {
     }
 }
 
+/// A text answer (a diff), read up to `limit` bytes; `true` when it was longer and was cut there.
+/// Redirects keep the credentials while they stay on the same host (Bitbucket Cloud's `/diff`
+/// redirects to the repository's diff).
+pub fn get_text(url: &str, auth: &str, limit: u64) -> Result<(String, bool)> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
+        .build()
+        .into();
+    let mut response = agent.get(sandboxed(url).as_ref()).header("Authorization", auth).header("Accept", "text/plain").header("User-Agent", "ultira").call()?;
+    let code = response.status().as_u16();
+    if !(200..300).contains(&code) {
+        return read(response).map(|_| (String::new(), false));
+    }
+    let bytes = response.body_mut().with_config().limit(limit + 1).read_to_vec().or_else(|_| Ok::<_, anyhow::Error>(Vec::new()))?;
+    let cut = bytes.len() as u64 > limit;
+    let bytes = &bytes[..bytes.len().min(limit as usize)];
+    // Cut on a line, never in the middle of one.
+    let text = String::from_utf8_lossy(bytes);
+    let text = if cut { text.rsplit_once('\n').map_or(String::new(), |(kept, _)| kept.to_string()) } else { text.into_owned() };
+    Ok((text, cut))
+}
+
 /// Raw bytes (images), with optional auth. Fails on non-2xx.
 pub fn get_bytes(agent: &ureq::Agent, url: &str, auth: Option<&str>) -> Result<Vec<u8>> {
     let mut request = agent.get(sandboxed(url).as_ref()).header("User-Agent", "ultira");
