@@ -265,7 +265,7 @@ impl Hub {
             if info.behind > 0 {
                 pills.push(chip("behind", format!("↓{}", info.behind), BLUE, format!("{} on origin it doesn't have yet, as of the last fetch", ui::count(info.behind as usize, "commit"))));
             }
-        } else if status.remote_url.is_some() && !info.merged {
+        } else if status.has_remote && !info.merged {
             let tip = if status.has_unpushed(branch) { "Never pushed: its commits are only on this machine" } else { "Never pushed, and no commits of its own yet" };
             pills.push(chip("local", "local only".into(), TEXT_MUTED, tip.into()));
         }

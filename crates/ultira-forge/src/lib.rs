@@ -280,9 +280,11 @@ impl Queue {
         matches!(self, Queue::NeedsYou | Queue::Updated)
     }
 
+    /// The group's name in the review list. "Needs you" is never one: that is both of the
+    /// your-turn groups ([`Queue::needs_you`]), as every count of them says.
     pub fn label(self) -> &'static str {
         match self {
-            Queue::NeedsYou => "Needs you",
+            Queue::NeedsYou => "Not reviewed yet",
             Queue::Updated => "Updated since your review",
             Queue::WaitingOnAuthor => "Waiting on author",
             Queue::YouApproved => "You approved",

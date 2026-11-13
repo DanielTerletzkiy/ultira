@@ -16,6 +16,7 @@ use gpui_kit::*;
 use ultira_agents::State;
 use ultira_atlassian::{load_secret, secret};
 use ultira_forge::{BitbucketCloud, BitbucketServer, BuildState, Forges, Found, GitHub, MergeStrategy, PrState, Provider, PullRequest, Query, Queue, RepoRef, Review, Standing, dev_status};
+use ultira_git::{Plan, Switching};
 
 use crate::confirm::Confirm;
 use crate::details::{pr_hex, pr_icon};
@@ -602,7 +603,7 @@ impl Hub {
         let q = self.pr_search.read(cx).value().trim().to_lowercase();
         let hide_drafts = self.pr_filters.of(self.pr_tab).hide_drafts;
         let found = self.prs_for(self.pr_tab);
-        found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &q) && !(hide_drafts && pr.state == PrState::Draft)).cloned().collect()
+        listed(&found, self.pr_tab).filter(|pr| pr_matches_text(pr, &q) && !(hide_drafts && pr.state == PrState::Draft)).cloned().collect()
     }
 
     /// Exactly the rows the PR list shows, in order (also what the keyboard cursor walks): the
@@ -771,7 +772,8 @@ impl Hub {
 
     /// Check out (C, the button, the menu and ⌘K alike): opens the PR's branch where it is checked
     /// out already, and asks first when that would make a new folder. Git is read again rather
-    /// than the last scan: a worktree made since then already has the branch.
+    /// than the last scan (a worktree made since then already has the branch), and asked by the
+    /// same rule the checkout itself follows, so the question never names a folder it won't make.
     pub(crate) fn checkout_pr(&mut self, pr: &PullRequest, cx: &mut Context<Self>) {
         let (index, branch) = match self.checkout_target(pr) {
             Ok(target) => target,
@@ -791,9 +793,9 @@ impl Hub {
         let lookup = (repo.clone(), branch.clone());
         self.background(
             cx,
-            move || ultira_git::worktrees(&lookup.0).ok().and_then(|all| checked_out_in(&all, &lookup.1)),
-            move |this, there, cx| {
-                if there.is_some() {
+            move || ultira_git::status(&lookup.0).is_ok_and(|status| opens_in_place(&status.checkout_plan(&lookup.1, Switching::Never))),
+            move |this, in_place, cx| {
+                if in_place {
                     return this.check_out_pr_now(&pr, cx);
                 }
                 let folder = short_home(&ultira_git::worktree_path(&repo, &branch));
@@ -1071,6 +1073,10 @@ impl Hub {
         let texted = self.texted_prs(cx);
         let reviews: Vec<Option<Queue>> = texted.iter().map(|pr| self.review_of(pr)).collect();
         let shown = self.shown_prs(cx);
+        let all: Vec<&PullRequest> = listed(&found, tab).collect();
+        // The rows shown that need your review: the list's header and its "Nothing needs your
+        // review" line count these, not the ones a search hides.
+        let needs_shown = if tab == PrTab::Reviewing { shown.iter().filter(|pr| self.queue_of(pr).needs_you()).count() } else { 0 };
         let cursor = self.pr_cursor.clone();
         let preview = self.pr_preview.as_deref().and_then(|id| self.pr_by_id(id));
         let chip = |id: SharedString, active: bool| {
@@ -1091,7 +1097,7 @@ impl Hub {
                     }
                 })
         };
-        let drafts = found.pull_requests.iter().filter(|p| p.state == PrState::Draft).count();
+        let drafts = all.iter().filter(|p| p.state == PrState::Draft).count();
         let sort = |id: &'static str, label: &'static str, value: PrSort| {
             ui::segment(id, label, self.pr_sort == value).on_click(cx.listener(move |this, _, _, cx| {
                 this.pr_sort = value;
@@ -1139,14 +1145,14 @@ impl Hub {
                             .child(sort("pr-sort-priority", "Priority", PrSort::Priority)),
                     ),
             );
-        let list = if self.forges.is_empty() && self.forges_checked && tab != PrTab::Ticket && found.pull_requests.is_empty() {
+        let list = if self.forges.is_empty() && self.forges_checked && tab != PrTab::Ticket && all.is_empty() {
             ui::empty(IconName::GitPullRequest, "No provider connected", "Connect Bitbucket or GitHub to see the pull requests you opened and the ones waiting for your review.")
                 .child(ui::primary_button("connect-provider", None, "Connect a provider").mt_2().on_click(cx.listener(|this, _, _, cx| {
                     this.settings_section = crate::settings::SettingsSection::BitbucketCloud;
                     this.set_view(View::Settings, cx);
                 })))
                 .into_any_element()
-        } else if found.pull_requests.is_empty() {
+        } else if all.is_empty() {
             let loading = match (tab, &ticket) {
                 (PrTab::Ticket, Some(key)) => self.ticket_prs_loading(key),
                 _ => self.overview_loading || !self.overview_loaded,
@@ -1186,8 +1192,8 @@ impl Hub {
         } else {
             let queues: Vec<Option<Queue>> = shown.iter().map(|pr| (tab == PrTab::Reviewing).then(|| self.queue_of(pr))).collect();
             let mut rows = Vec::new();
-            if tab == PrTab::Reviewing && filter == PrFilter::All && !queues.iter().flatten().any(|q| q.needs_you()) {
-                rows.push(div().px_5().pb_3().child(ui::faint("Nothing needs your review right now.")).into_any_element());
+            if tab == PrTab::Reviewing && filter == PrFilter::All && needs_shown == 0 {
+                rows.push(div().px_5().pb_3().child(ui::faint(nothing_needs_you(self.review_count().unwrap_or(0)))).into_any_element());
             }
             for (i, pr) in shown.iter().enumerate() {
                 if let Some(queue) = queues[i].filter(|q| i == 0 || queues[i - 1] != Some(*q)) {
@@ -1209,7 +1215,7 @@ impl Hub {
             }
             // Rows the search would show but this tab's chip or Hide drafts leaves out.
             let query = self.pr_search.read(cx).value().trim().to_lowercase();
-            let hidden: Vec<&PullRequest> = found.pull_requests.iter().filter(|pr| pr_matches_text(pr, &query) && !narrowing.keeps(pr, self.review_of(pr))).collect();
+            let hidden: Vec<&PullRequest> = all.iter().copied().filter(|pr| pr_matches_text(pr, &query) && !narrowing.keeps(pr, self.review_of(pr))).collect();
             if !hidden.is_empty() {
                 rows.push(hidden_note(&hidden, &me, narrowing).child(ui::outline_button("show-hidden-prs", None, "Show all").on_click(cx.listener(move |this, _, _, cx| {
                     *this.pr_filters.of_mut(tab) = Narrowing::default();
@@ -1218,15 +1224,16 @@ impl Hub {
             }
             v_flex().children(rows).into_any_element()
         };
-        let count = if found.pull_requests.is_empty() && tab != PrTab::Ticket && !self.overview_known(&found) {
+        let count = if all.is_empty() && tab != PrTab::Ticket && !self.overview_known(&found) {
             "—".to_string()
-        } else if shown.len() == found.pull_requests.len() {
+        } else if shown.len() == all.len() {
             format!("{}", shown.len())
         } else {
-            format!("{} of {}", shown.len(), found.pull_requests.len())
+            format!("{} of {}", shown.len(), all.len())
         };
-        let count = match (tab, self.review_count()) {
-            (PrTab::Reviewing, Some(needs)) if count != "—" => with_needs_you(count, needs),
+        // Of the rows it counts: never "2 need you" over rows that don't hold them.
+        let count = match tab {
+            PrTab::Reviewing if count != "—" => with_needs_you(count, needs_shown),
             _ => count,
         };
         let table = ui::card()
@@ -1381,7 +1388,7 @@ impl Hub {
                     .flex_wrap()
                     .child(act(ui::outline_button("preview-checkout", Some(IconName::GitBranch), "Check out"), Hub::checkout_pr, cx).tooltip_key(
                         match self.checkout_target(pr) {
-                            Ok((i, _)) => format!("Open the branch in the IDE, in a worktree next to {} (asks before making a new folder)", self.projects[i].name),
+                            Ok((i, _)) => format!("Open the branch in the IDE where it's checked out, or in a new worktree next to {} (asks first)", self.projects[i].name),
                             Err(why) => why,
                         },
                         "C",
@@ -1463,7 +1470,7 @@ impl Hub {
             }))
             .item(item(&open, IconName::ExternalLink, |_, pr, cx| crate::sandbox::open_url(cx, &pr.url)))
             .separator()
-            .item(maybe(&checkout, "Check out in a worktree", IconName::GitBranch, Hub::checkout_pr))
+            .item(maybe(&checkout, "Check out…", IconName::GitBranch, Hub::checkout_pr))
             .item(maybe(&branch, "Copy branch name", IconName::Copy, Hub::copy_branch))
             .separator()
             .item(match taken_back {
@@ -1595,8 +1602,8 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide
 /// The heading of one review-queue group, with how many it holds.
 fn queue_header(queue: Queue, n: usize) -> Stateful<Div> {
     let why = match queue {
-        Queue::NeedsYou => "Asking for your review; you haven't reviewed them yet",
-        Queue::Updated => "You reviewed them, and commits came in since",
+        Queue::NeedsYou => "Asking for your review; you haven't reviewed them yet. They need you",
+        Queue::Updated => "You reviewed them, and commits came in since. They need you again",
         Queue::WaitingOnAuthor => "You requested changes; the author hasn't pushed since",
         Queue::YouApproved => "You approved them, and nothing changed since",
         Queue::Draft => "Not ready for review yet",
@@ -1644,10 +1651,17 @@ fn hidden_note(hidden: &[&PullRequest], me: &[String], narrowing: Narrowing) -> 
         .child(div().flex_1().min_w_0().child(text))
 }
 
-/// Where `branch` is checked out already, the main checkout included; a worktree whose folder
-/// was deleted by hand holds nothing.
-fn checked_out_in(worktrees: &[ultira_git::Worktree], branch: &str) -> Option<PathBuf> {
-    ultira_git::worktree_with(worktrees, branch).map(|w| w.path.clone())
+/// The PRs `tab` lists before any narrowing, of `found` (its whole list). Review requests only
+/// while open: one declined from Ultira leaves at once, as every count of them says, not at the
+/// next check ("Recently closed" has it then).
+fn listed(found: &Found, tab: PrTab) -> impl Iterator<Item = &PullRequest> {
+    found.pull_requests.iter().filter(move |pr| tab != PrTab::Reviewing || pr.state.is_open())
+}
+
+/// Whether Check out just opens the branch where it is checked out already (the main checkout
+/// included, also while being rebased there) rather than making a new folder for it.
+fn opens_in_place(plan: &Plan) -> bool {
+    matches!(plan, Plan::Current | Plan::InWorktree(_))
 }
 
 /// What Check out's question names: the branch, the folder it makes and the IDE that opens.
@@ -1666,13 +1680,24 @@ fn review_split(needs: &str, asked: &str) -> String {
     format!("{needs} {verb} your review · {asked} review requests in all")
 }
 
-/// The review list's count with how many of them need you ("5 · 2 need you"); only the count
-/// when none do, so it never sits over "Nothing needs your review" claiming otherwise.
+/// The review list's count with how many of the rows it counts need you ("5 · 2 need you");
+/// only the count when none do, so it never sits over "Nothing needs your review" claiming
+/// otherwise.
 fn with_needs_you(count: String, needs: usize) -> String {
     match needs {
         0 => count,
         1 => format!("{count} · 1 needs you"),
         n => format!("{count} · {n} need you"),
+    }
+}
+
+/// The line over a review list in which no row needs you. `needing`: how many of all your review
+/// requests do; a search hides those then, and the line says so rather than "nothing".
+fn nothing_needs_you(needing: usize) -> String {
+    match needing {
+        0 => "Nothing needs your review right now.".to_string(),
+        1 => "None of these needs your review; the 1 that does is hidden by the search.".to_string(),
+        n => format!("None of these needs your review; the {n} that do are hidden by the search."),
     }
 }
 
@@ -1928,7 +1953,7 @@ pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], review: Option<Queue>, c
 
 #[cfg(test)]
 mod tests {
-    use super::{PrFilter, PrFilters, PrTab, badge, checked_out_in, checkout_facts, facts, pr_matches_text, review_note, review_split, standing_summary, with_needs_you};
+    use super::{PrFilter, PrFilters, PrTab, badge, checkout_facts, facts, nothing_needs_you, opens_in_place, pr_matches_text, review_note, review_split, standing_summary, with_needs_you};
     use ultira_forge::{Build, BuildState, PrState, Provider, PullRequest, Queue, Review, Reviewer, Standing, Tasks};
 
     fn pr() -> PullRequest {
@@ -2047,6 +2072,10 @@ mod tests {
         assert_eq!(with_needs_you("5".into(), 2), "5 · 2 need you");
         assert_eq!(with_needs_you("3 of 5".into(), 1), "3 of 5 · 1 needs you");
         assert_eq!(with_needs_you("5".into(), 0), "5", "never a number over “Nothing needs your review”");
+        assert_eq!(nothing_needs_you(0), "Nothing needs your review right now.");
+        assert_eq!(nothing_needs_you(2), "None of these needs your review; the 2 that do are hidden by the search.");
+        // "Need you" is the two your-turn groups together, never the name of one of them.
+        assert!(Queue::ALL.iter().all(|q| !q.label().to_lowercase().contains("need")));
     }
 
     #[test]
@@ -2059,10 +2088,15 @@ mod tests {
             missing,
             detached_at: None,
         };
-        let all = [wt("/r/shop", Some("main"), false), wt("/r/shop.worktrees/gone", Some("SHOP-9"), true), wt("/r/shop.worktrees/SHOP-142", Some("SHOP-142"), false)];
-        assert_eq!(checked_out_in(&all, "SHOP-142"), Some("/r/shop.worktrees/SHOP-142".into()), "already there: just open it");
-        assert_eq!(checked_out_in(&all, "main"), Some("/r/shop".into()), "the main checkout counts too");
-        assert_eq!(checked_out_in(&all, "SHOP-9"), None, "a deleted folder holds nothing: ask");
+        let worktrees = vec![wt("/r/shop", Some("main"), false), wt("/r/shop.worktrees/gone", Some("SHOP-9"), true), wt("/r/shop.worktrees/SHOP-142", Some("SHOP-142"), false)];
+        let status = ultira_git::RepoStatus { worktrees, ..Default::default() };
+        let in_place = |status: &ultira_git::RepoStatus, branch: &str| opens_in_place(&status.checkout_plan(branch, ultira_git::Switching::Never));
+        assert!(in_place(&status, "SHOP-142"), "already there: just open it");
+        assert!(in_place(&status, "main"), "the main checkout counts too");
+        assert!(!in_place(&status, "SHOP-9"), "a deleted folder holds nothing: ask");
+        // Being rebased in the main checkout: git lists it detached, yet the checkout opens it there.
+        let rebasing = ultira_git::RepoStatus { operation: Some(ultira_git::Operation { what: "a rebase", branch: Some("SHOP-7".into()) }), ..status };
+        assert!(in_place(&rebasing, "SHOP-7"));
         let facts = checkout_facts("feature/x", "~/r/shop.worktrees/feature-x", Some("WebStorm"));
         assert_eq!(facts.map(|(_, v)| v), ["feature/x", "~/r/shop.worktrees/feature-x", "WebStorm"]);
         assert_eq!(checkout_facts("b", "f", None)[2].1, "no IDE: none is set for this project");

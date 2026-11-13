@@ -92,11 +92,14 @@ pub(crate) fn verdict_for(wt: &Worktree, info: Option<&BranchInfo>, finished: bo
 
 /// How old a worktree's branch is, for its row: "last commit 3h ago", or for one without
 /// commits of its own (its last commit is the default branch's, however old) "no commits yet ·
-/// created 2m ago", without the time when git no longer knows it.
+/// created 2m ago". Git counts a branch as [`empty`](BranchInfo::empty) by a rule of thumb, so
+/// "no commits yet" only while its reflog shows it still where it was made; otherwise (a fetched
+/// PR branch fast-forward merged since, or the reflog expired) nothing, rather than a claim or
+/// the default branch's commit time.
 pub(crate) fn branch_age(info: &BranchInfo) -> Option<String> {
     let ago = |t: i64| crate::tickets::ago_time(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t.unsigned_abs()));
     if info.empty {
-        return Some(info.created.map_or_else(|| "no commits yet".to_string(), |t| format!("no commits yet · created {}", ago(t))));
+        return info.created.map(|t| format!("no commits yet · created {}", ago(t)));
     }
     (info.last_commit > 0).then(|| format!("last commit {}", ago(info.last_commit)))
 }
@@ -396,7 +399,7 @@ mod tests {
         let empty = BranchInfo { empty: true, last_commit: now - 10 * 3600, created: Some(now - 120), ..Default::default() };
         assert_eq!(branch_age(&empty).as_deref(), Some("no commits yet · created 2m ago"));
         let unknown = BranchInfo { created: None, ..empty.clone() };
-        assert_eq!(branch_age(&unknown).as_deref(), Some("no commits yet"), "never main's commit time");
+        assert_eq!(branch_age(&unknown), None, "moved since it was made, or forgotten: neither a claim nor main's commit time");
         let worked = BranchInfo { last_commit: now - 3 * 3600, ..Default::default() };
         assert_eq!(branch_age(&worked).as_deref(), Some("last commit 3h ago"));
         assert_eq!(branch_age(&BranchInfo::default()), None);

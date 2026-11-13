@@ -158,7 +158,8 @@ impl Hub {
                 let _ = reply.send(Ok(pr_list(&prs, &self.mine.errors, "No open pull requests of yours.")));
             }
             "review_queue" => {
-                let prs: Vec<&PullRequest> = self.reviewing.pull_requests.iter().collect();
+                // What every count in the app calls "needs your review", not every request.
+                let prs = self.needing_review();
                 let _ = reply.send(Ok(pr_list(&prs, &self.reviewing.errors, "Nothing is waiting for your review.")));
             }
             "list_projects" => {

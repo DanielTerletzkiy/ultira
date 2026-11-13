@@ -62,8 +62,9 @@ pub struct BranchInfo {
     /// branch's commit it starts at, not work of its own: say [`created`](Self::created) then.
     pub last_commit: i64,
     /// When the branch was made here, Unix seconds, from the first entry of its reflog. Only
-    /// worked out for [`empty`](Self::empty) branches, and `None` when the reflog doesn't go back
-    /// that far.
+    /// worked out for [`empty`](Self::empty) branches still at the commit they were made at, and
+    /// `None` when the reflog doesn't go back that far or the branch moved since: then nobody can
+    /// say it never had commits.
     pub created: Option<i64>,
 }
 
@@ -82,6 +83,8 @@ pub struct RepoStatus {
     pub ahead: u32,
     pub behind: u32,
     pub remote_url: Option<String>,
+    /// Whether it has any remote, `origin` or not: somewhere commits can be pushed to.
+    pub has_remote: bool,
     /// Local branches, most recently committed first.
     pub branches: Vec<String>,
     pub branch_info: std::collections::BTreeMap<String, BranchInfo>,
@@ -125,9 +128,9 @@ impl RepoStatus {
 
     /// Whether `branch` has commits no remote has, as of the last fetch: it's ahead of its
     /// upstream, or it was never pushed and has commits no remote branch has. Without a remote
-    /// there is nowhere to push to.
+    /// (of any name) there is nowhere to push to.
     pub fn has_unpushed(&self, branch: &str) -> bool {
-        let Some(info) = self.branch_info.get(branch).filter(|_| self.remote_url.is_some()) else { return false };
+        let Some(info) = self.branch_info.get(branch).filter(|_| self.has_remote) else { return false };
         if info.has_upstream { info.ahead > 0 } else { info.local_only }
     }
 
@@ -160,19 +163,21 @@ impl RepoStatus {
     }
 }
 
-/// Uncommitted files and unpushed commits of the checkout at `path` — one cheap
-/// `git status`, for polling (agents). `ahead` is `None` without an upstream.
+/// Uncommitted files and unpushed commits of the checkout at `path`, for polling (agents): one
+/// cheap `git status`, and for a branch that tracks no remote branch of its own name a ref
+/// listing and a count. `ahead` is `None` when git can't tell of any: no branch checked out, no
+/// remote, or a branch never pushed without commits of its own.
 pub fn quick_status(path: &Path) -> Option<(usize, Option<u32>)> {
     let out = git(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=normal"]).ok()?;
-    let mut dirty = 0;
-    let mut ahead = None;
-    for line in out.lines() {
-        if let Some(ab) = line.strip_prefix("# branch.ab ") {
-            ahead = ab.split_whitespace().next().and_then(|a| a.trim_start_matches('+').parse().ok());
-        } else if !line.starts_with('#') && !line.is_empty() {
-            dirty += 1;
+    let dirty = out.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).count();
+    let ahead = match standing(path, &out) {
+        (Upstream::Tracking { ahead, .. }, _) => Some(ahead),
+        (Upstream::NoRemote | Upstream::Detached, _) => None,
+        (_, revs) => {
+            let args: Vec<&str> = ["rev-list", "--count", "--ignore-missing"].into_iter().chain(revs.iter().map(String::as_str)).collect();
+            git(path, &args).ok().and_then(|n| n.trim().parse().ok()).filter(|n| *n > 0)
         }
-    }
+    };
     Some((dirty, ahead))
 }
 
@@ -183,47 +188,124 @@ pub fn changed_files(path: &Path) -> Option<Vec<String>> {
     Some(out.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect())
 }
 
-/// Commits on HEAD not pushed to its upstream, newest first (`"a1b2c3d Fix the cap"`). Without
-/// an upstream (a branch never pushed, a detached HEAD): those no remote branch has.
+/// Commits on HEAD not pushed to its upstream, newest first (`"a1b2c3d Fix the cap"`). For a
+/// branch that tracks no remote branch of its own name (never pushed, pushed without `-u`, or
+/// its remote branch deleted) and a detached HEAD: those no remote branch has, and for a branch
+/// other than the default one the local default lacks too, so only its own commits count.
 pub fn unpushed_commits(path: &Path) -> Vec<String> {
-    git(path, &["log", "--format=%h %s", "@{upstream}..HEAD"])
-        .or_else(|_| git(path, &["log", "--format=%h %s", "HEAD", "--not", "--remotes"]))
-        .map(|out| out.lines().map(str::to_string).collect())
-        .unwrap_or_default()
+    let Ok(status) = git(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=no"]) else { return Vec::new() };
+    let (_, revs) = standing(path, &status);
+    let args: Vec<&str> = ["log", "--format=%h %s", "--ignore-missing"].into_iter().chain(revs.iter().map(String::as_str)).collect();
+    git(path, &args).map(|out| out.lines().map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// Where the branch checked out at `path` stands against the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upstream {
-    /// It tracks a remote branch: commits it has that one lacks, and the other way round.
+    /// It tracks the remote branch of its own name: commits it has that one lacks, and the other
+    /// way round.
     Tracking { ahead: u32, behind: u32 },
-    /// It tracked a remote branch that was deleted since (typically on PR merge).
+    /// It tracked the remote branch of its name, deleted since (typically on PR merge).
     Gone,
-    /// Never pushed: it tracks no remote branch.
+    /// A remote has a branch of its name (`"origin/PAY-1"`), but it doesn't track it: pushed
+    /// without `-u`.
+    Untracked(String),
+    /// No remote has a branch of its name: never pushed. A branch started from `origin/main`
+    /// may track that one; it still never was.
     NeverPushed,
+    /// The repository has no remote to push to.
+    NoRemote,
     /// No branch checked out.
     Detached,
 }
 
-/// Where the checkout at `path` stands against its upstream, from one `git status`; `None` when
-/// git can't read it.
+/// Where the checkout at `path` stands against the server; `None` when git can't read it.
 pub fn upstream_state(path: &Path) -> Option<Upstream> {
-    git(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=no"]).ok().map(|out| parse_upstream(&out))
+    let status = git(path, &["status", "--porcelain=v2", "--branch", "--untracked-files=no"]).ok()?;
+    Some(standing(path, &status).0)
 }
 
-/// [`upstream_state`] from `git status --porcelain=v2 --branch`: git names the upstream while it
-/// is configured, and counts ahead and behind only while it still exists.
-fn parse_upstream(status: &str) -> Upstream {
+/// Where the checkout at `path` stands ([`Upstream`]), from its `git status --porcelain=v2
+/// --branch`, with the revisions that name the commits it has that the server lacks. Asks git
+/// more only for a branch that tracks no remote branch of its own name.
+fn standing(path: &Path, status: &str) -> (Upstream, Vec<String>) {
+    let no_remote_has = || ["HEAD", "--not", "--remotes"].map(str::to_string).to_vec();
+    let header = branch_header(status);
+    let Some(head) = header.head else { return (Upstream::Detached, no_remote_has()) };
+    if let Some((ahead, behind)) = header.own.flatten() {
+        return (Upstream::Tracking { ahead, behind }, vec!["@{upstream}..HEAD".to_string()]);
+    }
+    let has_remote = git(path, &["remote"]).is_ok_and(|out| !out.trim().is_empty());
+    let refs = git(path, &["for-each-ref", "--format=%(refname) %(symref)", "refs/remotes", "refs/heads/main", "refs/heads/master", "refs/heads/develop"]).unwrap_or_default();
+    let known = remote_refs(&refs, head);
+    let upstream = match known.pushed_as {
+        _ if header.own.is_some() => Upstream::Gone,
+        _ if !has_remote => Upstream::NoRemote,
+        Some(remote) => Upstream::Untracked(remote),
+        None => Upstream::NeverPushed,
+    };
+    let mut revs = no_remote_has();
+    revs.extend(known.default.filter(|d| d != head).map(|d| format!("refs/heads/{d}")));
+    (upstream, revs)
+}
+
+/// The branch lines of `git status --porcelain=v2 --branch`.
+struct BranchHeader<'a> {
+    /// The branch checked out; `None` for a detached HEAD.
+    head: Option<&'a str>,
+    /// It tracks the remote branch of its own name: `Some(Some((ahead, behind)))` while that
+    /// exists, `Some(None)` once it is gone. `None`: no upstream, or one of another name.
+    own: Option<Option<(u32, u32)>>,
+}
+
+fn branch_header(status: &str) -> BranchHeader<'_> {
     let header = |key: &str| status.lines().find_map(|l| l.strip_prefix("# ")?.strip_prefix(key)?.strip_prefix(' '));
-    if header("branch.head") == Some("(detached)") {
-        return Upstream::Detached;
+    let head = header("branch.head").filter(|h| *h != "(detached)");
+    let own = match (head, header("branch.upstream")) {
+        (Some(head), Some(upstream)) if tracks_own_name(head, upstream) => Some(header("branch.ab").map(|ab| {
+            let mut counts = ab.split_whitespace().map(|n| n.trim_start_matches(['+', '-']).parse().unwrap_or(0));
+            (counts.next().unwrap_or(0), counts.next().unwrap_or(0))
+        })),
+        _ => None,
+    };
+    BranchHeader { head, own }
+}
+
+/// Whether `upstream` (`"origin/PAY-1"`, without `refs/remotes/`) is the remote branch of
+/// `branch`'s own name. A branch made with `git switch -c PAY-1 origin/main` tracks `origin/main`
+/// by git's default: that is where it started, not where it was pushed.
+fn tracks_own_name(branch: &str, upstream: &str) -> bool {
+    upstream.strip_suffix(branch).and_then(|remote| remote.strip_suffix('/')).is_some_and(|remote| !remote.is_empty() && !remote.contains('/'))
+}
+
+/// What a ref listing (`<refname> <symref>` lines) says about `branch`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RemoteRefs {
+    /// A remote branch of its name, `origin`'s first (`"origin/PAY-1"`).
+    pushed_as: Option<String>,
+    /// The default branch: `origin`'s `HEAD`, else the first of main, master and develop here.
+    default: Option<String>,
+}
+
+fn remote_refs(refs: &str, branch: &str) -> RemoteRefs {
+    let mut known = RemoteRefs::default();
+    let mut local = Vec::new();
+    for line in refs.lines() {
+        let (name, symref) = line.split_once(' ').unwrap_or((line, ""));
+        if let Some(remote) = name.strip_prefix("refs/remotes/") {
+            if remote == "origin/HEAD" {
+                known.default = symref.strip_prefix("refs/remotes/origin/").map(str::to_string);
+            } else if tracks_own_name(branch, remote) && known.pushed_as.as_deref().is_none_or(|p| !p.starts_with("origin/")) {
+                known.pushed_as = Some(remote.to_string());
+            }
+        } else if let Some(name) = name.strip_prefix("refs/heads/") {
+            local.push(name);
+        }
     }
-    if header("branch.upstream").is_none() {
-        return Upstream::NeverPushed;
+    if known.default.is_none() {
+        known.default = ["main", "master", "develop"].into_iter().find(|b| local.contains(b)).map(str::to_string);
     }
-    let Some(ab) = header("branch.ab") else { return Upstream::Gone };
-    let mut counts = ab.split_whitespace().map(|n| n.trim_start_matches(['+', '-']).parse().unwrap_or(0));
-    Upstream::Tracking { ahead: counts.next().unwrap_or(0), behind: counts.next().unwrap_or(0) }
+    known
 }
 
 /// Whether `path` is inside a linked worktree (not a repository's main checkout).
@@ -430,6 +512,7 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
     }
 
     status.remote_url = git(repo, &["remote", "get-url", "origin"]).ok().map(|s| s.trim().to_string());
+    status.has_remote = status.remote_url.is_some() || git(repo, &["remote"]).is_ok_and(|out| !out.trim().is_empty());
     status.default_branch = default_branch(repo);
     let in_base = in_default_branch(repo, status.default_branch.as_deref());
     let common = if in_base.is_empty() { None } else { git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok().map(|c| PathBuf::from(c.trim())) };
@@ -439,30 +522,35 @@ pub fn status(repo: &Path) -> Result<RepoStatus> {
         let track = parts.next().unwrap_or_default();
         let (last_commit, upstream) = (parts.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0), parts.next().unwrap_or_default().trim());
         let tip = parts.next().unwrap_or_default().trim();
-        let count = |word: &str| track.split_once(word).and_then(|(_, rest)| rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0);
+        // Only the remote branch of its own name says it was pushed: one started from
+        // `origin/main` tracks that by git's default.
+        let own = upstream.strip_prefix("refs/remotes/").is_some_and(|u| tracks_own_name(name, u));
+        let count = |word: &str| if own { track.split_once(word).and_then(|(_, rest)| rest.trim_start().split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).unwrap_or(0) } else { 0 };
         // Origin's copy has commits this one lacks (made elsewhere): its work isn't all here, so
         // it's neither empty nor known to be merged.
         let behind_origin = count("behind") > 0 && upstream == format!("refs/remotes/origin/{name}");
         let in_default = in_base.get(name).filter(|_| status.default_branch.as_deref() != Some(name));
         let base = in_default.filter(|_| !behind_origin);
         let empty = base.is_some_and(|base| !committed_on(common.as_deref(), name) && on_first_parent_line(repo, base, tip));
-        let created = if empty { common.as_deref().and_then(|c| std::fs::read_to_string(c.join("logs/refs/heads").join(name)).ok()).and_then(|log| created_at(&log)) } else { None };
+        // Only while it is still where it was made: one moved since (a fetched PR branch
+        // fast-forwarded, say) did have commits, made elsewhere.
+        let created = if empty { common.as_deref().and_then(|c| std::fs::read_to_string(c.join("logs/refs/heads").join(name)).ok()).and_then(|log| created_at(&log).filter(|(_, at)| *at == tip).map(|(when, _)| when)) } else { None };
         let mut info = BranchInfo {
             created,
             in_default: in_default.is_some(),
             merged: base.is_some() && !empty,
             empty,
-            upstream_gone: track.contains("gone"),
+            upstream_gone: own && track.contains("gone"),
             ahead: count("ahead"),
             behind: count("behind"),
             last_commit,
-            has_upstream: !upstream.is_empty(),
+            has_upstream: own,
             local_only: false,
         };
         // Not merged into the local default isn't enough: a new branch starts at `origin/main`
         // while the local `main` is behind, with nothing of its own. When git can't tell, it
         // counts as unpushed, to stay on the safe side.
-        info.local_only = status.remote_url.is_some()
+        info.local_only = status.has_remote
             && !info.has_upstream
             && base.is_none()
             && status.default_branch.as_deref() != Some(name)
@@ -507,17 +595,18 @@ fn committed_on(common: Option<&Path>, branch: &str) -> bool {
     log.lines().filter_map(|l| l.split_once('\t')).any(|(_, what)| ["commit", "cherry-pick", "revert"].iter().any(|w| what.starts_with(w)))
 }
 
-/// When a branch was created, from its reflog (`logs/refs/heads/<branch>`): the first entry, if
-/// it is the one that made the branch (from the all-zero commit). Old entries expire, and then
-/// nobody knows.
-fn created_at(reflog: &str) -> Option<i64> {
+/// When a branch was created and at which commit, from its reflog (`logs/refs/heads/<branch>`):
+/// the first entry, if it is the one that made the branch (from the all-zero commit). Old
+/// entries expire, and then nobody knows.
+fn created_at(reflog: &str) -> Option<(i64, &str)> {
     let (entry, _) = reflog.lines().next()?.split_once('\t')?;
     let mut parts = entry.split_whitespace();
     if !parts.next()?.bytes().all(|b| b == b'0') {
         return None;
     }
+    let at = parts.next()?;
     // `<old> <new> Name <email> <unix> <zone>`: the name may have spaces, the time is second last.
-    entry.split_whitespace().rev().nth(1)?.parse().ok()
+    Some((entry.split_whitespace().rev().nth(1)?.parse().ok()?, at))
 }
 
 /// Whether the commit `tip` is one the commit `base` made on its own line (its first parents),
@@ -581,7 +670,7 @@ fn default_branch(repo: &Path) -> Option<String> {
 
 /// The worktree among `worktrees` (from [`worktrees`]) that `branch` is checked out in, the main
 /// checkout included. One whose folder was deleted by hand holds nothing.
-pub fn worktree_with<'a>(worktrees: &'a [Worktree], branch: &str) -> Option<&'a Worktree> {
+fn worktree_with<'a>(worktrees: &'a [Worktree], branch: &str) -> Option<&'a Worktree> {
     worktrees.iter().find(|w| !w.missing && w.branch.as_deref() == Some(branch))
 }
 
@@ -1440,24 +1529,62 @@ mod tests {
     fn reads_creation_from_the_first_reflog_entry_only() {
         let zero = "0".repeat(40);
         let log = format!("{zero} 21398dd Dana Q. Doe <d@x> 1794533606 +0100\tbranch: Created from main\n21398dd 10c711f t <t@t> 1794533700 +0100\tcommit: x\n");
-        assert_eq!(created_at(&log), Some(1794533606));
+        assert_eq!(created_at(&log), Some((1794533606, "21398dd")));
         assert_eq!(created_at("21398dd 10c711f t <t@t> 1794533700 +0100\tcommit: x\n"), None, "expired: the first entry isn't the creation");
         assert_eq!(created_at(""), None);
     }
 
     #[test]
+    fn a_branch_moved_since_it_was_made_is_never_said_to_be_new() {
+        let (tmp, repo) = fixture();
+        let origin = tmp.path().join("origin.git");
+        sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "-u", "origin", "main"]);
+        // A teammate's PR branch, made here before their commit came in, then merged by
+        // fast-forward: git counts it as empty, but it did have a commit.
+        sh(&repo, &["branch", "-q", "PAY-7", "main"]);
+        sh(&repo, &["switch", "-q", "-c", "theirs"]);
+        commit(&repo, "PAY-7 theirs");
+        sh(&repo, &["push", "-q", "origin", "theirs:PAY-7"]);
+        sh(&repo, &["switch", "-q", "main"]);
+        sh(&repo, &["branch", "-q", "-D", "theirs"]);
+        sh(&repo, &["branch", "-q", "-f", "--track", "PAY-7", "origin/PAY-7"]);
+        sh(&repo, &["merge", "-q", "--ff-only", "origin/PAY-7"]);
+        sh(&repo, &["push", "-q", "origin", "main"]);
+        let info = &status(&repo).unwrap().branch_info["PAY-7"];
+        assert_eq!((info.empty, info.created), (true, None), "moved since it was made: not \"no commits yet\"");
+    }
+
+    #[test]
     fn tells_never_pushed_from_in_sync_and_gone() {
-        let parse = |lines: &[&str]| parse_upstream(&lines.join("\n"));
-        assert_eq!(parse(&["# branch.oid abc", "# branch.head PAY-1"]), Upstream::NeverPushed);
-        assert_eq!(parse(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1", "# branch.ab +0 -0"]), Upstream::Tracking { ahead: 0, behind: 0 });
-        assert_eq!(parse(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1", "# branch.ab +2 -1", "1 .M N... a b c d e f x"]), Upstream::Tracking { ahead: 2, behind: 1 });
-        assert_eq!(parse(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1"]), Upstream::Gone);
-        assert_eq!(parse(&["# branch.oid abc", "# branch.head (detached)"]), Upstream::Detached);
+        let own = |lines: &[&str]| {
+            let status = lines.join("\n");
+            let header = branch_header(&status);
+            (header.head.map(str::to_string), header.own)
+        };
+        assert_eq!(own(&["# branch.oid abc", "# branch.head PAY-1"]), (Some("PAY-1".into()), None));
+        assert_eq!(own(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1", "# branch.ab +0 -0"]).1, Some(Some((0, 0))));
+        assert_eq!(own(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1", "# branch.ab +2 -1", "1 .M N... a b c d e f x"]).1, Some(Some((2, 1))));
+        assert_eq!(own(&["# branch.head PAY-1", "# branch.upstream origin/PAY-1"]).1, Some(None), "gone");
+        assert_eq!(own(&["# branch.oid abc", "# branch.head (detached)"]), (None, None));
+        // Started from origin/main, which git tracks by default: never pushed itself.
+        assert_eq!(own(&["# branch.head PAY-1", "# branch.upstream origin/main", "# branch.ab +0 -0"]).1, None);
+        assert_eq!(own(&["# branch.head feature/x", "# branch.upstream origin/feature/x", "# branch.ab +0 -0"]).1, Some(Some((0, 0))));
+        assert!(!tracks_own_name("x", "main") && !tracks_own_name("x", "/x") && !tracks_own_name("PAY-1", "origin/APAY-1"));
+    }
+
+    #[test]
+    fn reads_what_the_remotes_have_of_a_branch() {
+        let refs = "refs/heads/main \nrefs/remotes/fork/PAY-1 \nrefs/remotes/origin/HEAD refs/remotes/origin/trunk\nrefs/remotes/origin/PAY-1 \nrefs/remotes/origin/main \n";
+        assert_eq!(remote_refs(refs, "PAY-1"), RemoteRefs { pushed_as: Some("origin/PAY-1".into()), default: Some("trunk".into()) });
+        assert_eq!(remote_refs("refs/heads/develop \nrefs/heads/master \n", "PAY-2"), RemoteRefs { pushed_as: None, default: Some("master".into()) });
     }
 
     #[test]
     fn upstream_state_of_real_checkouts() {
         let (tmp, repo) = fixture();
+        assert_eq!(upstream_state(&repo), Some(Upstream::NoRemote));
         let origin = tmp.path().join("origin.git");
         sh(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
         sh(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
@@ -1465,10 +1592,41 @@ mod tests {
         assert_eq!(upstream_state(&repo), Some(Upstream::Tracking { ahead: 0, behind: 0 }));
         sh(&repo, &["switch", "-q", "-c", "PAY-1-new"]);
         assert_eq!(upstream_state(&repo), Some(Upstream::NeverPushed), "a fresh branch, never pushed");
-        push(&repo, "PAY-1-new").unwrap();
+        assert_eq!(quick_status(&repo), Some((0, None)), "nothing to push");
+        commit(&repo, "PAY-1 work");
+        assert_eq!(quick_status(&repo), Some((0, Some(1))), "never pushed, one commit of its own");
+        // Pushed by hand without -u: on the server, though it tracks nothing.
+        sh(&repo, &["push", "-q", "origin", "PAY-1-new"]);
+        assert_eq!(upstream_state(&repo), Some(Upstream::Untracked("origin/PAY-1-new".into())));
+        assert_eq!((unpushed_commits(&repo), quick_status(&repo)), (Vec::<String>::new(), Some((0, None))));
+        sh(&repo, &["branch", "-q", "--set-upstream-to", "origin/PAY-1-new"]);
         sh(&repo, &["push", "-q", "origin", "--delete", "PAY-1-new"]);
         sh(&repo, &["fetch", "-q", "--prune", "origin"]);
         assert_eq!(upstream_state(&repo), Some(Upstream::Gone));
+        // Started from origin/main, so git tracks that: not pushed under its own name.
+        sh(&repo, &["switch", "-q", "-c", "PAY-2", "origin/main"]);
+        assert_eq!(upstream_state(&repo), Some(Upstream::NeverPushed));
+        assert_eq!(quick_status(&repo), Some((0, None)));
+        assert!(!status(&repo).unwrap().branch_info["PAY-2"].has_upstream);
+        // Local main ahead of origin: a new branch from it has none of its own.
+        sh(&repo, &["switch", "-q", "main"]);
+        commit(&repo, "only on this machine");
+        sh(&repo, &["switch", "-q", "-c", "PAY-3"]);
+        assert_eq!((upstream_state(&repo), unpushed_commits(&repo)), (Some(Upstream::NeverPushed), Vec::<String>::new()));
+    }
+
+    #[test]
+    fn a_stale_branch_on_a_remote_not_named_origin_still_has_unpushed_commits() {
+        let (tmp, repo) = fixture();
+        let github = tmp.path().join("github.git");
+        sh(tmp.path(), &["init", "-q", "--bare", github.to_str().unwrap()]);
+        sh(&repo, &["remote", "add", "github", github.to_str().unwrap()]);
+        sh(&repo, &["push", "-q", "-u", "github", "main"]);
+        sh(&repo, &["switch", "-q", "-c", "spike"]);
+        commit(&repo, "never pushed");
+        sh(&repo, &["switch", "-q", "main"]);
+        let st = status(&repo).unwrap();
+        assert!(st.remote_url.is_none() && st.has_unpushed("spike"));
     }
 
     #[test]

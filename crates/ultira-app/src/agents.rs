@@ -217,12 +217,17 @@ struct Changes {
 
 /// What an agent's checkout has that the server lacks, in words that agree with git: a heading
 /// for its unpushed commits (`None` without any), and a line about its branch (`None` when the
-/// files and commits say it all). "On the server" only for a branch that was pushed and is level.
-fn sync_words(upstream: Option<Upstream>, files: usize, commits: usize) -> (Option<String>, Option<String>) {
+/// files and commits say it all). "On the server" only for a branch pushed under its own name.
+/// `commits` are those [`ultira_git::unpushed_commits`] finds: for a branch never pushed, only
+/// its own, so "No changes yet" means it has none.
+fn sync_words(upstream: Option<&Upstream>, files: usize, commits: usize) -> (Option<String>, Option<String>) {
     if commits > 0 {
+        let n = ui::count(commits, "commit");
         let heading = match upstream {
-            Some(Upstream::NeverPushed) => format!("{} only on this machine: never pushed", ui::count(commits, "commit")),
-            Some(Upstream::Gone) => format!("{} the server doesn't have: its remote branch was deleted", ui::count(commits, "commit")),
+            Some(Upstream::NeverPushed) => format!("{n} only on this machine: never pushed"),
+            Some(Upstream::Untracked(remote)) => format!("{n} {remote} doesn't have"),
+            Some(Upstream::Gone) => format!("{n} the server doesn't have: its remote branch was deleted"),
+            Some(Upstream::NoRemote) => format!("{n} of its own · this project has no remote"),
             _ => ui::count(commits, "unpushed commit"),
         };
         return (Some(heading), None);
@@ -230,10 +235,14 @@ fn sync_words(upstream: Option<Upstream>, files: usize, commits: usize) -> (Opti
     let clean = files == 0;
     let line = match upstream {
         Some(Upstream::Tracking { behind: 0, .. }) if clean => "Nothing uncommitted or unpushed: it's all on the server.".to_string(),
-        Some(Upstream::Tracking { behind, .. }) if clean => format!("Nothing uncommitted or unpushed · the server has {} this branch lacks.", ui::count(behind as usize, "newer commit")),
+        Some(Upstream::Tracking { behind, .. }) if clean => format!("Nothing uncommitted or unpushed · the server has {} this branch lacks.", ui::count(*behind as usize, "newer commit")),
         Some(Upstream::Tracking { .. }) => "Every commit is on the server.".to_string(),
+        Some(Upstream::Untracked(remote)) if clean => format!("Nothing uncommitted or unpushed: it's on the server as {remote}, pushed without tracking it."),
+        Some(Upstream::Untracked(remote)) => format!("Every commit is on the server as {remote}, pushed without tracking it."),
         Some(Upstream::NeverPushed) if clean => "No changes yet · the branch is local only, never pushed.".to_string(),
         Some(Upstream::NeverPushed) => "No commits of its own yet · the branch is local only, never pushed.".to_string(),
+        Some(Upstream::NoRemote) if clean => "No changes yet · this project has no remote.".to_string(),
+        Some(Upstream::NoRemote) => "No commits of its own yet · this project has no remote.".to_string(),
         Some(Upstream::Gone) if clean => "Nothing uncommitted · its remote branch was deleted (merged or dropped).".to_string(),
         Some(Upstream::Gone) => "Its remote branch was deleted (merged or dropped).".to_string(),
         Some(Upstream::Detached) if clean => "Nothing uncommitted · no branch checked out, and every commit is on the server.".to_string(),
@@ -888,7 +897,7 @@ impl Hub {
             // Not "nothing left": what git can't read may still hold work.
             Some(Changes { files: None, .. }) => v_flex().child(ui::faint(if agent.cwd.exists() { "Couldn't read the checkout with git." } else { "Its folder is gone: nothing left to show." })),
             Some(Changes { files: Some(files), commits, upstream }) => {
-                let (heading, branch) = sync_words(*upstream, files.len(), commits.len());
+                let (heading, branch) = sync_words(upstream.as_ref(), files.len(), commits.len());
                 v_flex()
                     .gap_1()
                     .when(!files.is_empty(), |el| {
@@ -1343,17 +1352,22 @@ mod tests {
 
     #[test]
     fn says_on_the_server_only_for_a_pushed_branch() {
-        let level = Some(Upstream::Tracking { ahead: 0, behind: 0 });
-        assert_eq!(sync_words(level, 0, 0), (None, Some("Nothing uncommitted or unpushed: it's all on the server.".into())));
+        let level = Upstream::Tracking { ahead: 0, behind: 0 };
+        assert_eq!(sync_words(Some(&level), 0, 0), (None, Some("Nothing uncommitted or unpushed: it's all on the server.".into())));
         // A fresh agent branch: no upstream, nothing of its own.
-        let (heading, line) = sync_words(Some(Upstream::NeverPushed), 0, 0);
+        let (heading, line) = sync_words(Some(&Upstream::NeverPushed), 0, 0);
         assert_eq!((heading, line.as_deref()), (None, Some("No changes yet · the branch is local only, never pushed.")));
-        assert_eq!(sync_words(Some(Upstream::NeverPushed), 0, 2).0.as_deref(), Some("2 commits only on this machine: never pushed"));
-        assert!(sync_words(Some(Upstream::Gone), 0, 0).1.unwrap().contains("remote branch was deleted"));
-        assert_eq!(sync_words(Some(Upstream::Tracking { ahead: 1, behind: 0 }), 0, 1).0.as_deref(), Some("1 unpushed commit"));
-        for upstream in [Some(Upstream::NeverPushed), Some(Upstream::Gone), Some(Upstream::Detached), None] {
+        assert_eq!(sync_words(Some(&Upstream::NeverPushed), 0, 2).0.as_deref(), Some("2 commits only on this machine: never pushed"));
+        // Pushed by the agent without -u: on the server, under its name.
+        let untracked = Upstream::Untracked("origin/agent2".into());
+        assert_eq!(sync_words(Some(&untracked), 0, 0).1.as_deref(), Some("Nothing uncommitted or unpushed: it's on the server as origin/agent2, pushed without tracking it."));
+        assert_eq!(sync_words(Some(&untracked), 0, 1).0.as_deref(), Some("1 commit origin/agent2 doesn't have"));
+        assert!(sync_words(Some(&Upstream::Gone), 0, 0).1.unwrap().contains("remote branch was deleted"));
+        assert_eq!(sync_words(Some(&Upstream::NoRemote), 0, 3).0.as_deref(), Some("3 commits of its own · this project has no remote"));
+        assert_eq!(sync_words(Some(&Upstream::Tracking { ahead: 1, behind: 0 }), 0, 1).0.as_deref(), Some("1 unpushed commit"));
+        for upstream in [Some(Upstream::NeverPushed), Some(untracked), Some(Upstream::NoRemote), Some(Upstream::Gone), Some(Upstream::Detached), None] {
             for (files, commits) in [(0, 0), (2, 0), (0, 1)] {
-                let (heading, line) = sync_words(upstream, files, commits);
+                let (heading, line) = sync_words(upstream.as_ref(), files, commits);
                 let said = format!("{heading:?} {line:?}");
                 assert!(!said.contains("all on the server"), "{upstream:?}: {said}");
             }

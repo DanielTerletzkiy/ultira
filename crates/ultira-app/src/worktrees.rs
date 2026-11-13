@@ -315,6 +315,8 @@ impl Hub {
         projects.sort_by_key(|&p| self.projects[p].name.to_lowercase());
         // "Finished" is what the Clean up button takes: the same worktrees, never more.
         let kept = all.iter().filter(|&&(p, w)| self.kept_because(p, w).is_some()).count();
+        // Those of them you could tick: not one an agent is at work in (it has no checkbox).
+        let tickable = all.iter().filter(|&&(p, w)| self.cleanable(p, w) && self.kept_because(p, w).is_some()).count();
         let mut subtitle = vec![format!("{} in {}", ui::count(all.len(), "worktree"), ui::count(projects.len(), "project")), format!("{} finished", planned.len())];
         if kept > 0 {
             subtitle.push(format!("{kept} kept"));
@@ -324,8 +326,10 @@ impl Hub {
         }
         let n = planned.len() + ending.len();
         let button = if n == 0 && !running {
-            let tip = if kept > 0 {
+            let tip = if tickable > 0 {
                 "Nothing ticked. Each kept worktree says why on its row; tick one to clean it up anyway."
+            } else if kept > 0 {
+                "Nothing to clean up yet: an agent is at work in each finished worktree. It can go once the agent stops."
             } else {
                 "A worktree counts once its branch is merged or its remote branch deleted, its folder was deleted, or it was untouched for 30 days with every commit pushed. Never with uncommitted files or an agent at work."
             };

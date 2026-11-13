@@ -45,8 +45,10 @@ impl Next {
 }
 
 impl Progress {
+    /// The ticked steps, for the bar: the same ticks the step row shows under it. Push comes
+    /// unticked while an open PR's branch here has commits to push, and the PR step stays done.
     pub fn done(&self) -> usize {
-        self.steps.iter().take_while(|(_, done)| *done).count()
+        self.steps.iter().filter(|(_, done)| *done).count()
     }
 }
 
@@ -190,6 +192,14 @@ mod tests {
             from_fork: false,
             closed_by: None,
         }
+    }
+
+    #[test]
+    fn the_bar_counts_the_ticks_the_steps_show() {
+        let progress = |steps| Progress { branches: Vec::new(), prs: Vec::new(), steps, next: None, pr_note: None };
+        // An open PR whose branch here has a commit to push: Push open, PR still done.
+        assert_eq!(progress([("Branch", true), ("Push", false), ("PR", true), ("Merge", false)]).done(), 2);
+        assert_eq!(progress([("Branch", true), ("Push", true), ("PR", true), ("Merge", false)]).done(), 3);
     }
 
     #[test]
