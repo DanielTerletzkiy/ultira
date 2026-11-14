@@ -199,6 +199,7 @@ impl Hub {
         };
         self.background(cx, work, move |this, result, cx| {
             this.settle_message(&busy);
+            let moved = result.is_ok();
             match result {
                 Ok(back) => {
                     let undo = back.map(|back| {
@@ -209,7 +210,7 @@ impl Hub {
                 }
                 Err(err) => this.toast(ToastKind::Failed, format!("Couldn't move {key} to {name}: {err:#}"), None),
             }
-            this.ticket_moved(&key, cx);
+            this.ticket_moved(&key, moved.then_some(name.as_str()), cx);
             // Undo runs from wherever you are now: re-read the ticket, never open it again.
             if this.selected_issue.as_deref() == Some(key.as_str()) {
                 this.select_issue(key, cx);
@@ -519,10 +520,7 @@ impl Hub {
         let header = h_flex()
             .flex_shrink_0()
             .pl_5()
-            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_key("All tickets", "Esc").on_click(cx.listener(|this, _, _, cx| {
-                this.ticket_open = false;
-                cx.notify();
-            })))
+            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_key(if self.ticket_from_pr_page() { "Back to the pull request" } else { "All tickets" }, "Esc").on_click(cx.listener(|this, _, _, cx| this.leave_ticket(cx))))
             .child(page_header(title, format!("{key} · loading…")).pl_4().flex_1().min_w_0());
         v_flex()
             .size_full()
@@ -545,10 +543,7 @@ impl Hub {
         let header = h_flex()
             .flex_shrink_0()
             .pl_5()
-            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_key("All tickets", "Esc").on_click(cx.listener(|this, _, _, cx| {
-                this.ticket_open = false;
-                cx.notify();
-            })))
+            .child(ui::icon_button("back", IconName::ChevronLeft).tooltip_key(if self.ticket_from_pr_page() { "Back to the pull request" } else { "All tickets" }, "Esc").on_click(cx.listener(|this, _, _, cx| this.leave_ticket(cx))))
             .child(
                 page_header(s.summary.clone(), subtitle)
                     .pl_4()

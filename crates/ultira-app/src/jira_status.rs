@@ -88,6 +88,8 @@ impl Hub {
     /// Jira answered with your tickets: what's on screen is current again.
     pub(crate) fn jira_answered(&mut self) {
         self.jira_trouble = None;
+        // Where tickets can go, as far as Jira failed to say: asked again as their chips show.
+        self.linked.retry_failed();
         self.tickets_synced = Some(Instant::now());
     }
 

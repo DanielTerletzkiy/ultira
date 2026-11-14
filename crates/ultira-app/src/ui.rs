@@ -90,6 +90,40 @@ fn truncated_line(text: SharedString, line: StyledText) -> Stateful<Div> {
     tooltip::attach(div().id(ElementId::Name(text)).min_w_0().truncate().child(line), move || (shown.text() != *full).then(|| Tip::new(full.clone())))
 }
 
+/// Parts of one line (`height` high: the text's line height), `sep` between them, that show whole
+/// or not at all: those that don't fit wrap onto a second line, which is cut off, so the line
+/// never ends mid-word. The first ends in "…" when even it doesn't fit. Hovering shows them all,
+/// only when some are cut.
+pub fn whole_parts(id: impl Into<ElementId>, parts: Vec<String>, sep: &str, height: f32) -> Stateful<Div> {
+    let full: SharedString = parts.join(sep).into();
+    // Where each part was laid out: one below the first didn't fit on the line.
+    let tops: std::rc::Rc<std::cell::RefCell<Vec<Option<Pixels>>>> = std::rc::Rc::new(std::cell::RefCell::new(vec![None; parts.len()]));
+    let mut first = None;
+    let children: Vec<Div> = parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let at = tops.clone();
+            let mark = canvas(move |bounds, _, _| at.borrow_mut()[i] = Some(bounds.origin.y), |_, _, _, _| {}).absolute().top_0().left_0().size_full();
+            if i == 0 {
+                let line = StyledText::new(part.clone());
+                first = Some((line.layout().clone(), part));
+                div().relative().min_w_0().flex_shrink(1.).truncate().child(line).child(mark)
+            } else {
+                div().relative().flex_shrink_0().child(format!("{sep}{part}")).child(mark)
+            }
+        })
+        .collect();
+    let el = h_flex().id(id).min_w_0().flex_wrap().h(px(height)).gap_y(px(height)).overflow_hidden().children(children);
+    tooltip::attach(el, move || {
+        let shortened = first.as_ref().is_some_and(|(shown, text)| shown.text() != *text);
+        let tops = tops.borrow();
+        let line = tops.first().copied().flatten();
+        let wrapped = line.is_some_and(|line| tops.iter().flatten().any(|&top| top > line + px(1.)));
+        (shortened || wrapped).then(|| Tip::new(full.clone()))
+    })
+}
+
 /// KPI card: small icon + label, big number, caption underneath, optional trailing visual.
 /// It never gets narrower than its label: a row of them should `flex_wrap`, so in a narrow window
 /// (or at a high zoom) four become two rows of two.

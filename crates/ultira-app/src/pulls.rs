@@ -1546,7 +1546,7 @@ impl Hub {
         let approve = self.can_approve(&pr).map_err(str::to_string);
         let taken_back = self.can_unapprove(&pr).ok();
         let changes = self.can_request_changes(&pr).map_err(str::to_string);
-        let merge = if pr.mergeable() { Ok(()) } else { Err(standing_note(&pr, &self.me_names()).to_lowercase()) };
+        let merge = if pr.mergeable() { Ok(()) } else { Err(lower_first(&standing_note(&pr, &self.me_names()))) };
         let ready = self.can_mark_ready(&pr).map_err(str::to_string);
         let decline = if pr.state.is_open() { Ok(()) } else { Err("it isn't open".to_string()) };
         let build = pr.build_link().map(|_| ()).ok_or_else(|| "no build link".to_string());
@@ -1561,7 +1561,7 @@ impl Hub {
             };
             let maybe = |allowed: &Result<(), String>, label: &str, icon: IconName, run: fn(&mut Hub, &PullRequest, &mut Context<Hub>)| match allowed {
                 Ok(()) => item(label, icon, run),
-                Err(why) => PopupMenuItem::new(format!("{label} ({why})")).icon(icon).disabled(true),
+                Err(why) => PopupMenuItem::new(disabled_label(label, why)).icon(icon).disabled(true),
             };
             menu.item(item("Preview", IconName::PanelRight, |this, pr, cx| {
                 this.pr_cursor = Some(pr.identity());
@@ -1657,7 +1657,8 @@ impl Hub {
 /// A PR row: state tile, title + details, reviewers, where it stands (for you, when it is one of
 /// your review requests: `review`). `me`: your names, so your own reviews read "you". The caller
 /// decides what a click does.
-/// `tickets`: the chips of the tickets it names (see `pr_tickets`), after the title.
+/// `tickets`: the chips of the tickets it names (see `pr_tickets`), after the title; on a narrow
+/// row (not `wide`) after the details under it, so the title keeps the line.
 pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide: bool, me: &[String], tickets: Option<AnyElement>) -> Stateful<Div> {
     let branches = match (&pr.source_branch, &pr.target_branch) {
         (Some(s), Some(t)) if wide => Some(format!("{s} → {t}")),
@@ -1668,20 +1669,26 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide
         .flatten()
         .filter(|s| !s.is_empty())
         .collect();
+    let (title_tickets, detail_tickets) = if wide { (tickets, None) } else { (None, tickets) };
+    // Whole parts only: "#12 · shop-api" rather than "#12 · shop-a…"; the first ends in "…" when
+    // even it doesn't fit, and hovering shows them all when some are cut.
+    let details = ui::whole_parts(("pr-details", index), details, "  ·  ", 21.5).text_size(px(13.)).text_color(c(TEXT_FAINT));
     let (label, hex) = badge(pr, review);
+    let lines = v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(h_flex().min_w_0().gap_2().child(details.flex_1()).children(detail_tickets))
+        .child(pr_facts(pr, me, review, !wide).flex_wrap().h(px(20.)));
+    let title = h_flex().min_w_0().gap_2().child(ui::truncated(pr.title.clone()).flex_shrink(1.).text_size(px(15.)).font_medium().text_color(c(TEXT))).children(title_tickets);
+    // Narrow (Home, beside the side panel): the badge sits beside the lines under the title, so
+    // the title has the row's whole width.
+    let (pill, lines) = if wide { (Some(ui::pill(label, hex)), lines) } else { (None, h_flex().flex_1().min_w_0().gap_2().child(lines).child(ui::pill(label, hex))) };
     ui::table_row(("pr", index), false)
         .py_2()
         .child(ui::icon_tile(pr_icon(pr.state), pr_hex(pr.state), 34.))
         .child(div().id(("pr-author", index)).child(ui::avatar_img(&pr.author, pr.author_avatar.as_deref(), 26.)).tooltip_text(format!("{} – author", pr.author)))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(h_flex().min_w_0().gap_2().child(ui::truncated(pr.title.clone()).flex_shrink(1.).text_size(px(15.)).font_medium().text_color(c(TEXT))).children(tickets))
-                .child(ui::truncated(details.join("  ·  ")).text_size(px(13.)).text_color(c(TEXT_FAINT)))
-                .child(pr_facts(pr, me, review, !wide)),
-        )
+        .child(v_flex().flex_1().min_w_0().gap(px(2.)).child(title).child(lines))
         .when(wide, |el| {
             el.child(h_flex().gap_1().children(pr.reviewers.iter().take(5).enumerate().map(|(i, r)| {
                 let ring = match r.review {
@@ -1696,7 +1703,7 @@ pub(crate) fn pr_row(index: usize, pr: &PullRequest, review: Option<Queue>, wide
                     .tooltip_text(format!("{}{you} – {}", r.name, verdict_label(r.review).0.to_lowercase()))
             })))
         })
-        .child(ui::pill(label, hex))
+        .children(pill)
 }
 
 /// The heading of one review-queue group, with how many it holds.
@@ -1927,6 +1934,12 @@ fn approvals_needed(pr: &PullRequest) -> Option<String> {
     check_blockers(pr).into_iter().find(|c| c.kind == CheckKind::Approvals).map(check_need)
 }
 
+/// A menu item that can't run now, with why, without brackets in brackets: "Merge — needs 2
+/// approvals, has 1".
+fn disabled_label(label: &str, why: &str) -> String {
+    format!("{label} — {}", why.replace(" (", ", ").replace(['(', ')'], ""))
+}
+
 fn lower_first(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default()
@@ -2003,6 +2016,38 @@ pub(crate) fn merge_checks_section(pr: &PullRequest) -> Vec<AnyElement> {
         })),
     }
     out
+}
+
+/// The merge checks in one line, for the PR page's header: the tally and, while one doesn't
+/// pass, the first that doesn't (by name and what it needs) and how many more, with the icon
+/// and colour of the worst. `None` for a PR that isn't open.
+pub(crate) fn merge_checks_line(pr: &PullRequest) -> Option<(IconName, u32, String)> {
+    if pr.state != PrState::Open {
+        return None;
+    }
+    let provider = pr.provider.label();
+    Some(match &pr.merge_checks {
+        MergeChecks::NotLoaded => (IconName::ShieldCheck, TEXT_FAINT, format!("Merge checks · {}", if pr.details { "not read for this pull request" } else { "not loaded yet" })),
+        MergeChecks::Unknown(why) => (IconName::ShieldAlert, theme::AMBER, format!("Merge checks unknown: {why}. Merging may still be refused")),
+        MergeChecks::Known(_) => {
+            let listed = pr.merge_checks.listed();
+            let (passed, total) = pr.merge_checks.tally();
+            // Failing ones first, the blocking before advice; then what still runs.
+            let mut open: Vec<&&MergeCheck> = listed.iter().filter(|c| c.status != CheckStatus::Passed).collect();
+            open.sort_by_key(|c| (c.status != CheckStatus::Failed, !c.blocking));
+            match open.first() {
+                None if total == 0 => (IconName::ShieldCheck, GREEN, format!("Merge checks · none of {provider}'s blocks it")),
+                None => (IconName::ShieldCheck, GREEN, format!("Merge checks · all {total} passed")),
+                Some(first) => {
+                    let (_, hex) = merge_check_icon(first);
+                    let need = check_need(first);
+                    let what = if need == first.name { need } else { format!("{}: {}", first.name, lower_first(&need)) };
+                    let more = if open.len() > 1 { format!(" · {} more", open.len() - 1) } else { String::new() };
+                    (IconName::ShieldAlert, hex, format!("Merge checks · {passed} of {total} passed · {what}{more}"))
+                }
+            }
+        }
+    })
 }
 
 /// A merge check's icon: passed, failing (red where it blocks, amber where it's advice),
@@ -2182,17 +2227,19 @@ fn merge_checks_fact(pr: &PullRequest) -> Option<(u8, IconName, u32, String, Str
 /// A PR's facts as one line (`review`: as [`facts`] takes it). `compact` (narrow cards) spells
 /// out only the most pressing one and keeps the rest to icon counts with the words in a tooltip,
 /// so nothing that matters is cut off.
+/// A fact that doesn't fit drops off whole ("3 comm" never shows); the first ends in "…" when even
+/// it doesn't.
 pub(crate) fn pr_facts(pr: &PullRequest, me: &[String], review: Option<Queue>, compact: bool) -> Div {
     h_flex().gap_x_3().gap_y(px(2.)).min_w_0().overflow_hidden().children(facts(pr, me, review).into_iter().enumerate().map(|(i, f)| {
         let short = compact && i > 0;
         h_flex()
             .id(("fact", i))
-            .flex_shrink_0()
+            .map(|el| if i == 0 { el.min_w_0().flex_shrink(1.) } else { el.flex_shrink_0() })
             .gap_1()
             .text_size(px(12.))
             .text_color(c(f.hex))
-            .child(Icon::new(f.icon).xsmall())
-            .child(if short { f.short } else { f.full.clone() })
+            .child(Icon::new(f.icon).xsmall().flex_shrink_0())
+            .child(if short { div().child(f.short).into_any_element() } else { ui::truncated(f.full.clone()).into_any_element() })
             .when(short, |el| el.tooltip_text(f.full))
     }))
 }
@@ -2312,6 +2359,34 @@ mod tests {
         assert_eq!(badge(&pr, None).0, "Approved · checks unknown");
         assert!(pr.mergeable(), "Merge may try: Bitbucket decides and says why");
         assert!(texts(&pr).contains(&"Merge checks unknown".to_string()));
+    }
+
+    #[test]
+    fn a_disabled_menu_item_says_why_without_nested_brackets() {
+        assert_eq!(super::disabled_label("Merge", "needs 2 approvals (has 1)"), "Merge — needs 2 approvals, has 1");
+        assert_eq!(super::disabled_label("Open its build", "no build link"), "Open its build — no build link");
+        assert_eq!(super::disabled_label("Merge", &super::lower_first("Blocked: changes requested by Maria")), "Merge — blocked: changes requested by Maria", "names keep their capitals");
+    }
+
+    /// The PR page's one line of merge checks names the one that fails, so it is never only in
+    /// the folded list.
+    #[test]
+    fn the_merge_check_line_names_what_fails() {
+        let mut pr = pr();
+        let check = |name: &str, status, blocking, need: Option<&str>| MergeCheck { kind: CheckKind::Approvals, name: name.into(), status, blocking, problem: need.map(str::to_string), precondition: false };
+        let line = |pr: &PullRequest| super::merge_checks_line(pr).map(|(_, hex, text)| (hex, text));
+        assert_eq!(line(&pr), Some((super::TEXT_FAINT, "Merge checks · not read for this pull request".to_string())));
+        pr.merge_checks = MergeChecks::Known(vec![
+            check("All tasks resolved", CheckStatus::Failed, false, Some("Tasks are still open")),
+            check("2+ approvals", CheckStatus::Failed, true, Some("Needs 2 approvals (has 1)")),
+            check("No changes requested", CheckStatus::Passed, true, None),
+            check("Builds pass", CheckStatus::Pending, false, None),
+        ]);
+        assert_eq!(line(&pr), Some((super::RED, "Merge checks · 1 of 4 passed · 2+ approvals: needs 2 approvals (has 1) · 2 more".to_string())), "the blocking failure first");
+        pr.merge_checks = MergeChecks::Known(vec![check("No changes requested", CheckStatus::Passed, true, None), check("2+ approvals", CheckStatus::Passed, true, None)]);
+        assert_eq!(line(&pr), Some((super::GREEN, "Merge checks · all 2 passed".to_string())));
+        pr.state = PrState::Merged;
+        assert_eq!(line(&pr), None);
     }
 
     #[test]
