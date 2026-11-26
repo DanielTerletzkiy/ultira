@@ -31,11 +31,12 @@ pub enum SettingsSection {
     Projects,
     Updates,
     Agents,
+    WorkTime,
     Appearance,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 8] = [
+    pub(crate) const ALL: [SettingsSection; 9] = [
         SettingsSection::Jira,
         SettingsSection::BitbucketCloud,
         SettingsSection::BitbucketServer,
@@ -43,6 +44,7 @@ impl SettingsSection {
         SettingsSection::Projects,
         SettingsSection::Updates,
         SettingsSection::Agents,
+        SettingsSection::WorkTime,
         SettingsSection::Appearance,
     ];
 
@@ -55,6 +57,7 @@ impl SettingsSection {
             SettingsSection::Projects => "Projects",
             SettingsSection::Updates => "Refresh & notifications",
             SettingsSection::Agents => "AI agents",
+            SettingsSection::WorkTime => "Work time",
             SettingsSection::Appearance => "Appearance",
         }
     }
@@ -68,6 +71,7 @@ impl SettingsSection {
             SettingsSection::Projects => "Where Ultira looks for repositories, and what it leaves out",
             SettingsSection::Updates => "How often Ultira checks for changes, and which ones notify you",
             SettingsSection::Agents => "How agents start, when they count as stalled, and what they can do through Ultira",
+            SettingsSection::WorkTime => "Which networks count as work, and your days off from absence.io",
             SettingsSection::Appearance => "The zoom and the accent colour",
         }
     }
@@ -81,6 +85,7 @@ impl SettingsSection {
             SettingsSection::Projects => IconName::FolderGit2,
             SettingsSection::Updates => IconName::Bell,
             SettingsSection::Agents => IconName::Bot,
+            SettingsSection::WorkTime => IconName::CalendarClock,
             SettingsSection::Appearance => IconName::Palette,
         }
     }
@@ -560,6 +565,9 @@ impl Hub {
             SettingsSection::BitbucketCloud => forge(Provider::BitbucketCloud),
             SettingsSection::BitbucketServer => forge(Provider::BitbucketServer),
             SettingsSection::GitHub => forge(Provider::GitHub),
+            SettingsSection::WorkTime if self.work.networks.is_empty() => AMBER,
+            SettingsSection::WorkTime if self.absence.error.is_some() => AMBER,
+            SettingsSection::WorkTime => GREEN,
             SettingsSection::Projects | SettingsSection::Updates | SettingsSection::Agents | SettingsSection::Appearance => return None,
         })
     }
@@ -906,6 +914,7 @@ impl Hub {
             SettingsSection::Projects => self.render_projects_settings(cx),
             SettingsSection::Updates => self.render_updates(cx),
             SettingsSection::Agents => self.render_agent_settings(cx),
+            SettingsSection::WorkTime => self.render_work_settings(cx),
             SettingsSection::Appearance => self.render_appearance(cx),
         };
 

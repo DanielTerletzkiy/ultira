@@ -185,6 +185,7 @@ impl Hub {
                                 .when(!stacked, |el| el.w(px(460.)))
                                 .flex_shrink_0()
                                 .gap_5()
+                                .child(self.render_home_work(cx))
                                 .when_some(self.render_working_on(cx), |el, card| el.child(card))
                                 .child(self.render_home_agents(cx))
                                 .child(self.render_home_prs(cx)),

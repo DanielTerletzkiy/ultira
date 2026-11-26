@@ -7212,14 +7212,17 @@ name = "ultira-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "dirs 6.0.0",
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-platform",
+ "hmac",
  "image",
  "notify",
  "serde_json",
+ "sha2 0.10.9",
  "ultira-adf",
  "ultira-agents",
  "ultira-atlassian",
@@ -7227,6 +7230,7 @@ dependencies = [
  "ultira-git",
  "ultira-ide",
  "ultira-mcp",
+ "ureq",
 ]
 
 [[package]]

@@ -66,6 +66,7 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
         Ok("settings") => View::Settings,
         Ok("prs") => View::PullRequests,
         Ok("agents") => View::Agents,
+        Ok("work") => View::Work,
         Ok("ticket") => {
             hub.ticket_open = true;
             View::Tickets
@@ -139,6 +140,7 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
         Ok("appearance") => hub.settings_section = crate::settings::SettingsSection::Appearance,
         Ok("updates") => hub.settings_section = crate::settings::SettingsSection::Updates,
         Ok("agents") => hub.settings_section = crate::settings::SettingsSection::Agents,
+        Ok("work") => hub.settings_section = crate::settings::SettingsSection::WorkTime,
         _ => {}
     }
     if std::env::var("ULTIRA_SERVER").is_ok() {

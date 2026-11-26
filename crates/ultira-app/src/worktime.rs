@@ -1,0 +1,700 @@
+//! Weekly work time, tracked by presence on the work network: while the Mac has an address in
+//! one of your work networks (and you've touched it in the last [`IDLE_LIMIT`]), the time counts.
+//!
+//! The rules are Germany's usual ones: 40 hours over Monday to Friday (8 a day), and a 30 minute
+//! break that doesn't count once a day runs past 6 hours. A week is planned as it goes: what is
+//! missing (or worked on top) is spread over the workdays that are left, so a long Monday makes
+//! the rest of the week shorter and a short one longer.
+
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+use std::process::Command;
+
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Weekday};
+use serde_json::{Value, json};
+
+/// Net hours a week asks for.
+pub const WEEK_TARGET: i64 = 40 * 3600;
+/// Monday to Friday.
+pub const WORKDAYS: u32 = 5;
+pub const DAY_TARGET: i64 = WEEK_TARGET / WORKDAYS as i64;
+/// The break that doesn't count, and after how long a day it is due.
+pub const BREAK: i64 = 30 * 60;
+pub const BREAK_AFTER: i64 = 6 * 3600;
+/// Longer without a key press or mouse move, and the time since the last one doesn't count:
+/// a Mac left on at the office overnight isn't work.
+pub const IDLE_LIMIT: i64 = 45 * 60;
+/// Samples further apart than this (the Mac slept, Ultira wasn't running) start a new stretch.
+const GAP: i64 = 5 * 60;
+/// Tracking begun on a day before this time counts that day as a whole workday.
+const FULL_DAY_BEFORE: NaiveTime = match NaiveTime::from_hms_opt(10, 0, 0) {
+    Some(t) => t,
+    None => NaiveTime::MIN,
+};
+/// How often presence is sampled.
+pub const SAMPLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// An IPv4 network, `172.28.100.0/22`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    pub base: Ipv4Addr,
+    pub prefix: u8,
+}
+
+impl Cidr {
+    pub fn parse(text: &str) -> Option<Cidr> {
+        let text = text.trim();
+        let (addr, prefix) = match text.split_once('/') {
+            Some((a, p)) => (a, p.trim().parse::<u8>().ok()?),
+            None => (text, 32),
+        };
+        let addr: Ipv4Addr = addr.trim().parse().ok()?;
+        (prefix <= 32).then(|| Cidr::of(addr, prefix))
+    }
+
+    /// The network `addr` is in, with `prefix` bits.
+    pub fn of(addr: Ipv4Addr, prefix: u8) -> Cidr {
+        Cidr { base: Ipv4Addr::from(u32::from(addr) & mask(prefix)), prefix }
+    }
+
+    pub fn contains(&self, addr: Ipv4Addr) -> bool {
+        u32::from(addr) & mask(self.prefix) == u32::from(self.base)
+    }
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.base, self.prefix)
+    }
+}
+
+fn mask(prefix: u8) -> u32 {
+    if prefix == 0 { 0 } else { u32::MAX << (32 - prefix as u32) }
+}
+
+/// One address the Mac has right now, on an interface macOS routes through (Wi-Fi, Ethernet, a VPN;
+/// not the virtual machines' bridges).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Address {
+    pub interface: String,
+    pub addr: Ipv4Addr,
+    /// The network it's on (from the interface's netmask).
+    pub network: Cidr,
+}
+
+impl Address {
+    /// "Wi-Fi", "Ethernet", "VPN": what the interface is, as far as its name says.
+    pub fn kind(&self) -> &'static str {
+        if self.interface.starts_with("utun") || self.interface.starts_with("ipsec") || self.interface.starts_with("ppp") {
+            "VPN"
+        } else if self.interface == "en0" {
+            "Wi-Fi"
+        } else {
+            "Ethernet"
+        }
+    }
+}
+
+/// What a sample saw.
+#[derive(Debug, Clone, Default)]
+pub struct Sample {
+    pub addresses: Vec<Address>,
+    /// Seconds since the last key press or mouse move.
+    pub idle: i64,
+}
+
+/// Reads the routed interfaces' addresses and the idle time (runs `scutil`, `ifconfig`, `ioreg`).
+pub fn sample() -> Sample {
+    let run = |cmd: &str, args: &[&str]| Command::new(cmd).args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let routed = routed_interfaces(&run("/usr/sbin/scutil", &["--nwi"]));
+    let addresses = parse_ifconfig(&run("/sbin/ifconfig", &[])).into_iter().filter(|a| routed.contains(&a.interface)).collect();
+    let idle = parse_idle(&run("/usr/sbin/ioreg", &["-c", "IOHIDSystem", "-d", "4"])).unwrap_or(0);
+    Sample { addresses, idle }
+}
+
+/// `scutil --nwi`'s "Network interfaces: utun4 en5 en0".
+fn routed_interfaces(text: &str) -> Vec<String> {
+    text.lines().find_map(|l| l.trim().strip_prefix("Network interfaces:")).map(|l| l.split_whitespace().map(str::to_string).collect()).unwrap_or_default()
+}
+
+fn parse_ifconfig(text: &str) -> Vec<Address> {
+    let mut out = Vec::new();
+    let mut interface = String::new();
+    for line in text.lines() {
+        if !line.starts_with(['\t', ' ']) {
+            interface = line.split(':').next().unwrap_or_default().to_string();
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        if words.next() != Some("inet") {
+            continue;
+        }
+        let Some(addr) = words.next().and_then(|a| a.parse::<Ipv4Addr>().ok()) else { continue };
+        if addr.is_loopback() || addr.is_link_local() {
+            continue;
+        }
+        let rest: Vec<&str> = words.collect();
+        let prefix = rest
+            .iter()
+            .position(|w| *w == "netmask")
+            .and_then(|i| rest.get(i + 1))
+            .and_then(|m| u32::from_str_radix(m.trim_start_matches("0x"), 16).ok())
+            .map_or(32, |m| m.count_ones() as u8);
+        out.push(Address { interface: interface.clone(), addr, network: Cidr::of(addr, prefix) });
+    }
+    out
+}
+
+/// `"HIDIdleTime" = 1234567890` (nanoseconds) → seconds.
+fn parse_idle(text: &str) -> Option<i64> {
+    let line = text.lines().find(|l| l.contains("\"HIDIdleTime\""))?;
+    let ns: i64 = line.rsplit('=').next()?.trim().parse().ok()?;
+    Some(ns / 1_000_000_000)
+}
+
+/// The tracked time and your work networks, kept in `worktime.json` in Ultira's data folder.
+#[derive(Debug, Default)]
+pub struct WorkTime {
+    path: Option<PathBuf>,
+    pub networks: Vec<Cidr>,
+    /// Stretches of presence, `[start, end]` in Unix seconds, oldest first.
+    pub sessions: Vec<(i64, i64)>,
+    /// The last sample, for "at work now" and the network suggestions.
+    pub last: Option<Sample>,
+    /// The last sample counted as presence.
+    pub present: bool,
+    /// The day tracking began (the first work network added): workdays before it ask for nothing.
+    pub since: Option<NaiveDate>,
+    /// Working days, absences and holidays from absence.io (the last answer, kept for offline).
+    pub calendar: Calendar,
+}
+
+/// A day (or part of one) off.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Off {
+    /// 1 for a whole day, 0.5 for half.
+    pub part: f64,
+    /// "Urlaub", "Krankheit", "Neujahr".
+    pub label: String,
+    pub holiday: bool,
+}
+
+/// What absence.io says about your days.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Calendar {
+    /// From each date on, the weekdays you work (0 = Sunday); empty: Monday to Friday.
+    pub working_days: Vec<(NaiveDate, Vec<u32>)>,
+    pub off: std::collections::BTreeMap<NaiveDate, Off>,
+}
+
+impl Calendar {
+    /// Records `off` on `day`; a day can't be off more than once (a holiday in a vacation).
+    pub fn add(&mut self, day: NaiveDate, off: Off) {
+        match self.off.get_mut(&day) {
+            Some(had) => {
+                had.part = (had.part + off.part).min(1.);
+                if !had.label.contains(&off.label) {
+                    had.label = format!("{} · {}", had.label, off.label);
+                }
+                had.holiday |= off.holiday;
+            }
+            None => {
+                self.off.insert(day, Off { part: off.part.min(1.), ..off });
+            }
+        }
+    }
+
+    /// Whether `day` is a working day.
+    pub fn works(&self, day: NaiveDate) -> bool {
+        match self.working_days.iter().filter(|(from, _)| *from <= day).max_by_key(|(from, _)| *from) {
+            Some((_, days)) => days.contains(&day.weekday().num_days_from_sunday()),
+            None => is_workday(day),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "workingDays": self.working_days.iter().map(|(d, days)| json!([d.to_string(), days])).collect::<Vec<_>>(),
+            "off": self.off.iter().map(|(d, o)| json!({ "date": d.to_string(), "part": o.part, "label": o.label, "holiday": o.holiday })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn from_json(value: &Value) -> Calendar {
+        let working_days = value["workingDays"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|e| Some((e[0].as_str()?.parse().ok()?, e[1].as_array()?.iter().filter_map(|d| d.as_u64().map(|d| d as u32)).collect()))).collect())
+            .unwrap_or_default();
+        let off = value["off"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|o| Some((o["date"].as_str()?.parse().ok()?, Off { part: o["part"].as_f64()?, label: o["label"].as_str()?.to_string(), holiday: o["holiday"].as_bool().unwrap_or(false) })))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Calendar { working_days, off }
+    }
+}
+
+impl WorkTime {
+    pub fn load() -> Self {
+        let (path, value) = crate::watch::load("worktime.json");
+        let networks = value["networks"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().and_then(Cidr::parse)).collect()).unwrap_or_default();
+        let sessions = value["sessions"].as_array().map(|a| a.iter().filter_map(|s| Some((s[0].as_i64()?, s[1].as_i64()?))).collect()).unwrap_or_default();
+        let since = value["since"].as_str().and_then(|d| d.parse().ok());
+        let calendar = Calendar::from_json(&value["calendar"]);
+        WorkTime { path, networks, sessions, last: None, present: false, since, calendar }
+    }
+
+    fn save(&self) {
+        let value: Value = json!({
+            "networks": self.networks.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+            "since": self.since.map(|d| d.to_string()),
+            "calendar": self.calendar.to_json(),
+            "sessions": self.sessions.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+        });
+        crate::watch::save(self.path.as_ref(), &value);
+    }
+
+    /// Whether `sample` has an address in a work network.
+    pub fn on_work_network(&self, sample: &Sample) -> bool {
+        sample.addresses.iter().any(|a| self.networks.iter().any(|n| n.contains(a.addr)))
+    }
+
+    /// Records a sample taken at `now`.
+    pub fn record(&mut self, sample: Sample, now: i64) {
+        let on = self.on_work_network(&sample);
+        let active = sample.idle < IDLE_LIMIT;
+        self.present = on && active;
+        let changed = on && self.extend(now, sample.idle);
+        self.last = Some(sample);
+        if changed {
+            self.save();
+        }
+    }
+
+    /// Adds presence up to `now` (or up to the last input, when idle too long). Whether it changed.
+    fn extend(&mut self, now: i64, idle: i64) -> bool {
+        let active = idle < IDLE_LIMIT;
+        let point = if active { now } else { now - idle };
+        match self.sessions.last_mut() {
+            Some((_, end)) if point <= *end => false,
+            Some((_, end)) if point - *end <= GAP => {
+                *end = point;
+                true
+            }
+            // Idle for long: nothing new to start.
+            _ if !active => false,
+            _ => {
+                self.sessions.push((now, now));
+                true
+            }
+        }
+    }
+
+    pub fn add_network(&mut self, network: Cidr) -> bool {
+        if self.networks.contains(&network) {
+            return false;
+        }
+        self.networks.push(network);
+        if self.since.is_none() {
+            self.since = Some(Local::now().date_naive());
+        }
+        self.save();
+        true
+    }
+
+    /// Takes absence.io's latest answer; whether anything changed.
+    pub fn set_calendar(&mut self, calendar: Calendar) -> bool {
+        if self.calendar == calendar {
+            return false;
+        }
+        self.calendar = calendar;
+        self.save();
+        true
+    }
+
+    pub fn remove_network(&mut self, network: Cidr) {
+        self.networks.retain(|n| *n != network);
+        self.save();
+    }
+
+    /// Seconds present on each local day (sessions split at midnight).
+    pub fn presence_by_day(&self) -> std::collections::BTreeMap<NaiveDate, i64> {
+        let mut days = std::collections::BTreeMap::new();
+        for &(start, end) in &self.sessions {
+            let mut at = start;
+            while at < end {
+                let Some(local) = Local.timestamp_opt(at, 0).single() else { break };
+                let day = local.date_naive();
+                let next = day.succ_opt().and_then(|d| local_ts(d, NaiveTime::MIN)).unwrap_or(end);
+                let until = end.min(next.max(at + 1));
+                *days.entry(day).or_insert(0) += until - at;
+                at = until;
+            }
+        }
+        days
+    }
+
+    /// The week (Monday first) that `day` is in, counted.
+    pub fn week(&self, day: NaiveDate) -> Week {
+        Week::of(monday_of(day), &self.presence_by_day(), self.counts_from(day), &self.calendar)
+    }
+
+    /// The weeks before `before`'s with tracked time, newest first.
+    pub fn history(&self, before: NaiveDate, limit: usize) -> Vec<Week> {
+        let days = self.presence_by_day();
+        let this = monday_of(before);
+        let mut mondays: Vec<NaiveDate> = days.keys().map(|d| monday_of(*d)).filter(|m| *m < this).collect();
+        mondays.dedup();
+        let since = self.counts_from(before);
+        mondays.into_iter().rev().take(limit).map(|m| Week::of(m, &days, since, &self.calendar)).collect()
+    }
+
+    /// The first day that asks for hours. Nothing set up yet: nothing has been missed either. The
+    /// day tracking began counts only if it began in the morning (before [`FULL_DAY_BEFORE`]):
+    /// begun in the afternoon, the hours before it are unknown.
+    fn counts_from(&self, today: NaiveDate) -> Option<NaiveDate> {
+        let Some(since) = self.since else { return self.networks.is_empty().then_some(today) };
+        let first = self.sessions.first().and_then(|(start, _)| Local.timestamp_opt(*start, 0).single());
+        let morning = first.is_some_and(|t| t.date_naive() == since && t.time() < FULL_DAY_BEFORE);
+        Some(if morning { since } else { since.succ_opt().unwrap_or(since) })
+    }
+}
+
+fn local_ts(day: NaiveDate, time: NaiveTime) -> Option<i64> {
+    Local.from_local_datetime(&day.and_time(time)).earliest().map(|t| t.timestamp())
+}
+
+pub fn monday_of(day: NaiveDate) -> NaiveDate {
+    day - Duration::days(day.weekday().num_days_from_monday() as i64)
+}
+
+pub fn is_workday(day: NaiveDate) -> bool {
+    day.weekday().num_days_from_monday() < WORKDAYS
+}
+
+/// What counts of a day's presence: less the break, once the day runs past [`BREAK_AFTER`].
+pub fn net(presence: i64) -> i64 {
+    presence - (presence - BREAK_AFTER).clamp(0, BREAK)
+}
+
+/// The presence a day needs for `net` to count.
+pub fn presence_for(net: i64) -> i64 {
+    if net <= BREAK_AFTER { net } else { net + BREAK }
+}
+
+#[derive(Debug, Clone)]
+pub struct Week {
+    pub monday: NaiveDate,
+    /// Monday to Sunday: (presence, net) seconds.
+    pub days: [(i64, i64); 7],
+    /// Workdays that ask for 8 hours: those from the day tracking began on.
+    pub counted: [bool; 7],
+    /// What of each day is off (absences, holidays), and why.
+    pub off: [Option<Off>; 7],
+}
+
+impl Week {
+    fn of(monday: NaiveDate, presence: &std::collections::BTreeMap<NaiveDate, i64>, since: Option<NaiveDate>, calendar: &Calendar) -> Week {
+        let mut days = [(0, 0); 7];
+        let mut counted = [false; 7];
+        let mut off: [Option<Off>; 7] = Default::default();
+        for i in 0..7 {
+            let date = monday + Duration::days(i as i64);
+            let p = presence.get(&date).copied().unwrap_or(0);
+            days[i] = (p, net(p));
+            counted[i] = calendar.works(date) && since.is_none_or(|s| date >= s);
+            off[i] = calendar.off.get(&date).cloned();
+        }
+        Week { monday, days, counted, off }
+    }
+
+    /// How much of day `i` asks for work: 1 for a whole workday, less what is off.
+    pub fn capacity(&self, i: usize) -> f64 {
+        if self.counted[i] { 1. - self.off[i].as_ref().map_or(0., |o| o.part) } else { 0. }
+    }
+
+    /// What day `i` asks for, at 8 hours a whole day.
+    pub fn day_target(&self, i: usize) -> i64 {
+        (DAY_TARGET as f64 * self.capacity(i)).round() as i64
+    }
+
+    /// Net seconds the week asks for: 8 hours a workday, less days off and days before tracking.
+    pub fn target(&self) -> i64 {
+        (0..7).map(|i| self.day_target(i)).sum()
+    }
+
+    pub fn worked(&self) -> i64 {
+        self.days.iter().map(|d| d.1).sum()
+    }
+
+    pub fn day(&self, i: usize) -> NaiveDate {
+        self.monday + Duration::days(i as i64)
+    }
+
+    /// ISO week number ("KW").
+    pub fn number(&self) -> u32 {
+        self.monday.iso_week().week()
+    }
+
+    pub fn done(&self) -> bool {
+        self.worked() >= self.target()
+    }
+
+    /// How the week stands on `today` (a day of this week).
+    pub fn plan(&self, today: NaiveDate) -> Plan {
+        let t = (today - self.monday).num_days().clamp(0, 6) as usize;
+        let before: i64 = self.days[..t].iter().map(|d| d.1).sum();
+        let asked_before: i64 = (0..t).map(|i| self.day_target(i)).sum();
+        let workdays_left = (t..7).filter(|&i| self.capacity(i) > 0.).count() as i64;
+        let capacity_left: f64 = (t..7).map(|i| self.capacity(i)).sum();
+        let (today_presence, today_net) = self.days[t];
+        let worked = self.worked();
+        let target = self.target();
+        // What today and the days after it should bring, spread over them (a half day gets half).
+        let open = (target - before).max(0);
+        let per_day = if capacity_left > 0. { (open as f64 / capacity_left / 60.).ceil() as i64 * 60 } else { 0 };
+        let today_target = (per_day as f64 * self.capacity(t)).round() as i64;
+        Plan {
+            worked,
+            target,
+            remaining: (target - worked).max(0),
+            over: (worked - target).max(0),
+            balance: before - asked_before,
+            per_day,
+            workdays_left,
+            today_target,
+            today_net,
+            today_left: (today_target - today_net).max(0),
+            today_presence_left: (presence_for(today_target) - today_presence).max(0),
+        }
+    }
+}
+
+/// The week as it stands today, and what is left of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    pub worked: i64,
+    /// What the week asks for (see [`Week::target`]).
+    pub target: i64,
+    /// Short of [`WEEK_TARGET`] (0 once reached).
+    pub remaining: i64,
+    /// Worked on top of [`WEEK_TARGET`].
+    pub over: i64,
+    /// Ahead (+) or behind (−) 8 hours a day, over the workdays before today.
+    pub balance: i64,
+    /// Net hours each workday from today on needs, for the week to come to 40.
+    pub per_day: i64,
+    pub workdays_left: i64,
+    /// Today's share, what it has, what's left (net), and the presence that takes (with the break).
+    pub today_target: i64,
+    pub today_net: i64,
+    pub today_left: i64,
+    pub today_presence_left: i64,
+}
+
+impl Plan {
+    /// When today's share is done, staying from `now` on.
+    pub fn leave_at(&self, now: DateTime<Local>) -> Option<DateTime<Local>> {
+        (self.today_left > 0).then(|| now + Duration::seconds(self.today_presence_left))
+    }
+}
+
+/// "7h 45m", "45m", "0m".
+pub fn hm(seconds: i64) -> String {
+    let m = seconds.abs() / 60;
+    let sign = if seconds < 0 { "−" } else { "" };
+    match (m / 60, m % 60) {
+        (0, m) => format!("{sign}{m}m"),
+        (h, 0) => format!("{sign}{h}h"),
+        (h, m) => format!("{sign}{h}h {m:02}m"),
+    }
+}
+
+/// "+1h 30m", "−45m".
+pub fn signed_hm(seconds: i64) -> String {
+    if seconds > 0 { format!("+{}", hm(seconds)) } else { hm(seconds) }
+}
+
+pub fn weekday_short(day: NaiveDate) -> &'static str {
+    match day.weekday() {
+        Weekday::Mon => "Mon",
+        Weekday::Tue => "Tue",
+        Weekday::Wed => "Wed",
+        Weekday::Thu => "Thu",
+        Weekday::Fri => "Fri",
+        Weekday::Sat => "Sat",
+        Weekday::Sun => "Sun",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    fn week_with(net_hours: &[f64]) -> Week {
+        let mut days = [(0, 0); 7];
+        for (i, h) in net_hours.iter().enumerate() {
+            let n = (h * 3600.) as i64;
+            days[i] = (presence_for(n), n);
+        }
+        Week { monday: d(2026, 11, 23), days, counted: [true, true, true, true, true, false, false], off: Default::default() }
+    }
+
+    #[test]
+    fn networks_parse_and_match() {
+        let n = Cidr::parse("172.28.101.9/22").unwrap();
+        assert_eq!(n.to_string(), "172.28.100.0/22");
+        assert!(n.contains("172.28.103.255".parse().unwrap()));
+        assert!(!n.contains("172.28.104.1".parse().unwrap()));
+        assert_eq!(Cidr::parse("10.1.2.3").unwrap().to_string(), "10.1.2.3/32");
+        assert!(Cidr::parse("10.1.2.3/33").is_none());
+        assert!(Cidr::parse("nope").is_none());
+        assert!(Cidr::parse("0.0.0.0/0").unwrap().contains("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn ifconfig_and_scutil_are_read() {
+        let ifconfig = "lo0: flags=8049<UP>\n\tinet 127.0.0.1 netmask 0xff000000\nen0: flags=8863<UP>\n\tinet 172.28.100.37 netmask 0xfffffc00 broadcast 172.28.103.255\nutun4: flags=8051<UP>\n\tinet 10.242.41.10 --> 10.242.41.10 netmask 0xffffffff\n";
+        let a = parse_ifconfig(ifconfig);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].network.to_string(), "172.28.100.0/22");
+        assert_eq!(a[0].kind(), "Wi-Fi");
+        assert_eq!(a[1].network.to_string(), "10.242.41.10/32");
+        assert_eq!(a[1].kind(), "VPN");
+        assert_eq!(routed_interfaces("x\nNetwork interfaces: utun4 en5 en0\n"), vec!["utun4", "en5", "en0"]);
+        assert_eq!(parse_idle("    |   \"HIDIdleTime\" = 125000000000\n"), Some(125));
+    }
+
+    #[test]
+    fn the_break_counts_only_past_six_hours() {
+        assert_eq!(net(5 * 3600), 5 * 3600);
+        assert_eq!(net(6 * 3600 + 600), 6 * 3600);
+        assert_eq!(net(8 * 3600 + 1800), 8 * 3600);
+        assert_eq!(net(10 * 3600), 10 * 3600 - 1800);
+        assert_eq!(presence_for(8 * 3600), 8 * 3600 + 1800);
+        assert_eq!(presence_for(4 * 3600), 4 * 3600);
+    }
+
+    #[test]
+    fn presence_extends_and_breaks_on_gaps_and_idle() {
+        let mut w = WorkTime { networks: vec![Cidr::parse("172.28.100.0/22").unwrap()], ..Default::default() };
+        assert!(w.extend(1000, 0));
+        assert!(w.extend(1060, 0));
+        assert_eq!(w.sessions, vec![(1000, 1060)]);
+        // Slept: a new stretch.
+        assert!(w.extend(5000, 0));
+        assert_eq!(w.sessions.len(), 2);
+        // Idle past the limit: counted up to the last input only.
+        assert!(w.extend(5060, 0));
+        assert!(!w.extend(5000 + IDLE_LIMIT + 600, IDLE_LIMIT + 600));
+        assert_eq!(w.sessions[1], (5000, 5060));
+    }
+
+    #[test]
+    fn a_long_monday_shortens_the_rest_of_the_week() {
+        let w = week_with(&[10.]);
+        let p = w.plan(d(2026, 11, 24));
+        assert_eq!(p.balance, 2 * 3600);
+        assert_eq!(p.per_day, 30 * 3600 / 4);
+        assert_eq!(p.today_left, 30 * 3600 / 4);
+        assert_eq!(p.today_presence_left, 30 * 3600 / 4 + BREAK);
+    }
+
+    #[test]
+    fn a_short_start_lengthens_the_rest() {
+        let w = week_with(&[6., 6.]);
+        let p = w.plan(d(2026, 11, 25));
+        assert_eq!(p.balance, -4 * 3600);
+        assert_eq!(p.per_day, 28 * 3600 / 3);
+        assert!(!w.done());
+    }
+
+    #[test]
+    fn forty_hours_is_done_and_more_is_over() {
+        let w = week_with(&[9., 9., 9., 9., 6.]);
+        let p = w.plan(d(2026, 11, 27));
+        assert!(w.done());
+        assert_eq!(p.over, 2 * 3600);
+        assert_eq!(p.remaining, 0);
+        // Friday needed only 4h after four 9h days.
+        assert_eq!(p.today_target, 4 * 3600);
+        assert_eq!(p.today_left, 0);
+    }
+
+    #[test]
+    fn weekends_ask_for_nothing() {
+        let w = week_with(&[8., 8., 8., 8., 7.]);
+        let p = w.plan(d(2026, 11, 28));
+        assert_eq!(p.workdays_left, 0);
+        assert_eq!(p.today_target, 0);
+        assert_eq!(p.remaining, 3600);
+    }
+
+    #[test]
+    fn days_before_tracking_began_ask_for_nothing() {
+        let mut w = week_with(&[0., 0., 0., 5.]);
+        w.counted = [false, false, false, true, true, false, false];
+        assert_eq!(w.target(), 16 * 3600);
+        let p = w.plan(d(2026, 11, 26));
+        assert_eq!(p.balance, 0);
+        assert_eq!(p.today_target, 8 * 3600);
+        assert_eq!(p.today_left, 3 * 3600);
+        assert_eq!(p.remaining, 11 * 3600);
+    }
+
+    #[test]
+    fn days_off_lower_the_target_and_the_plan() {
+        let mut w = week_with(&[8.]);
+        w.off[2] = Some(Off { part: 1., label: "Urlaub".into(), holiday: false });
+        w.off[4] = Some(Off { part: 0.5, label: "Urlaub".into(), holiday: false });
+        assert_eq!(w.target(), 28 * 3600);
+        let p = w.plan(d(2026, 11, 24));
+        // 20h left over Tuesday, Thursday and half a Friday.
+        assert_eq!(p.per_day, 8 * 3600);
+        assert_eq!(p.today_target, 8 * 3600);
+        // Nothing worked Tuesday to Thursday: all 20 hours fall on the half Friday.
+        let p = w.plan(d(2026, 11, 27));
+        assert_eq!(p.today_target, 20 * 3600);
+        assert_eq!(p.balance, 8 * 3600 - 24 * 3600);
+    }
+
+    #[test]
+    fn working_days_and_days_off_come_from_the_calendar() {
+        let mut c = Calendar { working_days: vec![(d(2025, 3, 1), vec![1, 2, 3, 4])], ..Default::default() };
+        assert!(c.works(d(2026, 11, 26)));
+        assert!(!c.works(d(2026, 11, 27)));
+        assert!(is_workday(d(2026, 11, 27)));
+        c.add(d(2026, 12, 25), Off { part: 1., label: "Weihnachten".into(), holiday: true });
+        c.add(d(2026, 12, 25), Off { part: 1., label: "Urlaub".into(), holiday: false });
+        assert_eq!(c.off[&d(2026, 12, 25)].part, 1.);
+        assert_eq!(c.off[&d(2026, 12, 25)].label, "Weihnachten · Urlaub");
+        assert_eq!(Calendar::from_json(&c.to_json()), c);
+    }
+
+    #[test]
+    fn durations_read_well() {
+        assert_eq!(hm(0), "0m");
+        assert_eq!(hm(45 * 60), "45m");
+        assert_eq!(hm(8 * 3600), "8h");
+        assert_eq!(hm(7 * 3600 + 5 * 60), "7h 05m");
+        assert_eq!(signed_hm(-90 * 60), "−1h 30m");
+        assert_eq!(signed_hm(30 * 60), "+30m");
+    }
+
+    #[test]
+    fn days_split_at_midnight() {
+        let monday = d(2026, 11, 23);
+        let late = local_ts(monday, NaiveTime::from_hms_opt(23, 0, 0).unwrap()).unwrap();
+        let w = WorkTime { sessions: vec![(late, late + 2 * 3600)], ..Default::default() };
+        let days = w.presence_by_day();
+        assert_eq!(days[&monday], 3600);
+        assert_eq!(days[&d(2026, 11, 24)], 3600);
+        assert_eq!(w.history(d(2026, 12, 1), 5).len(), 1);
+    }
+}

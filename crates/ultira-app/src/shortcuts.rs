@@ -28,6 +28,7 @@ actions!(
         GoPulls,
         GoProjects,
         GoAgents,
+        GoWork,
         GoSettings,
         SearchEverything,
         FocusPageSearch,
@@ -122,6 +123,7 @@ fn table() -> Vec<Shortcut> {
         s!("cmd-3", "⌘3", GoPulls, Scope::Always, "Go to Pull requests"),
         s!("cmd-4", "⌘4", GoProjects, Scope::Always, "Go to Projects"),
         s!("cmd-5", "⌘5", GoAgents, Scope::Always, "Go to Agents"),
+        s!("cmd-6", "⌘6", GoWork, Scope::Always, "Go to Work time"),
         s!("cmd-,", "⌘,", GoSettings, Scope::Always, "Open Settings"),
         s!("cmd-k", "⌘K", SearchEverything, Scope::Always, "Search everything or run a command (type > for commands only)"),
         s!("cmd-r", "⌘R", Refresh, Scope::Always, "Refresh this page"),
@@ -207,6 +209,7 @@ impl Hub {
             View::Projects => "projects",
             View::Agents if self.agents_page.worktrees => "worktrees",
             View::Agents => "agents",
+            View::Work => "work",
             View::Settings => "settings",
         }
     }
@@ -257,7 +260,7 @@ impl Hub {
             View::Tickets => Some(&self.ticket_search),
             View::PullRequests => Some(&self.pr_search),
             View::Projects => Some(&self.project_search),
-            View::Home | View::Agents | View::Settings => None,
+            View::Home | View::Agents | View::Work | View::Settings => None,
         }
     }
 
@@ -268,6 +271,7 @@ impl Hub {
             .on_action(cx.listener(|this, _: &GoPulls, _, cx| this.go_to(View::PullRequests, cx)))
             .on_action(cx.listener(|this, _: &GoProjects, _, cx| this.go_to(View::Projects, cx)))
             .on_action(cx.listener(|this, _: &GoAgents, _, cx| this.go_to(View::Agents, cx)))
+            .on_action(cx.listener(|this, _: &GoWork, _, cx| this.go_to(View::Work, cx)))
             // The app menu's Settings… (⌘,) gets here even while a dialog is open.
             .on_action(cx.listener(|this, _: &GoSettings, _, cx| {
                 if !this.modal_open {
@@ -478,7 +482,7 @@ impl Hub {
             View::Tickets => self.ticket_cursor(cx).is_some(),
             View::PullRequests => self.pr_cursor.as_ref().is_some_and(|c| self.pr_rows(cx).contains(c)),
             View::Agents => self.agent_cursor().is_some(),
-            View::Projects | View::Settings => true,
+            View::Projects | View::Work | View::Settings => true,
         };
         if !shown {
             self.move_cursor(1, cx);

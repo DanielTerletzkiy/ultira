@@ -1,3 +1,4 @@
+mod absence;
 mod adf_view;
 mod agent_dialog;
 mod agents;
@@ -48,6 +49,8 @@ mod tooltip;
 mod ui;
 mod watch;
 mod worktrees;
+mod worktime;
+mod work_page;
 mod wrap_up;
 #[cfg(feature = "screenshot")]
 mod drive;

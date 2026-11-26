@@ -104,6 +104,7 @@ impl Hub {
             .child(item("rail-prs", IconName::GitPullRequest, "Pull requests", "⌘3", View::PullRequests, prs))
             .child(item("rail-projects", IconName::FolderGit2, "Projects", "⌘4", View::Projects, None))
             .child(item("rail-agents", IconName::Bot, "Agents", "⌘5", View::Agents, agents))
+            .child(item("rail-work", IconName::CalendarClock, "Work time", "⌘6", View::Work, None))
             .child(div().flex_1())
             .child(item("rail-settings", IconName::Settings, "Settings", "⌘,", View::Settings, None))
     }
@@ -169,6 +170,7 @@ impl Hub {
                 }
             }
             View::Agents => out.extend(self.render_agent_filters(cx)),
+            View::Work => out.extend(self.render_work_nav(cx)),
             View::Home | View::Projects => {}
         }
         // Settings lists only its sections: Needs you would compete with them for the column.
@@ -347,6 +349,7 @@ impl Hub {
             View::Projects => "Projects",
             View::PullRequests => "Pull requests",
             View::Agents => "Agents",
+            View::Work => "Work time",
             View::Settings => "Settings",
         };
         let list = self.render_view_list(cx);
@@ -635,6 +638,7 @@ impl Render for Hub {
             View::Projects => self.render_projects_page(cx),
             View::PullRequests => self.render_prs_page(cx),
             View::Agents => self.render_agents_page(cx),
+            View::Work => self.render_work_page(cx),
             View::Settings => self.render_settings_page(window, cx),
         };
 

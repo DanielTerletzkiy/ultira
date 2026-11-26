@@ -25,6 +25,7 @@ pub enum View {
     Tickets,
     PullRequests,
     Agents,
+    Work,
     Settings,
 }
 
@@ -257,6 +258,16 @@ pub struct Hub {
     /// When the next background check runs: what failed is asked again then.
     pub(crate) next_check: Option<std::time::Instant>,
 
+    /// Weekly work time by presence on the work network (see `worktime`).
+    pub(crate) work: crate::worktime::WorkTime,
+    pub(crate) work_tab: crate::work_page::WorkTab,
+    /// The Work time page's field for a network to add (`172.28.100.0/22`).
+    pub(crate) work_network: Entity<InputState>,
+    /// absence.io's API key, while connecting, and how the connection stands.
+    pub(crate) absence_id: Entity<InputState>,
+    pub(crate) absence_key: Entity<InputState>,
+    pub(crate) absence: crate::work_page::AbsenceState,
+
     pub(crate) settings: SettingsForm,
     pub(crate) settings_section: SettingsSection,
 
@@ -274,6 +285,9 @@ impl Hub {
         let project_search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by name, path or branch"));
         let pr_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search title, repo, branch, author, #"));
         let settings = SettingsForm::new(&config, window, cx);
+        let absence_id = cx.new(|cx| InputState::new(window, cx).placeholder("Key identifier (id)"));
+        let absence_key = cx.new(|cx| InputState::new(window, cx).placeholder("Key").masked(true));
+        let work_network = cx.new(|cx| InputState::new(window, cx).placeholder("Another network, like 172.28.100.0/22"));
         let subscriptions = vec![
             // Enter in a list's search goes to the results, so j/k and Enter work on them.
             cx.subscribe_in(&ticket_search, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -312,6 +326,16 @@ impl Hub {
                     }
                 }
                 _ => {}
+            }),
+            cx.subscribe_in(&work_network, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.add_typed_network(window, cx);
+                }
+            }),
+            cx.subscribe_in(&absence_key, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.connect_absence(window, cx);
+                }
             }),
             // Narrow layouts (see `theme::narrow`) follow the window's width.
             cx.observe_window_bounds(window, |_, window, _| crate::theme::note_window(window)),
@@ -422,6 +446,12 @@ impl Hub {
             confirm_focus: cx.focus_handle(),
             removals: Default::default(),
             dirty_repos: Default::default(),
+            work: if crate::pulls::demo_mode() { Default::default() } else { crate::worktime::WorkTime::load() },
+            work_tab: crate::work_page::WorkTab::Week,
+            work_network,
+            absence_id,
+            absence_key,
+            absence: Default::default(),
             settings,
             settings_section: SettingsSection::Jira,
             #[cfg(feature = "screenshot")]
@@ -437,6 +467,7 @@ impl Hub {
         hub.start_notifications(cx);
         hub.start_agents(cx);
         hub.start_mcp(cx);
+        hub.start_work_tracking(cx);
         window.focus(&hub.focus, cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, window, cx);
