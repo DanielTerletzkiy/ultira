@@ -73,6 +73,7 @@ impl Hub {
                 if this
                     .update(cx, |this, cx| {
                         this.work.record(sample, now);
+                        this.check_day_done(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -83,6 +84,28 @@ impl Hub {
             }
         })
         .detach();
+    }
+
+    /// Tells you once, as it happens, that today's 8 hours (less what's off) are in. Already in
+    /// when Ultira starts: no news.
+    fn check_day_done(&mut self, cx: &mut Context<Self>) {
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let week = self.work.week(today);
+        let t = (today - week.monday).num_days() as usize;
+        let (goal, net) = (week.day_target(t), week.days[t].1);
+        let done = goal > 0 && net >= goal;
+        if self.work.day_done == Some((today, false)) && done {
+            let plan = week.plan(today);
+            let rest = match plan.workdays_after {
+                0 if plan.remaining == 0 => "The week is done too.".to_string(),
+                0 => format!("{} still open this week.", hm(plan.remaining)),
+                n => format!("{} a day for the {n} workdays after today.", hm(plan.after_per_day)),
+            };
+            crate::sandbox::notify(cx, SystemNotification { tag: "work-day-done".into(), title: format!("{} done for today", hm(goal)).into(), body: format!("Worked {} so far. {rest}", hm(net)).into(), actions: Vec::new() });
+            self.toast(ToastKind::Done, format!("Today's {} are in: you can call it a day", hm(goal)), None);
+        }
+        self.work.day_done = Some((today, done));
     }
 
     /// The email absence.io may know you by (Jira's), if the key's id isn't your user id.
@@ -354,12 +377,17 @@ impl Hub {
         } else if plan.balance > 0 {
             caption("ahead of 8h a day: the rest of the week is shorter".into(), GREEN)
         } else {
-            caption("before today, against 8h a day".into(), TEXT_MUTED)
+            caption("against 8h a day".into(), TEXT_MUTED)
         };
-        let plan_caption = match plan.workdays_left {
-            0 => caption("no workdays left this week".into(), TEXT_MUTED),
-            1 => caption("for the last workday".into(), TEXT_MUTED),
-            n => caption(format!("a day for the {n} workdays left"), TEXT_MUTED),
+        // Today's share done: the plan is what the days after it need.
+        let today_done = plan.today_target > 0 && plan.today_left == 0;
+        let (plan_value, plan_caption) = match (today_done, plan.workdays_after, plan.workdays_left) {
+            (true, 0, _) => (plan.after_per_day, caption("today was the last workday".into(), TEXT_MUTED)),
+            (true, 1, _) => (plan.after_per_day, caption("for the workday after today".into(), TEXT_MUTED)),
+            (true, n, _) => (plan.after_per_day, caption(format!("a day for the {n} workdays after today"), TEXT_MUTED)),
+            (false, _, 0) => (plan.per_day, caption("no workdays left this week".into(), TEXT_MUTED)),
+            (false, _, 1) => (plan.per_day, caption("for the last workday".into(), TEXT_MUTED)),
+            (false, _, n) => (plan.per_day, caption(format!("a day for the {n} workdays left"), TEXT_MUTED)),
         };
 
         let stats = h_flex()
@@ -370,7 +398,7 @@ impl Hub {
             .child(ui::stat_card(IconName::CalendarClock, "This week", hm(plan.worked), week_caption).when(week.done(), |el| el.border_color(theme::tint(GREEN, 0.6))))
             .child(ui::stat_card(IconName::Clock, "Today", hm(plan.today_net), today_caption))
             .child(ui::stat_card(IconName::Hourglass, "Balance", signed_hm(plan.balance), balance_caption))
-            .child(ui::stat_card(IconName::Timer, "Plan", hm(plan.per_day), plan_caption));
+            .child(ui::stat_card(IconName::Timer, "Plan", hm(plan_value), plan_caption));
 
         let days = ui::card()
             .flex_shrink_0()
@@ -381,9 +409,12 @@ impl Hub {
             .children((0..7).map(|i| {
                 let day = week.day(i);
                 let (presence, net) = week.days[i];
+                // What the night bonus added, and the break taken off.
+                let bonus = net - worktime::net(presence);
+                let pause = presence - worktime::net(presence);
                 let is_today = day == today;
                 let future = day > today;
-                let target = if is_today || future { (plan.per_day as f64 * week.capacity(i)).round() as i64 } else { week.day_target(i) };
+                let target = if is_today { plan.today_target } else if future { (plan.after_per_day as f64 * week.capacity(i)).round() as i64 } else { week.day_target(i) };
                 let day_hex = if net > 0 && net >= target { GREEN } else if is_today { theme::accent() } else { TEXT_MUTED };
                 let off = week.off[i].as_ref().filter(|_| week.counted[i] || is_workday(day));
                 // A day off (not mobile work, which still asks for its hours).
@@ -397,8 +428,8 @@ impl Hub {
                     }
                 } else if future && target > 0 {
                     format!("plan {}", hm(target))
-                } else if presence > net {
-                    format!("{} there · {} break", hm(presence), hm(presence - net))
+                } else if pause > 0 {
+                    format!("{} there · {} break", hm(presence), hm(pause))
                 } else if presence > 0 {
                     format!("{} there", hm(presence))
                 } else if is_workday(day) && !week.counted[i] {
@@ -407,6 +438,11 @@ impl Hub {
                     "nothing tracked".to_string()
                 } else {
                     String::new()
+                };
+                let note = match (bonus > 0, note.is_empty()) {
+                    (false, _) => note,
+                    (true, true) => format!("+{} night bonus", hm(bonus)),
+                    (true, false) => format!("{note} · +{} night", hm(bonus)),
                 };
                 h_flex()
                     .id(("work-day", i))
@@ -423,8 +459,21 @@ impl Hub {
                             .child(div().text_size(px(14.)).font_medium().text_color(c(if is_workday(day) { TEXT } else { TEXT_FAINT })).child(if is_today { "Today".to_string() } else { weekday_short(day).to_string() }))
                             .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(day.format("%d.%m.").to_string())),
                     )
+                    .child(div().w(px(120.)).flex_shrink_0().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(match self.work.day_span(day) {
+                        Some((came, _)) if is_today && self.work.present => format!("{} – now", came.format("%H:%M")),
+                        Some((came, left)) => format!("{} – {}", came.format("%H:%M"), left.format("%H:%M")),
+                        None => String::new(),
+                    }))
                     .child(div().flex_1().min_w_0().child(bar(net, target.max(DAY_TARGET), if away && net == 0 { theme::VIOLET } else { day_hex }, 6.)))
-                    .child(div().w(px(76.)).flex_shrink_0().text_right().font_semibold().text_color(c(if future { TEXT_FAINT } else { TEXT })).child(if future && net == 0 { "—".to_string() } else { hm(net) }))
+                    .child(
+                        h_flex()
+                            .w(px(76.))
+                            .flex_shrink_0()
+                            .justify_end()
+                            .gap_1()
+                            .when(bonus > 0, |el| el.child(Icon::new(IconName::Moon).xsmall().text_color(c(theme::VIOLET))))
+                            .child(div().font_semibold().text_color(c(if future { TEXT_FAINT } else { TEXT })).child(if future && net == 0 { "—".to_string() } else { hm(net) })),
+                    )
                     .child(ui::truncated(note).w(px(220.)).flex_shrink_0().text_size(px(13.)).text_color(c(if away { theme::VIOLET } else { TEXT_FAINT })))
             }));
         v_flex().flex_shrink_0().gap_5().child(stats).child(days)
@@ -433,7 +482,42 @@ impl Hub {
     /// Settings → Work time: the networks that count, and absence.io.
     pub(crate) fn render_work_settings(&self, cx: &mut Context<Self>) -> Div {
         let today = chrono::Local::now().date_naive();
-        v_flex().gap_8().child(self.render_networks(cx)).child(self.render_absence(today, cx))
+        v_flex().gap_8().child(self.render_networks(cx)).child(self.render_bonus(cx)).child(self.render_absence(today, cx))
+    }
+
+    pub(crate) fn set_typed_bonus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.work_bonus.read(cx).value().to_string();
+        match worktime::parse_bonus(&text) {
+            Some(bonus) => {
+                self.work_bonus.update(cx, |s, cx| s.clean(window, cx));
+                self.work.set_bonus(Some(bonus));
+                cx.notify();
+            }
+            None => self.toast(ToastKind::Failed, format!("“{}” isn't a time range: write it like 20:00-08:00", text.trim()), None),
+        }
+    }
+
+    /// The night bonus: hours worked in its window count double.
+    fn render_bonus(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = || h_flex().py_2().gap_3().border_t_1().border_color(c(BORDER_SUBTLE));
+        v_flex()
+            .flex_shrink_0()
+            .child(section_head("Night bonus", "Time worked inside this window counts double."))
+            .children(self.work.bonus.map(|(from, to)| {
+                row()
+                    .child(Icon::new(IconName::Moon).small().text_color(c(GREEN)))
+                    .child(div().flex_1().font_medium().child(format!("{} – {} counts double", from.format("%H:%M"), to.format("%H:%M"))))
+                    .child(ui::danger_icon("work-bonus-remove", IconName::Trash).tooltip_text("Stop counting these hours double").on_click(cx.listener(|this, _, _, cx| {
+                        this.work.set_bonus(None);
+                        cx.notify();
+                    })))
+            }))
+            .child(
+                row()
+                    .py_3()
+                    .child(div().flex_1().child(Input::new(&self.work_bonus)))
+                    .child(ui::outline_button("work-bonus-set", None, "Set").on_click(cx.listener(|this, _, window, cx| this.set_typed_bonus(window, cx)))),
+            )
     }
 
     /// Opens Settings → Work time.
@@ -553,22 +637,35 @@ impl Hub {
         let today = now.date_naive();
         let week = self.work.week(today);
         let plan = week.plan(today);
-        let hex = week_hex(&week, &plan);
         let (status, status_hex) = self.work_status();
+        let t = (today - week.monday).num_days() as usize;
+        let off = week.off[t].as_ref().filter(|o| o.part >= 1.);
+        // Today first: its share, its bar, when it's done. The week is the small line under it.
+        let today_done = plan.today_target > 0 && plan.today_left == 0;
+        let today_hex = if today_done { GREEN } else { theme::accent() };
         let line = if self.work.networks.is_empty() {
             "Pick your work network to start tracking".to_string()
-        } else if plan.over > 0 {
-            format!("{} reached · {} over", hm(plan.target), hm(plan.over))
-        } else if week.done() {
-            format!("{} reached", hm(plan.target))
-        } else {
-            let t = (today - week.monday).num_days() as usize;
-            match (is_workday(today), plan.leave_at(now)) {
-                _ if week.off[t].as_ref().is_some_and(|o| o.part >= 1.) => format!("Today off: {} · {} to go this week", week.off[t].as_ref().map_or("", |o| o.label.as_str()), hm(plan.remaining)),
-                (true, Some(at)) if self.work.present => format!("Today {} of {} · done at {}", hm(plan.today_net), hm(plan.today_target), at.format("%H:%M")),
-                (true, Some(_)) => format!("Today {} of {} · {} to go this week", hm(plan.today_net), hm(plan.today_target), hm(plan.remaining)),
-                _ => format!("{} to go this week", hm(plan.remaining)),
+        } else if let Some(off) = off {
+            format!("Today off: {}", off.label)
+        } else if !is_workday(today) || plan.today_target == 0 {
+            "Nothing asked of today".to_string()
+        } else if today_done {
+            match plan.today_net - plan.today_target {
+                extra if extra >= 60 => format!("Today's share done · {} on top", hm(extra)),
+                _ => "Today's share done".to_string(),
             }
+        } else {
+            match plan.leave_at(now) {
+                Some(at) if self.work.present => format!("{} left · done at {}", hm(plan.today_left), at.format("%H:%M")),
+                _ => format!("{} left today", hm(plan.today_left)),
+            }
+        };
+        let week_line = if plan.over > 0 {
+            format!("Week {} of {} · {} over", hm(plan.worked), hm(plan.target), hm(plan.over))
+        } else if week.done() {
+            format!("Week {} of {} · done", hm(plan.worked), hm(plan.target))
+        } else {
+            format!("Week {} of {} · {} to go", hm(plan.worked), hm(plan.target), hm(plan.remaining))
         };
         ui::card()
             .id("home-work")
@@ -576,8 +673,8 @@ impl Hub {
             .hover(|el| el.bg(c(theme::HOVER)))
             .tooltip_text("Open Work time")
             .on_click(cx.listener(|this, _, _, cx| if this.work.networks.is_empty() { this.open_work_settings(cx) } else { this.go_to(View::Work, cx) }))
-            .when(week.done(), |el| el.border_color(theme::tint(GREEN, 0.6)))
-            .child(ui::card_header("Work time", format!("KW {}", week.number())).child(ui::dot_pill(status, status_hex)))
+            .when(today_done, |el| el.border_color(theme::tint(GREEN, 0.6)))
+            .child(ui::card_header("Today", format!("{} {}", weekday_short(today), today.format("%d.%m."))).child(ui::dot_pill(status, status_hex)))
             .child(
                 v_flex()
                     .px_5()
@@ -587,14 +684,76 @@ impl Hub {
                         h_flex()
                             .items_end()
                             .gap_2()
-                            .child(div().text_size(px(26.)).font_bold().text_color(c(if week.done() { GREEN } else { TEXT })).child(hm(plan.worked)))
-                            .child(div().pb_1().text_size(px(14.)).text_color(c(TEXT_FAINT)).child(format!("/ {}", hm(plan.target))))
+                            .child(div().text_size(px(26.)).font_bold().text_color(c(if today_done { GREEN } else { TEXT })).child(hm(plan.today_net)))
+                            .when(plan.today_target > 0, |el| el.child(div().pb_1().text_size(px(14.)).text_color(c(TEXT_FAINT)).child(format!("/ {}", hm(plan.today_target)))))
                             .child(div().flex_1())
-                            .when(plan.balance != 0 && !week.done(), |el| el.child(ui::pill(signed_hm(plan.balance), if plan.balance < 0 { AMBER } else { GREEN }))),
+                            .child(div().pb_1().text_size(px(13.)).text_color(c(if today_done { GREEN } else { TEXT_MUTED })).child(line)),
                     )
-                    .child(bar(plan.worked, plan.target, hex, 6.))
-                    .child(div().text_size(px(13.)).text_color(c(TEXT_MUTED)).child(line)),
+                    .child(bar(plan.today_net, plan.today_target.max(1), today_hex, 8.))
+                    .children(self.render_combo(&week, today, now.time()))
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .gap_3()
+                            .child(div().w(px(120.)).flex_shrink_0().child(bar(plan.worked, plan.target, week_hex(&week, &plan), 4.)))
+                            .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(c(TEXT_FAINT)).child(week_line))
+                            .when(plan.balance != 0 && !week.done(), |el| el.child(ui::pill(signed_hm(plan.balance), if plan.balance < 0 { AMBER } else { GREEN }))),
+                    ),
             )
+    }
+
+    /// The night bonus as a game's combo meter: ×2, what it added today, and the bars run through
+    /// the night window (20:00 to 08:00) as the clock does.
+    fn render_combo(&self, week: &Week, today: chrono::NaiveDate, now: chrono::NaiveTime) -> Option<Div> {
+        const SEGMENTS: usize = 8;
+        let (from, to) = self.work.bonus?;
+        let (presence, net) = week.days[(today - week.monday).num_days() as usize];
+        let earned = net - worktime::net(presence);
+        let progress = self.work.bonus_progress(now);
+        let live = self.work.present && progress.is_some();
+        if earned <= 0 && !live {
+            return None;
+        }
+        // Past the window: it ran through, all lit.
+        let (frac, left) = progress.unwrap_or((1., 0));
+        let lit = frac * SEGMENTS as f64;
+        let hex = theme::VIOLET;
+        let (title, right) = match (live, progress.is_some()) {
+            (true, _) => ("NIGHT COMBO", format!("+{} · {} left", hm(earned), hm(left))),
+            (false, true) => ("COMBO PAUSED", format!("+{} · {} left", hm(earned), hm(left))),
+            (false, false) => ("COMBO ENDED", format!("+{}", hm(earned))),
+        };
+        let time = |t: chrono::NaiveTime| div().text_size(px(11.)).text_color(c(TEXT_FAINT)).child(t.format("%H:%M").to_string());
+        Some(
+            h_flex()
+                .mt_1()
+                .p_2()
+                .gap_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme::tint(hex, if live { 0.7 } else { 0.35 }))
+                .bg(theme::tint(hex, 0.08))
+                .child(div().text_size(px(24.)).font_bold().italic().text_color(c(hex)).child("×2"))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().text_size(px(12.)).font_bold().italic().text_color(c(hex)).child(title))
+                                .child(div().flex_1())
+                                .child(div().text_size(px(12.)).font_semibold().text_color(c(TEXT)).child(right)),
+                        )
+                        .child(h_flex().gap_1().children((0..SEGMENTS).map(|s| {
+                            // Done segments full, the one the clock is in by how far it got.
+                            let fill = (lit - s as f64).clamp(0., 1.) as f32;
+                            div().flex_1().h(px(6.)).rounded(px(2.)).bg(theme::tint(hex, 0.15)).child(div().h_full().w(relative(fill)).rounded(px(2.)).bg(c(hex)))
+                        })))
+                        .child(h_flex().child(time(from)).child(div().flex_1()).child(time(to))),
+                ),
+        )
     }
 }
 

@@ -263,6 +263,7 @@ pub struct Hub {
     pub(crate) work_tab: crate::work_page::WorkTab,
     /// The Work time page's field for a network to add (`172.28.100.0/22`).
     pub(crate) work_network: Entity<InputState>,
+    pub(crate) work_bonus: Entity<InputState>,
     /// absence.io's API key, while connecting, and how the connection stands.
     pub(crate) absence_id: Entity<InputState>,
     pub(crate) absence_key: Entity<InputState>,
@@ -288,6 +289,7 @@ impl Hub {
         let absence_id = cx.new(|cx| InputState::new(window, cx).placeholder("Key identifier (id)"));
         let absence_key = cx.new(|cx| InputState::new(window, cx).placeholder("Key").masked(true));
         let work_network = cx.new(|cx| InputState::new(window, cx).placeholder("Another network, like 172.28.100.0/22"));
+        let work_bonus = cx.new(|cx| InputState::new(window, cx).placeholder("Hours that count double, like 20:00-08:00"));
         let subscriptions = vec![
             // Enter in a list's search goes to the results, so j/k and Enter work on them.
             cx.subscribe_in(&ticket_search, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -330,6 +332,11 @@ impl Hub {
             cx.subscribe_in(&work_network, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.add_typed_network(window, cx);
+                }
+            }),
+            cx.subscribe_in(&work_bonus, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.set_typed_bonus(window, cx);
                 }
             }),
             cx.subscribe_in(&absence_key, window, |this, _, event: &InputEvent, window, cx| {
@@ -449,6 +456,7 @@ impl Hub {
             work: if crate::pulls::demo_mode() { Default::default() } else { crate::worktime::WorkTime::load() },
             work_tab: crate::work_page::WorkTab::Week,
             work_network,
+            work_bonus,
             absence_id,
             absence_key,
             absence: Default::default(),

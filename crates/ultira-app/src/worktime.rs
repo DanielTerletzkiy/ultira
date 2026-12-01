@@ -10,7 +10,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Command;
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Weekday};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone, Timelike, Weekday};
 use serde_json::{Value, json};
 
 /// Net hours a week asks for.
@@ -101,15 +101,24 @@ pub struct Sample {
     pub addresses: Vec<Address>,
     /// Seconds since the last key press or mouse move.
     pub idle: i64,
+    /// When the Mac last woke from sleep (Unix seconds).
+    pub woke: Option<i64>,
 }
 
 /// Reads the routed interfaces' addresses and the idle time (runs `scutil`, `ifconfig`, `ioreg`).
 pub fn sample() -> Sample {
     let run = |cmd: &str, args: &[&str]| Command::new(cmd).args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let routed = routed_interfaces(&run("/usr/sbin/scutil", &["--nwi"]));
-    let addresses = parse_ifconfig(&run("/sbin/ifconfig", &[])).into_iter().filter(|a| routed.contains(&a.interface)).collect();
+    let addresses = in_use(parse_ifconfig(&run("/sbin/ifconfig", &[])), &routed);
     let idle = parse_idle(&run("/usr/sbin/ioreg", &["-c", "IOHIDSystem", "-d", "4"])).unwrap_or(0);
-    Sample { addresses, idle }
+    let woke = parse_waketime(&run("/usr/sbin/sysctl", &["-n", "kern.waketime"]));
+    Sample { addresses, idle, woke }
+}
+
+/// The addresses on routed interfaces, and on VPN tunnels: a split-tunnel VPN (only the company's
+/// addresses go through it) isn't listed as routed, yet has an address only while connected.
+fn in_use(addresses: Vec<Address>, routed: &[String]) -> Vec<Address> {
+    addresses.into_iter().filter(|a| routed.contains(&a.interface) || a.kind() == "VPN").collect()
 }
 
 /// `scutil --nwi`'s "Network interfaces: utun4 en5 en0".
@@ -145,6 +154,11 @@ fn parse_ifconfig(text: &str) -> Vec<Address> {
     out
 }
 
+/// `{ sec = 1796036513, usec = 699523 } Mon Nov 30 12:01:53 2026` → its seconds.
+fn parse_waketime(text: &str) -> Option<i64> {
+    text.split("sec = ").nth(1)?.split(',').next()?.trim().parse().ok()
+}
+
 /// `"HIDIdleTime" = 1234567890` (nanoseconds) → seconds.
 fn parse_idle(text: &str) -> Option<i64> {
     let line = text.lines().find(|l| l.contains("\"HIDIdleTime\""))?;
@@ -163,10 +177,24 @@ pub struct WorkTime {
     pub last: Option<Sample>,
     /// The last sample counted as presence.
     pub present: bool,
+    /// When the last sample was taken, and whether one since the last stretch found no work network.
+    last_at: Option<i64>,
+    away: bool,
+    /// Whether today's 8 hours were in, at the last look: the notification fires when that turns.
+    pub day_done: Option<(NaiveDate, bool)>,
     /// The day tracking began (the first work network added): workdays before it ask for nothing.
     pub since: Option<NaiveDate>,
     /// Working days, absences and holidays from absence.io (the last answer, kept for offline).
     pub calendar: Calendar,
+    /// Hours that count double (a night bonus): `(from, to)`, local, may wrap past midnight.
+    pub bonus: Option<(NaiveTime, NaiveTime)>,
+}
+
+/// "20:00-08:00" → the bonus window (from and to must differ).
+pub fn parse_bonus(text: &str) -> Option<(NaiveTime, NaiveTime)> {
+    let (a, b) = text.split_once(['-', '–'])?;
+    let t = |s: &str| NaiveTime::parse_from_str(s.trim(), "%H:%M").ok();
+    Some((t(a)?, t(b)?)).filter(|(a, b)| a != b)
 }
 
 /// A day (or part of one) off.
@@ -243,7 +271,8 @@ impl WorkTime {
         let sessions = value["sessions"].as_array().map(|a| a.iter().filter_map(|s| Some((s[0].as_i64()?, s[1].as_i64()?))).collect()).unwrap_or_default();
         let since = value["since"].as_str().and_then(|d| d.parse().ok());
         let calendar = Calendar::from_json(&value["calendar"]);
-        WorkTime { path, networks, sessions, last: None, present: false, since, calendar }
+        let bonus = value["bonus"].as_str().and_then(parse_bonus);
+        WorkTime { path, networks, sessions, since, calendar, bonus, ..Default::default() }
     }
 
     fn save(&self) {
@@ -251,6 +280,7 @@ impl WorkTime {
             "networks": self.networks.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
             "since": self.since.map(|d| d.to_string()),
             "calendar": self.calendar.to_json(),
+            "bonus": self.bonus.map(|(a, b)| format!("{}-{}", a.format("%H:%M"), b.format("%H:%M"))),
             "sessions": self.sessions.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
         });
         crate::watch::save(self.path.as_ref(), &value);
@@ -266,7 +296,12 @@ impl WorkTime {
         let on = self.on_work_network(&sample);
         let active = sample.idle < IDLE_LIMIT;
         self.present = on && active;
-        let changed = on && self.extend(now, sample.idle);
+        self.away |= !on;
+        // Slept since the last sample (or none yet): the time between wasn't presence.
+        let slept = self.last_at.is_none_or(|at| sample.woke.is_some_and(|w| w > at));
+        let woke = sample.woke.filter(|_| slept && self.last_at.is_some());
+        let changed = on && self.extend(now, sample.idle, slept, woke);
+        self.last_at = Some(now);
         self.last = Some(sample);
         if changed {
             self.save();
@@ -274,22 +309,35 @@ impl WorkTime {
     }
 
     /// Adds presence up to `now` (or up to the last input, when idle too long). Whether it changed.
-    fn extend(&mut self, now: i64, idle: i64) -> bool {
+    /// Samples can stop while the Mac stays awake (macOS throttles timers with the display off):
+    /// a gap without sleep and without leaving the work network counts like idle time does.
+    /// After a sleep, a new stretch starts when the Mac `woke`, not at the first (late) sample.
+    fn extend(&mut self, now: i64, idle: i64, slept: bool, woke: Option<i64>) -> bool {
         let active = idle < IDLE_LIMIT;
         let point = if active { now } else { now - idle };
-        match self.sessions.last_mut() {
+        let away = self.away;
+        let changed = match self.sessions.last_mut() {
             Some((_, end)) if point <= *end => false,
-            Some((_, end)) if point - *end <= GAP => {
+            Some((_, end)) if point - *end <= GAP || (!slept && !away && point - *end <= IDLE_LIMIT) => {
                 *end = point;
                 true
             }
             // Idle for long: nothing new to start.
             _ if !active => false,
-            _ => {
+            Some((_, end)) => {
+                let start = woke.filter(|w| *w > *end && *w < now).unwrap_or(now);
+                self.sessions.push((start, now));
+                true
+            }
+            None => {
                 self.sessions.push((now, now));
                 true
             }
+        };
+        if changed {
+            self.away = false;
         }
+        changed
     }
 
     pub fn add_network(&mut self, network: Cidr) -> bool {
@@ -314,13 +362,58 @@ impl WorkTime {
         true
     }
 
+    /// Whether `t` (local) is inside the bonus window.
+    pub fn bonus_at(&self, t: NaiveTime) -> bool {
+        self.bonus_progress(t).is_some()
+    }
+
+    /// How far into the bonus window `t` (local) is, and the seconds left of it; none outside it.
+    pub fn bonus_progress(&self, t: NaiveTime) -> Option<(f64, i64)> {
+        let (from, to) = self.bonus?;
+        const DAY: i64 = 24 * 3600;
+        let secs = |t: NaiveTime| t.num_seconds_from_midnight() as i64;
+        let len = (secs(to) - secs(from)).rem_euclid(DAY);
+        let into = (secs(t) - secs(from)).rem_euclid(DAY);
+        (into < len).then(|| (into as f64 / len as f64, len - into))
+    }
+
+    pub fn set_bonus(&mut self, bonus: Option<(NaiveTime, NaiveTime)>) {
+        self.bonus = bonus;
+        self.save();
+    }
+
     pub fn remove_network(&mut self, network: Cidr) {
         self.networks.retain(|n| *n != network);
         self.save();
     }
 
+    /// When you came and when you left on `day` (local): the first and last tracked moment.
+    pub fn day_span(&self, day: NaiveDate) -> Option<(DateTime<Local>, DateTime<Local>)> {
+        let (from, to) = (local_ts(day, NaiveTime::MIN)?, local_ts(day.succ_opt()?, NaiveTime::MIN)?);
+        let inside = self.sessions.iter().filter(|(a, b)| *a < to && *b >= from);
+        let came = inside.clone().map(|(a, _)| (*a).max(from)).min()?;
+        let left = inside.map(|(_, b)| (*b).min(to)).max()?;
+        Some((Local.timestamp_opt(came, 0).single()?, Local.timestamp_opt(left, 0).single()?))
+    }
+
     /// Seconds present on each local day (sessions split at midnight).
     pub fn presence_by_day(&self) -> std::collections::BTreeMap<NaiveDate, i64> {
+        self.by_day(|_, a, b| b - a)
+    }
+
+    /// Seconds present inside the bonus window on each local day: they count once more.
+    pub fn bonus_by_day(&self) -> std::collections::BTreeMap<NaiveDate, i64> {
+        let Some((from, to)) = self.bonus else { return Default::default() };
+        self.by_day(|day, a, b| {
+            let at = |t| local_ts(day, t).unwrap_or(a);
+            let end = day.succ_opt().and_then(|d| local_ts(d, NaiveTime::MIN)).unwrap_or(b);
+            let windows = if from < to { [(at(from), at(to)), (0, 0)] } else { [(at(NaiveTime::MIN), at(to)), (at(from), end)] };
+            windows.iter().map(|&(x, y)| (b.min(y) - a.max(x)).max(0)).sum()
+        })
+    }
+
+    /// `seconds(day, from, to)` summed per local day, over the sessions split at midnight.
+    fn by_day(&self, seconds: impl Fn(NaiveDate, i64, i64) -> i64) -> std::collections::BTreeMap<NaiveDate, i64> {
         let mut days = std::collections::BTreeMap::new();
         for &(start, end) in &self.sessions {
             let mut at = start;
@@ -329,7 +422,7 @@ impl WorkTime {
                 let day = local.date_naive();
                 let next = day.succ_opt().and_then(|d| local_ts(d, NaiveTime::MIN)).unwrap_or(end);
                 let until = end.min(next.max(at + 1));
-                *days.entry(day).or_insert(0) += until - at;
+                *days.entry(day).or_insert(0) += seconds(day, at, until);
                 at = until;
             }
         }
@@ -338,17 +431,18 @@ impl WorkTime {
 
     /// The week (Monday first) that `day` is in, counted.
     pub fn week(&self, day: NaiveDate) -> Week {
-        Week::of(monday_of(day), &self.presence_by_day(), self.counts_from(day), &self.calendar)
+        Week::of(monday_of(day), &self.presence_by_day(), &self.bonus_by_day(), self.counts_from(day), &self.calendar)
     }
 
     /// The weeks before `before`'s with tracked time, newest first.
     pub fn history(&self, before: NaiveDate, limit: usize) -> Vec<Week> {
         let days = self.presence_by_day();
+        let bonus = self.bonus_by_day();
         let this = monday_of(before);
         let mut mondays: Vec<NaiveDate> = days.keys().map(|d| monday_of(*d)).filter(|m| *m < this).collect();
         mondays.dedup();
         let since = self.counts_from(before);
-        mondays.into_iter().rev().take(limit).map(|m| Week::of(m, &days, since, &self.calendar)).collect()
+        mondays.into_iter().rev().take(limit).map(|m| Week::of(m, &days, &bonus, since, &self.calendar)).collect()
     }
 
     /// The first day that asks for hours. Nothing set up yet: nothing has been missed either. The
@@ -387,7 +481,7 @@ pub fn presence_for(net: i64) -> i64 {
 #[derive(Debug, Clone)]
 pub struct Week {
     pub monday: NaiveDate,
-    /// Monday to Sunday: (presence, net) seconds.
+    /// Monday to Sunday: (presence, net) seconds; net includes the bonus.
     pub days: [(i64, i64); 7],
     /// Workdays that ask for 8 hours: those from the day tracking began on.
     pub counted: [bool; 7],
@@ -396,14 +490,14 @@ pub struct Week {
 }
 
 impl Week {
-    fn of(monday: NaiveDate, presence: &std::collections::BTreeMap<NaiveDate, i64>, since: Option<NaiveDate>, calendar: &Calendar) -> Week {
+    fn of(monday: NaiveDate, presence: &std::collections::BTreeMap<NaiveDate, i64>, bonus: &std::collections::BTreeMap<NaiveDate, i64>, since: Option<NaiveDate>, calendar: &Calendar) -> Week {
         let mut days = [(0, 0); 7];
         let mut counted = [false; 7];
         let mut off: [Option<Off>; 7] = Default::default();
         for i in 0..7 {
             let date = monday + Duration::days(i as i64);
             let p = presence.get(&date).copied().unwrap_or(0);
-            days[i] = (p, net(p));
+            days[i] = (p, net(p) + bonus.get(&date).copied().unwrap_or(0));
             counted[i] = calendar.works(date) && since.is_none_or(|s| date >= s);
             off[i] = calendar.off.get(&date).cloned();
         }
@@ -456,18 +550,25 @@ impl Week {
         let open = (target - before).max(0);
         let per_day = if capacity_left > 0. { (open as f64 / capacity_left / 60.).ceil() as i64 * 60 } else { 0 };
         let today_target = (per_day as f64 * self.capacity(t)).round() as i64;
+        // The days after today: what's open once today brings its share, or more if it already did.
+        let capacity_after: f64 = (t + 1..7).map(|i| self.capacity(i)).sum();
+        let open_after = (open - today_net.max(today_target)).max(0);
+        let after_per_day = if capacity_after > 0. { (open_after as f64 / capacity_after / 60.).ceil() as i64 * 60 } else { 0 };
         Plan {
             worked,
             target,
             remaining: (target - worked).max(0),
             over: (worked - target).max(0),
-            balance: before - asked_before,
+            balance: before - asked_before + (today_net - self.day_target(t)).max(0),
             per_day,
             workdays_left,
+            after_per_day,
+            workdays_after: (t + 1..7).filter(|&i| self.capacity(i) > 0.).count() as i64,
             today_target,
             today_net,
             today_left: (today_target - today_net).max(0),
-            today_presence_left: (presence_for(today_target) - today_presence).max(0),
+            // shortcut: assumes the rest of today is outside the bonus window, so "leave at" runs late at night.
+            today_presence_left: (presence_for((today_target - (today_net - net(today_presence))).max(0)) - today_presence).max(0),
         }
     }
 }
@@ -482,11 +583,15 @@ pub struct Plan {
     pub remaining: i64,
     /// Worked on top of [`WEEK_TARGET`].
     pub over: i64,
-    /// Ahead (+) or behind (−) 8 hours a day, over the workdays before today.
+    /// Ahead (+) or behind (−) 8 hours a day, over the workdays before today, plus what today
+    /// already brought on top of its 8 (a short today isn't behind yet: it isn't over).
     pub balance: i64,
     /// Net hours each workday from today on needs, for the week to come to 40.
     pub per_day: i64,
     pub workdays_left: i64,
+    /// Net hours each workday after today needs, counting what today already brought.
+    pub after_per_day: i64,
+    pub workdays_after: i64,
     /// Today's share, what it has, what's left (net), and the presence that takes (with the break).
     pub today_target: i64,
     pub today_net: i64,
@@ -568,6 +673,11 @@ mod tests {
         assert_eq!(a[1].network.to_string(), "10.242.41.10/32");
         assert_eq!(a[1].kind(), "VPN");
         assert_eq!(routed_interfaces("x\nNetwork interfaces: utun4 en5 en0\n"), vec!["utun4", "en5", "en0"]);
+        // Split-tunnel OpenVPN: only en0 is routed, the tunnel still counts; VM bridges don't.
+        let split = parse_ifconfig("en0: flags=8863<UP>\n\tinet 192.168.1.19 netmask 0xffffff00\nbridge100: flags=8a63<UP>\n\tinet 192.168.139.3 netmask 0xfffffe00\nutun4: flags=8051<UP>\n\tinet 10.8.0.65 --> 10.8.0.1 netmask 0xffffe000\n");
+        let used = in_use(split, &["en0".to_string()]);
+        assert_eq!(used.iter().map(|a| a.interface.as_str()).collect::<Vec<_>>(), vec!["en0", "utun4"]);
+        assert_eq!(used[1].network.to_string(), "10.8.0.0/19");
         assert_eq!(parse_idle("    |   \"HIDIdleTime\" = 125000000000\n"), Some(125));
     }
 
@@ -584,16 +694,72 @@ mod tests {
     #[test]
     fn presence_extends_and_breaks_on_gaps_and_idle() {
         let mut w = WorkTime { networks: vec![Cidr::parse("172.28.100.0/22").unwrap()], ..Default::default() };
-        assert!(w.extend(1000, 0));
-        assert!(w.extend(1060, 0));
+        assert!(w.extend(1000, 0, true, None));
+        assert!(w.extend(1060, 0, false, None));
         assert_eq!(w.sessions, vec![(1000, 1060)]);
         // Slept: a new stretch.
-        assert!(w.extend(5000, 0));
+        assert!(w.extend(5000, 0, true, None));
         assert_eq!(w.sessions.len(), 2);
         // Idle past the limit: counted up to the last input only.
-        assert!(w.extend(5060, 0));
-        assert!(!w.extend(5000 + IDLE_LIMIT + 600, IDLE_LIMIT + 600));
+        assert!(w.extend(5060, 0, false, None));
+        assert!(!w.extend(5000 + IDLE_LIMIT + 600, IDLE_LIMIT + 600, false, None));
         assert_eq!(w.sessions[1], (5000, 5060));
+    }
+
+    #[test]
+    fn samples_missed_while_awake_still_count() {
+        let mut w = WorkTime::default();
+        w.extend(1000, 0, true, None);
+        // Display off, no samples for 9 minutes, no sleep: still one stretch.
+        assert!(w.extend(1000 + 540, 0, false, None));
+        assert_eq!(w.sessions, vec![(1000, 1540)]);
+        // Off the work network in between: the gap doesn't count.
+        w.away = true;
+        assert!(w.extend(1540 + 600, 0, false, None));
+        assert_eq!(w.sessions[1], (2140, 2140));
+        // Woke at 3000, first sample at 3117: the stretch starts at the wake.
+        assert!(w.extend(3117, 0, true, Some(3000)));
+        assert_eq!(w.sessions[2], (3000, 3117));
+    }
+
+    #[test]
+    fn a_day_spans_from_first_arrival_to_last_leave() {
+        let day = d(2026, 11, 30);
+        let at = |h, m| local_ts(day, NaiveTime::from_hms_opt(h, m, 0).unwrap()).unwrap();
+        let w = WorkTime { sessions: vec![(at(10, 0), at(13, 19)), (at(13, 28), at(18, 20))], ..Default::default() };
+        let (came, left) = w.day_span(day).unwrap();
+        assert_eq!((came.format("%H:%M").to_string(), left.format("%H:%M").to_string()), ("10:00".into(), "18:20".into()));
+        assert!(w.day_span(d(2026, 12, 1)).is_none());
+    }
+
+    #[test]
+    fn night_hours_count_double() {
+        let day = d(2026, 11, 30);
+        let at = |day: NaiveDate, h, m| local_ts(day, NaiveTime::from_hms_opt(h, m, 0).unwrap()).unwrap();
+        // 18:00 to 01:00: 4h of it are in 20:00-08:00 on Monday, 1h on Tuesday.
+        let mut w = WorkTime { sessions: vec![(at(day, 18, 0), at(d(2026, 12, 1), 1, 0)), (at(d(2026, 12, 1), 7, 0), at(d(2026, 12, 1), 9, 0))], ..Default::default() };
+        assert!(w.bonus_by_day().is_empty());
+        w.bonus = parse_bonus("20:00-08:00");
+        let bonus = w.bonus_by_day();
+        assert_eq!(bonus[&day], 4 * 3600);
+        assert_eq!(bonus[&d(2026, 12, 1)], 2 * 3600);
+        assert_eq!(w.week(day).days[0], (6 * 3600, 6 * 3600 + 4 * 3600));
+        // A window that doesn't wrap.
+        w.bonus = parse_bonus("22:00 – 23:30");
+        assert_eq!(w.bonus_by_day()[&day], 90 * 60);
+        assert!(w.bonus_at(NaiveTime::from_hms_opt(23, 0, 0).unwrap()) && !w.bonus_at(NaiveTime::from_hms_opt(23, 30, 0).unwrap()));
+        w.bonus = parse_bonus("20:00-08:00");
+        assert!(w.bonus_at(NaiveTime::from_hms_opt(2, 0, 0).unwrap()) && !w.bonus_at(NaiveTime::from_hms_opt(12, 0, 0).unwrap()));
+        // 02:00 is 6 of the 12 hours from 20:00 to 08:00 in.
+        assert_eq!(w.bonus_progress(NaiveTime::from_hms_opt(2, 0, 0).unwrap()), Some((0.5, 6 * 3600)));
+        assert_eq!(parse_bonus("8-20"), None);
+        assert_eq!(parse_bonus("20:00-20:00"), None);
+    }
+
+    #[test]
+    fn the_wake_time_is_read() {
+        assert_eq!(parse_waketime("{ sec = 1796036513, usec = 699523 } Mon Nov 30 12:01:53 2026\n"), Some(1796036513));
+        assert_eq!(parse_waketime(""), None);
     }
 
     #[test]
@@ -604,6 +770,19 @@ mod tests {
         assert_eq!(p.per_day, 30 * 3600 / 4);
         assert_eq!(p.today_left, 30 * 3600 / 4);
         assert_eq!(p.today_presence_left, 30 * 3600 / 4 + BREAK);
+        assert_eq!(p.after_per_day, p.per_day);
+    }
+
+    #[test]
+    fn a_long_today_shortens_the_days_after_it() {
+        // Monday 8h11m, today (Tuesday) 11h35m: 20h14m left for Wednesday to Friday.
+        let w = week_with(&[8. + 11. / 60., 11. + 35. / 60.]);
+        let p = w.plan(d(2026, 11, 24));
+        assert_eq!(p.today_left, 0);
+        assert_eq!(p.workdays_after, 3);
+        // 20h14m / 3, rounded up to the minute: 6h45m.
+        assert_eq!(p.after_per_day, 6 * 3600 + 45 * 60);
+        assert_eq!(p.balance, 11 * 60 + 3 * 3600 + 35 * 60);
     }
 
     #[test]
