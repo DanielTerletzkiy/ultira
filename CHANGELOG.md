@@ -64,4 +64,4 @@ The first release of the native rewrite (Rust + GPUI): no Electron, one small bi
 ### Known limitations
 
 - macOS is the main platform. The Linux and Windows builds are new and less tested; tokens live in the Secret Service (Linux) or Credential Manager (Windows). Running AI agents are not detected on Windows yet.
-- The macOS app is ad-hoc signed, not notarized: right-click → Open the first time.
+- The macOS app is ad-hoc signed, not notarized: the first time, macOS says it "could not verify" Ultira. Click Done, then System Settings › Privacy & Security › Open Anyway.
