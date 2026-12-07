@@ -1464,6 +1464,8 @@ mod tests {
         // git reports canonical paths (/private/var on macOS), so compare against those.
         let repo = dunce::canonicalize(repo).unwrap(); // no \\?\ prefix on Windows, which git rejects
         sh(&repo, &["init", "-q", "-b", "main"]);
+        // Git for Windows defaults to autocrlf: files would come back from a stash with \r\n.
+        sh(&repo, &["config", "core.autocrlf", "false"]);
         sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
         (tmp, repo)
     }
