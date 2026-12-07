@@ -50,6 +50,7 @@ mod tickets;
 mod toast;
 mod tooltip;
 mod ui;
+mod update;
 mod watch;
 mod worktrees;
 mod worktime;

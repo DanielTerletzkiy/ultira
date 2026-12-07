@@ -21,6 +21,7 @@ use crate::shell::{page_body, page_header};
 use crate::theme::{AMBER, BORDER, GREEN, RED, TEXT, TEXT_FAINT, c};
 use crate::toast::{ToastAction, ToastKind};
 use crate::ui::{self, TooltipText};
+use crate::update::UpdateState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -33,10 +34,11 @@ pub enum SettingsSection {
     Agents,
     WorkTime,
     Appearance,
+    Version,
 }
 
 impl SettingsSection {
-    pub(crate) const ALL: [SettingsSection; 9] = [
+    pub(crate) const ALL: [SettingsSection; 10] = [
         SettingsSection::Jira,
         SettingsSection::BitbucketCloud,
         SettingsSection::BitbucketServer,
@@ -46,6 +48,7 @@ impl SettingsSection {
         SettingsSection::Agents,
         SettingsSection::WorkTime,
         SettingsSection::Appearance,
+        SettingsSection::Version,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -59,6 +62,7 @@ impl SettingsSection {
             SettingsSection::Agents => "AI agents",
             SettingsSection::WorkTime => "Work time",
             SettingsSection::Appearance => "Appearance",
+            SettingsSection::Version => "Version & updates",
         }
     }
 
@@ -73,6 +77,7 @@ impl SettingsSection {
             SettingsSection::Agents => "How agents start, when they count as stalled, and what they can do through Ultira",
             SettingsSection::WorkTime => "Which networks count as work, and your days off from absence.io",
             SettingsSection::Appearance => "The zoom and the accent colour",
+            SettingsSection::Version => "The version you run, and new releases from GitHub",
         }
     }
 
@@ -87,6 +92,7 @@ impl SettingsSection {
             SettingsSection::Agents => IconName::Bot,
             SettingsSection::WorkTime => IconName::CalendarClock,
             SettingsSection::Appearance => IconName::Palette,
+            SettingsSection::Version => IconName::CloudDownload,
         }
     }
 }
@@ -106,6 +112,7 @@ pub(crate) enum Field {
     Accent,
     Root,
     Hidden,
+    UpdateRepo,
 }
 
 pub struct SettingsForm {
@@ -120,6 +127,7 @@ pub struct SettingsForm {
     accent: Entity<InputState>,
     pub(crate) root: Entity<InputState>,
     pub(crate) hide: Entity<InputState>,
+    update_repo: Entity<InputState>,
     /// What the last Save or Apply refused, and at which field.
     pub(crate) error: Option<(Field, SharedString)>,
     /// A provider whose typed login is being checked before it is saved.
@@ -156,6 +164,7 @@ impl SettingsForm {
             accent: input(window, cx, "#dcfa00", config.accent.clone(), false),
             root: input(window, cx, "Another folder, like ~/work", None, false),
             hide: input(window, cx, "A folder to leave out, like ~/Projects/archive", None, false),
+            update_repo: input(window, cx, crate::update::REPO, config.update_repo.clone(), false),
             error: None,
             checking: None,
             checking_jira: false,
@@ -568,7 +577,8 @@ impl Hub {
             SettingsSection::WorkTime if self.work.networks.is_empty() => AMBER,
             SettingsSection::WorkTime if self.absence.error.is_some() => AMBER,
             SettingsSection::WorkTime => GREEN,
-            SettingsSection::Projects | SettingsSection::Updates | SettingsSection::Agents | SettingsSection::Appearance => return None,
+            SettingsSection::Version if matches!(self.update, UpdateState::Available(_) | UpdateState::Installed(..)) => crate::theme::accent(),
+            SettingsSection::Projects | SettingsSection::Updates | SettingsSection::Agents | SettingsSection::Appearance | SettingsSection::Version => return None,
         })
     }
 
@@ -766,6 +776,138 @@ impl Hub {
             )
     }
 
+    fn render_version(&self, cx: &mut Context<Self>) -> Div {
+        let auto = self.config.check_updates;
+        let replaceable = crate::update::installed().is_some();
+        let (hex, text) = match &self.update {
+            UpdateState::Unchecked => (TEXT_FAINT, "Not checked yet".to_string()),
+            UpdateState::Checking => (AMBER, "Checking GitHub…".to_string()),
+            UpdateState::UpToDate => (GREEN, "Up to date".to_string()),
+            UpdateState::Available(r) => (crate::theme::accent(), format!("Ultira {} is available", r.version)),
+            UpdateState::Installing(v) => (AMBER, format!("Downloading and installing {v}…")),
+            UpdateState::Installed(_, v) => (GREEN, format!("{v} is installed: restart to use it")),
+            UpdateState::Failed(why) => (RED, format!("Couldn't check: {why}")),
+        };
+        let busy = matches!(self.update, UpdateState::Checking | UpdateState::Installing(_));
+        let action = match &self.update {
+            UpdateState::Available(r) if replaceable && r.file.is_some() => Some(
+                ui::accent_button("install-update", Some(IconName::CloudDownload), format!("Download & install {}", r.version))
+                    .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                    .into_any_element(),
+            ),
+            UpdateState::Available(r) => Some(ui::link("download-update", "Download from GitHub", r.page.clone()).into_any_element()),
+            UpdateState::Installed(..) => Some(
+                ui::accent_button("restart-update", Some(IconName::RefreshCw), "Restart now")
+                    .on_click(cx.listener(|this, _, _, cx| this.restart_for_update(cx)))
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
+        let why_not = match &self.update {
+            UpdateState::Available(r) if r.file.is_none() => Some("This release has no file for your system."),
+            UpdateState::Available(_) if !replaceable => Some("This copy wasn't installed from a release (a build from source), so it can't replace itself."),
+            _ => None,
+        };
+        let page = match &self.update {
+            UpdateState::Available(r) => r.page.clone(),
+            _ => crate::update::releases_page(&self.update_repo()),
+        };
+        v_flex()
+            .gap_5()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(div().text_size(px(20.)).font_semibold().child(format!("Ultira {}", crate::update::CURRENT)))
+                    .child(div().flex_1())
+                    .child(status_dot(hex, text)),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .items_center()
+                    .children(action)
+                    .child(
+                        ui::outline_button("check-update", Some(IconName::RefreshCw), if busy { "Checking…" } else { "Check now" })
+                            .when(busy, |el| el.opacity(0.4).cursor_default())
+                            .when(!busy, |el| el.on_click(cx.listener(|this, _, _, cx| this.check_for_update(true, cx)))),
+                    )
+                    .child(ui::link("release-notes", "What's new", page)),
+            )
+            .children(why_not.map(ui::faint))
+            .child(
+                h_flex()
+                    .id("toggle-update-checks")
+                    .gap_3()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.config.check_updates = !this.config.check_updates;
+                        this.save_config();
+                        if this.config.check_updates {
+                            this.check_for_update(false, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .h(px(24.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .p(px(3.))
+                            .bg(if auto { c(GREEN) } else { c(0x4e5058) })
+                            .flex()
+                            .when(auto, |el| el.justify_end())
+                            .child(div().size(px(18.)).rounded_full().bg(c(TEXT))),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_size(px(15.)).font_medium().child("Check automatically"))
+                            .child(ui::faint("At launch and every 6 hours. A new version shows a toast; nothing is downloaded until you click Download & install.")),
+                    ),
+            )
+            .child(ui::label("Release source"))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().flex_1().child(Input::new(&self.settings.update_repo)))
+                            .child(ui::outline_button("apply-update-repo", None, "Use").on_click(cx.listener(|this, _, _, cx| {
+                                let typed = value(&this.settings.update_repo, cx);
+                                if typed.is_empty() {
+                                    return this.set_update_repo(None, cx);
+                                }
+                                match crate::update::parse_repo(&typed) {
+                                    Some(repo) => {
+                                        this.settings.error = None;
+                                        this.set_update_repo(Some(repo), cx);
+                                    }
+                                    None => this.field_error(Field::UpdateRepo, "Use owner/repo, like you/ultira, or the repository's GitHub URL", cx),
+                                }
+                            })))
+                            .when(self.config.update_repo.is_some(), |el| {
+                                el.child(ui::outline_button("reset-update-repo", None, "Official").on_click(cx.listener(|this, _, window, cx| {
+                                    this.settings.update_repo.update(cx, |i, cx| i.set_value("", window, cx));
+                                    this.set_update_repo(None, cx);
+                                })))
+                            }),
+                    )
+                    .children(self.settings.error_at(Field::UpdateRepo))
+                    .child(ui::faint(match &self.config.update_repo {
+                        Some(repo) => format!("Updates come from your fork {repo}. Its releases need the same file names and SHA256SUMS.txt as the official ones: copy .github/workflows/release.yml."),
+                        None => format!("Updates come from {}. Name a fork (owner/repo) to take its releases instead; empty goes back.", crate::update::REPO),
+                    })),
+            )
+            .child(ui::faint(
+                "Releases come from GitHub. Each download is checked against the release's SHA-256 checksums before it replaces this copy; the new version starts with the next launch.",
+            ))
+    }
+
     pub(crate) fn render_settings_page(&self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let section = self.settings_section;
         let field = |label: &'static str, input: &Entity<InputState>, which: Field| v_flex().gap_2().child(ui::label(label)).child(Input::new(input)).children(self.settings.error_at(which));
@@ -916,6 +1058,7 @@ impl Hub {
             SettingsSection::Agents => self.render_agent_settings(cx),
             SettingsSection::WorkTime => self.render_work_settings(cx),
             SettingsSection::Appearance => self.render_appearance(cx),
+            SettingsSection::Version => self.render_version(cx),
         };
 
         v_flex()

@@ -4,6 +4,16 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+## 0.1.1 - 2026-12-07
+
+### Added
+
+- **Settings › Version & updates**: shows the version you run and checks GitHub for a newer release, at launch and every 6 hours (switch off with "Check automatically"), or with Check now.
+  - A new version shows a toast with Show; nothing is downloaded until you click **Download & install**.
+  - The download is checked against the release's SHA-256 checksums, then replaces this copy: the `.app` bundle on macOS, the AppImage on Linux, `ultira.exe` on Windows. Restart now starts the new version.
+  - Copies built from source don't replace themselves; they link to the release page instead.
+  - **Release source**: take updates from your own fork (`owner/repo` or its GitHub URL) instead of the official repository; Official switches back. The fork's releases need the same file names and `SHA256SUMS.txt`, which its copy of the release workflow produces.
+
 ## 0.1.0 - 2026-12-07
 
 The first release of the native rewrite (Rust + GPUI): no Electron, one small binary.

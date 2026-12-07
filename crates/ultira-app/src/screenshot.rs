@@ -141,6 +141,15 @@ pub fn apply_demo(hub: &mut crate::hub::Hub, _: &mut Window, cx: &mut Context<cr
         Ok("updates") => hub.settings_section = crate::settings::SettingsSection::Updates,
         Ok("agents") => hub.settings_section = crate::settings::SettingsSection::Agents,
         Ok("work") => hub.settings_section = crate::settings::SettingsSection::WorkTime,
+        Ok("version") => {
+            hub.settings_section = crate::settings::SettingsSection::Version;
+            hub.update = crate::update::UpdateState::Available(crate::update::Release {
+                version: "0.2.0".into(),
+                page: crate::update::releases_page(crate::update::REPO),
+                file: Some(("Ultira-0.2.0-macos-arm64.dmg".into(), String::new())),
+                sums: None,
+            });
+        }
         _ => {}
     }
     if std::env::var("ULTIRA_SERVER").is_ok() {

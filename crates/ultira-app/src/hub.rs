@@ -271,6 +271,8 @@ pub struct Hub {
 
     pub(crate) settings: SettingsForm,
     pub(crate) settings_section: SettingsSection,
+    /// The latest Ultira release, as far as the last check found.
+    pub(crate) update: crate::update::UpdateState,
 
     #[cfg(feature = "screenshot")]
     pub(crate) screenshot: crate::screenshot::Screenshot,
@@ -462,6 +464,7 @@ impl Hub {
             absence: Default::default(),
             settings,
             settings_section: SettingsSection::Jira,
+            update: Default::default(),
             #[cfg(feature = "screenshot")]
             screenshot: Default::default(),
             _subscriptions: subscriptions,
@@ -476,6 +479,7 @@ impl Hub {
         hub.start_agents(cx);
         hub.start_mcp(cx);
         hub.start_work_tracking(cx);
+        hub.start_update_checks(cx);
         window.focus(&hub.focus, cx);
         #[cfg(feature = "screenshot")]
         crate::screenshot::apply_demo(&mut hub, window, cx);

@@ -53,6 +53,12 @@ pub struct Config {
     /// Where to look for repositories, what to leave out, and how projects were opened.
     #[serde(default)]
     pub projects: ProjectPrefs,
+    /// Look for a new Ultira release at launch and every few hours.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    /// A fork (`owner/repo`) to take Ultira releases from instead of the official repository.
+    #[serde(default)]
+    pub update_repo: Option<String>,
 }
 
 /// Which background changes show a system notification; the Activity card lists them all anyway.
@@ -202,6 +208,8 @@ impl Default for Config {
             start: StartPrefs::default(),
             projects: ProjectPrefs::default(),
             notify: NotifyKinds::default(),
+            check_updates: true,
+            update_repo: None,
         }
     }
 }

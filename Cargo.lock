@@ -7190,14 +7190,14 @@ dependencies = [
 
 [[package]]
 name = "ultira-adf"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "ultira-agents"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -7209,7 +7209,7 @@ dependencies = [
 
 [[package]]
 name = "ultira-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7235,7 +7235,7 @@ dependencies = [
 
 [[package]]
 name = "ultira-atlassian"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7250,7 +7250,7 @@ dependencies = [
 
 [[package]]
 name = "ultira-forge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7262,7 +7262,7 @@ dependencies = [
 
 [[package]]
 name = "ultira-git"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dunce",
@@ -7272,7 +7272,7 @@ dependencies = [
 
 [[package]]
 name = "ultira-ide"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -7284,7 +7284,7 @@ dependencies = [
 
 [[package]]
 name = "ultira-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs 6.0.0",
  "serde_json",
