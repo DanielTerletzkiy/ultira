@@ -4,6 +4,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+## 0.1.2 - 2026-12-07
+
 ### Changed
 
 - The macOS disk image shows an Applications shortcut next to Ultira: drag it there to install.
