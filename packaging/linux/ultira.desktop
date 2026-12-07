@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ultira
+Comment=Your projects, Jira tickets and pull requests at one glance
+Exec=ultira
+Icon=ultira
+Categories=Development;
+Terminal=false

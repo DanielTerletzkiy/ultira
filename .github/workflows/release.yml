@@ -1,0 +1,153 @@
+name: Release
+
+# Push a tag `vMAJOR.MINOR.PATCH` (or `vMAJOR.MINOR.PATCH-beta.1` for a pre-release) whose version matches
+# Cargo.toml and has a `## MAJOR.MINOR.PATCH` section in CHANGELOG.md. See "Releasing" in README.md.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check tag, Cargo.toml and changelog agree
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not vMAJOR.MINOR.PATCH[-PRERELEASE]"
+            exit 1
+          fi
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$cargo_version" != "$version" ]]; then
+            echo "::error::Tag is $version but Cargo.toml says $cargo_version"
+            exit 1
+          fi
+          scripts/ci/changelog.sh "$version" > release-notes.md
+          if [[ ! -s release-notes.md ]]; then
+            echo "::error::CHANGELOG.md has no '## $version' section"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          [[ "$version" == *-* ]] && echo "prerelease=true" >> "$GITHUB_OUTPUT" || echo "prerelease=false" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-notes
+          path: release-notes.md
+
+  build:
+    needs: prepare
+    name: build (${{ matrix.name }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: macos
+            os: macos-latest
+          # The oldest supported runner, so the AppImage runs on older glibc too.
+          - name: linux
+            os: ubuntu-22.04
+          - name: windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Linux libraries for GPUI
+        if: runner.os == 'Linux'
+        run: sudo scripts/ci/linux-deps.sh
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Package macOS (.dmg)
+        if: runner.os == 'macOS'
+        run: |
+          scripts/bundle-macos.sh
+          mkdir dist
+          hdiutil create -volname Ultira -srcfolder target/release/Ultira.app -ov -format UDZO \
+            "dist/Ultira-$VERSION-macos-arm64.dmg"
+
+      - name: Package Linux (.AppImage)
+        if: runner.os == 'Linux'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          LDAI_OUTPUT: dist/Ultira-${{ needs.prepare.outputs.version }}-linux-x86_64.AppImage
+        run: |
+          cargo build --release -p ultira-app
+          mkdir dist
+          rsvg-convert -w 256 -h 256 .idea/icon.svg -o ultira.png
+          curl -fsSL -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy
+          ./linuxdeploy --appdir AppDir -e target/release/ultira -d packaging/linux/ultira.desktop -i ultira.png \
+            --output appimage
+
+      - name: Package Windows (.zip)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release -p ultira-app
+          mkdir dist
+          7z a "dist/Ultira-$VERSION-windows-x86_64.zip" ./target/release/ultira.exe ./README.md ./CHANGELOG.md
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ultira-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    # Only the repository owner may publish a release.
+    if: github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          (cd artifacts && sha256sum ultira-*/* | sed 's|ultira-[a-z]*/||' > SHA256SUMS.txt)
+          flags=()
+          [[ "$PRERELEASE" == true ]] && flags+=(--prerelease)
+          gh release create "$TAG" --verify-tag --title "$TAG" \
+            --notes-file artifacts/release-notes/release-notes.md "${flags[@]}" \
+            artifacts/ultira-*/* artifacts/SHA256SUMS.txt

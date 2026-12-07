@@ -88,6 +88,21 @@ ULTIRA_SCREENSHOT=/tmp/ultira.png ULTIRA_SIZE=1500x920 ULTIRA_VIEW=tickets \
   cargo run -p ultira-app --features screenshot
 ```
 
+## Releasing
+
+CI (`.github/workflows/ci.yml`) tests every push on macOS, Linux and Windows. A version tag builds and publishes a
+GitHub release (`.github/workflows/release.yml`): macOS `.dmg`, Linux `.AppImage`, Windows `.zip`, plus
+`SHA256SUMS.txt`, with that version's `CHANGELOG.md` section as the notes.
+
+1. Add your changes under `## Unreleased` in `CHANGELOG.md` while you work.
+2. Pick the next [semantic version](https://semver.org): breaking → major, feature → minor, fix → patch.
+3. Set it as `version` in the root `Cargo.toml` and rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD` (keep an empty
+   `## Unreleased` above it). Run `cargo check` so `Cargo.lock` follows.
+4. Commit, then tag and push: `git tag vX.Y.Z && git push origin HEAD vX.Y.Z`.
+
+A tag like `v1.2.0-beta.1` makes a pre-release. The release fails early if the tag, `Cargo.toml` and the changelog
+disagree.
+
 ## Layout
 
 | Crate | Purpose |
