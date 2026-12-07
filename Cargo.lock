@@ -7265,6 +7265,7 @@ name = "ultira-git"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dunce",
  "libc",
  "tempfile",
 ]

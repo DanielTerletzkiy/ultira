@@ -1462,7 +1462,7 @@ mod tests {
         let repo = tmp.path().join("app");
         std::fs::create_dir(&repo).unwrap();
         // git reports canonical paths (/private/var on macOS), so compare against those.
-        let repo = repo.canonicalize().unwrap();
+        let repo = dunce::canonicalize(repo).unwrap(); // no \\?\ prefix on Windows, which git rejects
         sh(&repo, &["init", "-q", "-b", "main"]);
         sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]);
         (tmp, repo)
