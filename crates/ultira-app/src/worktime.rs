@@ -24,7 +24,7 @@ pub const BREAK_AFTER: i64 = 6 * 3600;
 /// Longer without a key press or mouse move, and the time since the last one doesn't count:
 /// a Mac left on at the office overnight isn't work.
 pub const IDLE_LIMIT: i64 = 45 * 60;
-/// Samples further apart than this (the Mac slept, Ultira wasn't running) start a new stretch.
+/// Samples further apart than this after leaving the work network or a long sleep start a new stretch.
 const GAP: i64 = 5 * 60;
 /// Tracking begun on a day before this time counts that day as a whole workday.
 const FULL_DAY_BEFORE: NaiveTime = match NaiveTime::from_hms_opt(10, 0, 0) {
@@ -197,6 +197,16 @@ pub fn parse_bonus(text: &str) -> Option<(NaiveTime, NaiveTime)> {
     Some((t(a)?, t(b)?)).filter(|(a, b)| a != b)
 }
 
+/// "08:15-17:30" → came and left; "08:15" or "08:15-" → came only.
+pub fn parse_span(text: &str) -> Option<(NaiveTime, Option<NaiveTime>)> {
+    let t = |s: &str| NaiveTime::parse_from_str(s.trim(), "%H:%M").ok();
+    match text.split_once(['-', '–']) {
+        Some((a, b)) if b.trim().is_empty() => Some((t(a)?, None)),
+        Some((a, b)) => Some((t(a)?, Some(t(b)?))),
+        None => Some((t(text)?, None)),
+    }
+}
+
 /// A day (or part of one) off.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Off {
@@ -296,11 +306,12 @@ impl WorkTime {
         let on = self.on_work_network(&sample);
         let active = sample.idle < IDLE_LIMIT;
         self.present = on && active;
-        self.away |= !on;
+        // No network at all (Wi-Fi dropped, switching to a dock) isn't leaving the office.
+        self.away |= !on && !sample.addresses.is_empty();
         // Slept since the last sample (or none yet): the time between wasn't presence.
         let slept = self.last_at.is_none_or(|at| sample.woke.is_some_and(|w| w > at));
         let woke = sample.woke.filter(|_| slept && self.last_at.is_some());
-        let changed = on && self.extend(now, sample.idle, slept, woke);
+        let changed = on && self.extend(now, sample.idle, woke);
         self.last_at = Some(now);
         self.last = Some(sample);
         if changed {
@@ -309,16 +320,16 @@ impl WorkTime {
     }
 
     /// Adds presence up to `now` (or up to the last input, when idle too long). Whether it changed.
-    /// Samples can stop while the Mac stays awake (macOS throttles timers with the display off):
-    /// a gap without sleep and without leaving the work network counts like idle time does.
-    /// After a sleep, a new stretch starts when the Mac `woke`, not at the first (late) sample.
-    fn extend(&mut self, now: i64, idle: i64, slept: bool, woke: Option<i64>) -> bool {
+    /// Samples can stop while the Mac stays awake (macOS throttles timers with the display off) or
+    /// it sleeps through a meeting: a gap without leaving the work network counts like idle time does.
+    /// After a longer sleep, a new stretch starts when the Mac `woke`, not at the first (late) sample.
+    fn extend(&mut self, now: i64, idle: i64, woke: Option<i64>) -> bool {
         let active = idle < IDLE_LIMIT;
         let point = if active { now } else { now - idle };
         let away = self.away;
         let changed = match self.sessions.last_mut() {
             Some((_, end)) if point <= *end => false,
-            Some((_, end)) if point - *end <= GAP || (!slept && !away && point - *end <= IDLE_LIMIT) => {
+            Some((_, end)) if point - *end <= GAP || (!away && point - *end <= IDLE_LIMIT) => {
                 *end = point;
                 true
             }
@@ -389,11 +400,61 @@ impl WorkTime {
 
     /// When you came and when you left on `day` (local): the first and last tracked moment.
     pub fn day_span(&self, day: NaiveDate) -> Option<(DateTime<Local>, DateTime<Local>)> {
-        let (from, to) = (local_ts(day, NaiveTime::MIN)?, local_ts(day.succ_opt()?, NaiveTime::MIN)?);
-        let inside = self.sessions.iter().filter(|(a, b)| *a < to && *b >= from);
-        let came = inside.clone().map(|(a, _)| (*a).max(from)).min()?;
-        let left = inside.map(|(_, b)| (*b).min(to)).max()?;
+        let stretches = self.day_stretches(day);
+        let (came, left) = (stretches.first()?.0, stretches.last()?.1);
         Some((Local.timestamp_opt(came, 0).single()?, Local.timestamp_opt(left, 0).single()?))
+    }
+
+    /// The stretches of presence on `day` (local), cut at midnight, oldest first.
+    pub fn day_stretches(&self, day: NaiveDate) -> Vec<(i64, i64)> {
+        let (Some(from), Some(to)) = (local_ts(day, NaiveTime::MIN), day.succ_opt().and_then(|d| local_ts(d, NaiveTime::MIN))) else { return Vec::new() };
+        // A stretch ending right at midnight belongs to the day before.
+        self.sessions.iter().filter(|(a, b)| *a < to && (*b > from || *a >= from)).map(|(a, b)| ((*a).max(from), (*b).min(to))).collect()
+    }
+
+    /// Corrects `day` (local) to one stretch from `from` to `to`. Without `to` it ends where the day's
+    /// tracking does (today: it keeps running). Gaps that day are filled. Whether it changed.
+    pub fn set_day(&mut self, day: NaiveDate, from: NaiveTime, to: Option<NaiveTime>) -> bool {
+        let (Some(start), Some(next), Some(from)) = (local_ts(day, NaiveTime::MIN), day.succ_opt().and_then(|d| local_ts(d, NaiveTime::MIN)), local_ts(day, from)) else { return false };
+        let now = Local::now();
+        let to = match to {
+            Some(t) => local_ts(day, t),
+            None => self.day_span(day).map(|(_, left)| left.timestamp()).or_else(|| (day == now.date_naive()).then(|| now.timestamp())),
+        };
+        let Some(to) = to.filter(|to| *to > from) else { return false };
+        // Keep what lies outside the day; a stretch across midnight keeps its other side.
+        let mut sessions: Vec<(i64, i64)> = Vec::new();
+        for &(a, b) in &self.sessions {
+            if a < start {
+                sessions.push((a, b.min(start)));
+            }
+            if b > next {
+                sessions.push((a.max(next), b));
+            }
+        }
+        sessions.push((from, to));
+        sessions.sort();
+        self.sessions = sessions;
+        self.save();
+        true
+    }
+
+    /// Counts every untracked gap between `from` and `to` (Unix seconds) as worked, joining the
+    /// stretches around it. Whether anything changed.
+    pub fn fill_gaps(&mut self, from: i64, to: i64) -> bool {
+        let mut sessions: Vec<(i64, i64)> = Vec::with_capacity(self.sessions.len());
+        for &(a, b) in &self.sessions {
+            match sessions.last_mut() {
+                Some(last) if last.1 >= from && a <= to => last.1 = last.1.max(b),
+                _ => sessions.push((a, b)),
+            }
+        }
+        if sessions.len() == self.sessions.len() {
+            return false;
+        }
+        self.sessions = sessions;
+        self.save();
+        true
     }
 
     /// Seconds present on each local day (sessions split at midnight).
@@ -694,32 +755,35 @@ mod tests {
     #[test]
     fn presence_extends_and_breaks_on_gaps_and_idle() {
         let mut w = WorkTime { networks: vec![Cidr::parse("172.28.100.0/22").unwrap()], ..Default::default() };
-        assert!(w.extend(1000, 0, true, None));
-        assert!(w.extend(1060, 0, false, None));
+        assert!(w.extend(1000, 0, None));
+        assert!(w.extend(1060, 0, None));
         assert_eq!(w.sessions, vec![(1000, 1060)]);
         // Slept: a new stretch.
-        assert!(w.extend(5000, 0, true, None));
+        assert!(w.extend(5000, 0, None));
         assert_eq!(w.sessions.len(), 2);
         // Idle past the limit: counted up to the last input only.
-        assert!(w.extend(5060, 0, false, None));
-        assert!(!w.extend(5000 + IDLE_LIMIT + 600, IDLE_LIMIT + 600, false, None));
+        assert!(w.extend(5060, 0, None));
+        assert!(!w.extend(5000 + IDLE_LIMIT + 600, IDLE_LIMIT + 600, None));
         assert_eq!(w.sessions[1], (5000, 5060));
     }
 
     #[test]
     fn samples_missed_while_awake_still_count() {
         let mut w = WorkTime::default();
-        w.extend(1000, 0, true, None);
+        w.extend(1000, 0, None);
         // Display off, no samples for 9 minutes, no sleep: still one stretch.
-        assert!(w.extend(1000 + 540, 0, false, None));
+        assert!(w.extend(1000 + 540, 0, None));
         assert_eq!(w.sessions, vec![(1000, 1540)]);
         // Off the work network in between: the gap doesn't count.
         w.away = true;
-        assert!(w.extend(1540 + 600, 0, false, None));
+        assert!(w.extend(1540 + 600, 0, None));
         assert_eq!(w.sessions[1], (2140, 2140));
-        // Woke at 3000, first sample at 3117: the stretch starts at the wake.
-        assert!(w.extend(3117, 0, true, Some(3000)));
-        assert_eq!(w.sessions[2], (3000, 3117));
+        // Slept 30 minutes on the work network (a meeting): still one stretch.
+        assert!(w.extend(2140 + 1800, 0, Some(2140 + 1700)));
+        assert_eq!(w.sessions[1], (2140, 3940));
+        // Woke at 9000 after a long sleep, first sample at 9117: the stretch starts at the wake.
+        assert!(w.extend(9117, 0, Some(9000)));
+        assert_eq!(w.sessions[2], (9000, 9117));
     }
 
     #[test]
@@ -730,6 +794,33 @@ mod tests {
         let (came, left) = w.day_span(day).unwrap();
         assert_eq!((came.format("%H:%M").to_string(), left.format("%H:%M").to_string()), ("10:00".into(), "18:20".into()));
         assert!(w.day_span(d(2026, 12, 1)).is_none());
+    }
+
+    #[test]
+    fn a_day_can_be_corrected() {
+        let day = d(2026, 11, 30);
+        let at = |day: NaiveDate, h, m| local_ts(day, NaiveTime::from_hms_opt(h, m, 0).unwrap()).unwrap();
+        let hm = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        // Sunday night into Monday, two stretches Monday, one Tuesday.
+        let mut w = WorkTime { sessions: vec![(at(d(2026, 11, 29), 23, 0), at(day, 1, 0)), (at(day, 10, 0), at(day, 12, 0)), (at(day, 13, 0), at(day, 17, 0)), (at(d(2026, 12, 1), 9, 0), at(d(2026, 12, 1), 10, 0))], ..Default::default() };
+        // Came at 08:00 really: the end stays.
+        assert!(w.set_day(day, hm(8, 0), None));
+        assert_eq!(w.sessions, vec![(at(d(2026, 11, 29), 23, 0), at(day, 0, 0)), (at(day, 8, 0), at(day, 17, 0)), (at(d(2026, 12, 1), 9, 0), at(d(2026, 12, 1), 10, 0))]);
+        assert!(w.set_day(day, hm(8, 30), Some(hm(16, 45))));
+        assert_eq!(w.presence_by_day()[&day], 8 * 3600 + 15 * 60);
+        assert!(!w.set_day(day, hm(17, 0), Some(hm(9, 0))));
+        // Gaps: fill one, then the rest of the day; the day before and after stay apart.
+        w.sessions = vec![(at(d(2026, 11, 29), 23, 0), at(day, 0, 0)), (at(day, 10, 0), at(day, 12, 0)), (at(day, 12, 10), at(day, 14, 0)), (at(day, 14, 20), at(day, 18, 0)), (at(d(2026, 12, 1), 9, 0), at(d(2026, 12, 1), 10, 0))];
+        assert!(w.fill_gaps(at(day, 12, 0), at(day, 12, 10)));
+        assert_eq!(w.day_stretches(day), vec![(at(day, 10, 0), at(day, 14, 0)), (at(day, 14, 20), at(day, 18, 0))]);
+        assert!(w.fill_gaps(at(day, 10, 0), at(day, 18, 0)));
+        assert_eq!(w.sessions.len(), 3);
+        assert_eq!(w.day_stretches(day), vec![(at(day, 10, 0), at(day, 18, 0))]);
+        assert!(!w.fill_gaps(at(day, 10, 0), at(day, 18, 0)));
+        assert_eq!(parse_span("08:15-17:30"), Some((hm(8, 15), Some(hm(17, 30)))));
+        assert_eq!(parse_span(" 8:15 – "), Some((hm(8, 15), None)));
+        assert_eq!(parse_span("08:15"), Some((hm(8, 15), None)));
+        assert_eq!(parse_span("soon"), None);
     }
 
     #[test]

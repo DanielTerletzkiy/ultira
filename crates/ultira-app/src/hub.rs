@@ -264,6 +264,9 @@ pub struct Hub {
     /// The Work time page's field for a network to add (`172.28.100.0/22`).
     pub(crate) work_network: Entity<InputState>,
     pub(crate) work_bonus: Entity<InputState>,
+    /// The day whose came/left time is being corrected, and its field (`08:00-17:30`).
+    pub(crate) work_edit: Option<chrono::NaiveDate>,
+    pub(crate) work_span: Entity<InputState>,
     /// absence.io's API key, while connecting, and how the connection stands.
     pub(crate) absence_id: Entity<InputState>,
     pub(crate) absence_key: Entity<InputState>,
@@ -292,6 +295,7 @@ impl Hub {
         let absence_key = cx.new(|cx| InputState::new(window, cx).placeholder("Key").masked(true));
         let work_network = cx.new(|cx| InputState::new(window, cx).placeholder("Another network, like 172.28.100.0/22"));
         let work_bonus = cx.new(|cx| InputState::new(window, cx).placeholder("Hours that count double, like 20:00-08:00"));
+        let work_span = cx.new(|cx| InputState::new(window, cx).placeholder("08:00-17:30"));
         let subscriptions = vec![
             // Enter in a list's search goes to the results, so j/k and Enter work on them.
             cx.subscribe_in(&ticket_search, window, |this, _, event: &InputEvent, window, cx| match event {
@@ -340,6 +344,14 @@ impl Hub {
                 if let InputEvent::PressEnter { .. } = event {
                     this.set_typed_bonus(window, cx);
                 }
+            }),
+            cx.subscribe_in(&work_span, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.set_typed_span(window, cx),
+                InputEvent::Blur => {
+                    this.work_edit = None;
+                    cx.notify();
+                }
+                _ => {}
             }),
             cx.subscribe_in(&absence_key, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -459,6 +471,8 @@ impl Hub {
             work_tab: crate::work_page::WorkTab::Week,
             work_network,
             work_bonus,
+            work_edit: None,
+            work_span,
             absence_id,
             absence_key,
             absence: Default::default(),

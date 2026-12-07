@@ -55,6 +55,46 @@ fn bar(part: i64, whole: i64, hex: u32, height: f32) -> Div {
     div().w_full().h(px(height)).rounded_full().bg(c(0x36363c)).child(div().h_full().rounded_full().bg(c(hex)).w(relative(frac)))
 }
 
+/// A day as a timeline from arrival: each tracked stretch filled, the gaps between them in amber,
+/// each a button that counts it as worked. Full once the presence (plus the gaps) reaches what
+/// `target` (net) needs.
+fn day_bar(stretches: &[(i64, i64)], target: i64, hex: u32, height: f32, cx: &mut Context<Hub>) -> Div {
+    use chrono::TimeZone;
+    let Some(&(came, _)) = stretches.first() else { return bar(0, 1, hex, height) };
+    let presence: i64 = stretches.iter().map(|(a, b)| b - a).sum();
+    let span = stretches.last().map_or(0, |s| s.1) - came;
+    let whole = (span - presence + presence.max(worktime::presence_for(target))).max(1) as f32;
+    let at = |t: i64| (((t - came) as f32) / whole).min(1.);
+    let time = |t: i64| chrono::Local.timestamp_opt(t, 0).single().map(|t| t.format("%H:%M").to_string()).unwrap_or_default();
+    let gaps = stretches.windows(2).map(|w| (w[0].1, w[1].0)).filter(|(a, b)| b > a).map(|(a, b)| {
+        div()
+            .id(("work-gap", a as usize))
+            .absolute()
+            .top_0()
+            .h_full()
+            .left(relative(at(a)))
+            .w(relative(at(b) - at(a)))
+            .min_w(px(6.))
+            .rounded_full()
+            .bg(c(AMBER))
+            .cursor_pointer()
+            .hover(|el| el.bg(c(TEXT)))
+            .tooltip_text(format!("{} – {} · {} not tracked. Click to count it as worked", time(a), time(b), hm(b - a)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.work.fill_gaps(a, b);
+                cx.notify();
+            }))
+    });
+    div()
+        .relative()
+        .w_full()
+        .h(px(height))
+        .rounded_full()
+        .bg(c(0x36363c))
+        .children(stretches.iter().map(|&(a, b)| div().absolute().top_0().h_full().rounded_full().bg(c(hex)).left(relative(at(a))).w(relative(at(b) - at(a)))))
+        .children(gaps)
+}
+
 impl Hub {
     /// Samples presence every minute, from now on (not in demo screenshots).
     pub(crate) fn start_work_tracking(&mut self, cx: &mut Context<Self>) {
@@ -352,7 +392,31 @@ impl Hub {
         v_flex().size_full().child(header).child(body).into_any_element()
     }
 
-    fn render_week(&self, week: &Week, today: chrono::NaiveDate, _: &mut Context<Self>) -> impl IntoElement {
+    /// Opens the came/left field on `day`'s row, filled with what was tracked.
+    fn edit_span(&mut self, day: chrono::NaiveDate, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.work.day_span(day).map(|(came, left)| format!("{}-{}", came.format("%H:%M"), left.format("%H:%M"))).unwrap_or_default();
+        self.work_edit = Some(day);
+        self.work_span.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn set_typed_span(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(day) = self.work_edit else { return };
+        let text = self.work_span.read(cx).value().to_string();
+        match worktime::parse_span(&text) {
+            Some((from, to)) if self.work.set_day(day, from, to) => {
+                self.work_edit = None;
+                self.work_span.update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+            }
+            _ => self.toast(ToastKind::Failed, format!("“{}” isn't a time range for that day: write it like 08:00-17:30, or 08:00 to keep the end", text.trim()), None),
+        }
+    }
+
+    fn render_week(&self, week: &Week, today: chrono::NaiveDate, cx: &mut Context<Self>) -> impl IntoElement {
         let now = chrono::Local::now();
         let plan = week.plan(today);
         let hex = week_hex(week, &plan);
@@ -439,6 +503,9 @@ impl Hub {
                 } else {
                     String::new()
                 };
+                let stretches = self.work.day_stretches(day);
+                let gaps: i64 = stretches.windows(2).map(|w| (w[1].0 - w[0].1).max(0)).sum();
+                let note = if gaps > 0 { format!("{note} · {} gaps", hm(gaps)) } else { note };
                 let note = match (bonus > 0, note.is_empty()) {
                     (false, _) => note,
                     (true, true) => format!("+{} night bonus", hm(bonus)),
@@ -459,12 +526,37 @@ impl Hub {
                             .child(div().text_size(px(14.)).font_medium().text_color(c(if is_workday(day) { TEXT } else { TEXT_FAINT })).child(if is_today { "Today".to_string() } else { weekday_short(day).to_string() }))
                             .child(div().text_size(px(12.)).text_color(c(TEXT_FAINT)).child(day.format("%d.%m.").to_string())),
                     )
-                    .child(div().w(px(120.)).flex_shrink_0().text_size(px(14.)).text_color(c(TEXT_MUTED)).child(match self.work.day_span(day) {
-                        Some((came, _)) if is_today && self.work.present => format!("{} – now", came.format("%H:%M")),
-                        Some((came, left)) => format!("{} – {}", came.format("%H:%M"), left.format("%H:%M")),
-                        None => String::new(),
+                    .child(if self.work_edit == Some(day) {
+                        div().w(px(120.)).flex_shrink_0().child(Input::new(&self.work_span).small())
+                    } else {
+                        let span = match self.work.day_span(day) {
+                            Some((came, _)) if is_today && self.work.present => format!("{} – now", came.format("%H:%M")),
+                            Some((came, left)) => format!("{} – {}", came.format("%H:%M"), left.format("%H:%M")),
+                            None if !future => "set time".to_string(),
+                            None => String::new(),
+                        };
+                        div()
+                            .w(px(120.))
+                            .flex_shrink_0()
+                            .text_size(px(14.))
+                            .text_color(c(TEXT_MUTED))
+                            .child(
+                                div()
+                                    .id(("work-span", i))
+                                    .when(!future, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|el| el.text_color(c(TEXT)))
+                                            .tooltip_text("Correct when you came and left")
+                                            .on_click(cx.listener(move |this, _, window, cx| this.edit_span(day, window, cx)))
+                                    })
+                                    .child(span),
+                            )
+                    })
+                    .child(div().flex_1().min_w_0().child(match &stretches {
+                        // shortcut: the timeline ignores the night bonus, so a bonus day fills later than its net says.
+                        s if bonus == 0 && !s.is_empty() => day_bar(s, target.max(DAY_TARGET), day_hex, 8., cx),
+                        _ => bar(net, target.max(DAY_TARGET), if away && net == 0 { theme::VIOLET } else { day_hex }, 6.),
                     }))
-                    .child(div().flex_1().min_w_0().child(bar(net, target.max(DAY_TARGET), if away && net == 0 { theme::VIOLET } else { day_hex }, 6.)))
                     .child(
                         h_flex()
                             .w(px(76.))
@@ -475,6 +567,18 @@ impl Hub {
                             .child(div().font_semibold().text_color(c(if future { TEXT_FAINT } else { TEXT })).child(if future && net == 0 { "—".to_string() } else { hm(net) })),
                     )
                     .child(ui::truncated(note).w(px(220.)).flex_shrink_0().text_size(px(13.)).text_color(c(if away { theme::VIOLET } else { TEXT_FAINT })))
+                    .child(div().w(px(28.)).flex_shrink_0().when(gaps > 0, |el| {
+                        let (from, to) = (stretches[0].0, stretches[stretches.len() - 1].1);
+                        el.child(
+                            ui::ghost_icon(("work-fill", i), IconName::ClockArrowLeft)
+                                .text_color(c(AMBER))
+                                .tooltip_text(format!("Count all {} of gaps as worked", hm(gaps)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.work.fill_gaps(from, to);
+                                    cx.notify();
+                                })),
+                        )
+                    }))
             }));
         v_flex().flex_shrink_0().gap_5().child(stats).child(days)
     }
