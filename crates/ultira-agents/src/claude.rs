@@ -515,6 +515,7 @@ mod tests {
         other.wait().unwrap();
     }
 
+    #[cfg(unix)] // spawns /bin/sleep
     #[test]
     fn a_program_that_isnt_claude_code_is_no_session() {
         let tmp = tempfile::tempdir().unwrap();

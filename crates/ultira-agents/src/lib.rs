@@ -590,6 +590,7 @@ mod tests {
         assert!(alive(std::process::id()));
     }
 
+    #[cfg(unix)] // reads processes through ps
     #[test]
     fn elapsed_times_read_like_ps_writes_them() {
         let secs = |etime| elapsed(etime).map(|d| d.as_secs());

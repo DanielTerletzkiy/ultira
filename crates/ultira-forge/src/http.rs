@@ -226,11 +226,11 @@ mod tests {
                     }
                 }
                 let reply = if i == 0 {
-                    format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                    format!("HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
                 } else {
                     seen = auth.clone();
                     let (code, body) = if auth.is_some() { ("200 OK", r#"{"ok":true}"#) } else { ("404 Not Found", r#"{"type":"error","error":{"message":"You may not have access to this repository"}}"#) };
-                    format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    format!("HTTP/1.1 {code}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
                 };
                 stream.write_all(reply.as_bytes()).ok()?;
             }
