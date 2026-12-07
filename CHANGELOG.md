@@ -4,6 +4,18 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+## 0.1.3 - 2026-12-07
+
+### Added
+
+- **Work time › Days**: each day's bar is a timeline from when you came, with the untracked gaps between stretches marked in amber. Hover a gap for when and how long; click it to count it as worked, or the clock at the end of the row to fill all of that day's gaps.
+- Click a day's came/left time to correct it: `08:00` sets when you came and keeps the end (today keeps running), `08:00-17:30` sets both.
+- New pull requests on Bitbucket get the repository's default reviewers, as the web UI adds them.
+
+### Fixed
+
+- Work time: a short sleep on the work network (lid closed for a meeting) or a moment without any network no longer splits the day.
+
 ## 0.1.2 - 2026-12-07
 
 ### Changed
