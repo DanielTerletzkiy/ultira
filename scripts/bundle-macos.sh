@@ -2,7 +2,7 @@
 # Builds target/release/Ultira.app: a real macOS app bundle with its own name and icon.
 # macOS only delivers notifications to bundled apps, so use this instead of `cargo run`
 # when you want notifications. Usage: scripts/bundle-macos.sh [--install]
-#   --install  also copies the bundle to ~/Applications
+#   --install  also copies the bundle to /Applications, where the DMG installs it too
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -50,10 +50,9 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 codesign --force --deep --sign - "$app" 2>/dev/null
 
 if [[ "${1:-}" == "--install" ]]; then
-  mkdir -p ~/Applications
-  rm -rf ~/Applications/Ultira.app
-  cp -R "$app" ~/Applications/
-  echo "Installed ~/Applications/Ultira.app — open it from Launchpad or Spotlight."
+  rm -rf /Applications/Ultira.app
+  cp -R "$app" /Applications/
+  echo "Installed /Applications/Ultira.app — open it from Launchpad or Spotlight."
 else
   echo "Built $app — start it with: open $app   (or rerun with --install)"
 fi

@@ -60,7 +60,7 @@ macOS only delivers notifications to apps started from a bundle, so build one:
 
 ```bash
 scripts/bundle-macos.sh            # → target/release/Ultira.app
-scripts/bundle-macos.sh --install  # also copies it to ~/Applications
+scripts/bundle-macos.sh --install  # also copies it to /Applications
 ```
 
 ### Keychain access
