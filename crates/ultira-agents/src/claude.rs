@@ -380,6 +380,7 @@ mod tests {
         std::fs::write(dir.join(name), serde_json::to_vec(&v).unwrap()).unwrap();
     }
 
+    #[cfg(unix)] // spawns /bin/sleep as `claude`
     /// A process that looks like Claude Code: `sleep`, started as `claude`.
     fn claude_like() -> std::process::Child {
         std::os::unix::process::CommandExt::arg0(&mut std::process::Command::new("/bin/sleep"), "claude").arg("30").spawn().unwrap()
@@ -389,6 +390,7 @@ mod tests {
         SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
     }
 
+    #[cfg(unix)] // spawns /bin/sleep as `claude`
     #[test]
     fn reads_live_sessions_and_skips_dead_ones() {
         let tmp = tempfile::tempdir().unwrap();
@@ -464,6 +466,7 @@ mod tests {
         assert_eq!(tail(&(said("Main.") + &sidechain)).said.as_deref(), Some("Main."));
     }
 
+    #[cfg(unix)] // spawns /bin/sleep as `claude`
     #[test]
     fn ends_a_session_only_while_its_process_runs_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -485,6 +488,7 @@ mod tests {
         assert!(!claude_process.wait().unwrap().success());
     }
 
+    #[cfg(unix)] // spawns /bin/sleep as `claude`
     #[test]
     fn leaves_alone_a_process_that_got_a_crashed_sessions_pid() {
         let tmp = tempfile::tempdir().unwrap();
@@ -593,6 +597,7 @@ mod tests {
         assert_ne!(call_key("Bash", &serde_json::json!({ "command": "ls" })), call_key("Bash", &serde_json::json!({ "command": "ls -a" })));
     }
 
+    #[cfg(unix)] // spawns /bin/sleep as `claude`
     #[test]
     fn waiting_and_asking_sessions() {
         let tmp = tempfile::tempdir().unwrap();
