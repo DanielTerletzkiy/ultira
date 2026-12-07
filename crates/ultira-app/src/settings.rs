@@ -783,7 +783,11 @@ impl Hub {
             UpdateState::Unchecked => (TEXT_FAINT, "Not checked yet".to_string()),
             UpdateState::Checking => (AMBER, "Checking GitHub…".to_string()),
             UpdateState::UpToDate => (GREEN, "Up to date".to_string()),
-            UpdateState::Available(r) => (crate::theme::accent(), format!("Ultira {} is available", r.version)),
+            UpdateState::Available(r) => match &self.config.update_repo {
+                Some(repo) if !crate::update::is_newer(&r.version, crate::update::CURRENT) => (AMBER, format!("{repo} offers Ultira {}, not newer than yours", r.version)),
+                Some(repo) => (crate::theme::accent(), format!("Ultira {} is available from {repo}", r.version)),
+                None => (crate::theme::accent(), format!("Ultira {} is available", r.version)),
+            },
             UpdateState::Installing(v) => (AMBER, format!("Downloading and installing {v}…")),
             UpdateState::Installed(_, v) => (GREEN, format!("{v} is installed: restart to use it")),
             UpdateState::Failed(why) => (RED, format!("Couldn't check: {why}")),
@@ -792,6 +796,7 @@ impl Hub {
         let action = match &self.update {
             UpdateState::Available(r) if replaceable && r.file.is_some() => Some(
                 ui::accent_button("install-update", Some(IconName::CloudDownload), format!("Download & install {}", r.version))
+                    .when(!crate::update::is_newer(&r.version, crate::update::CURRENT), |el| el.tooltip_text("Replaces the version you run with this one, though it isn't newer"))
                     .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
                     .into_any_element(),
             ),

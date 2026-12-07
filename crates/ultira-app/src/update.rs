@@ -91,6 +91,12 @@ pub(crate) fn is_newer(candidate: &str, current: &str) -> bool {
     matches!((parse(candidate), parse(current)), (Some(a), Some(b)) if a > b)
 }
 
+/// Whether to offer `candidate`: from the official repo only a newer version; from a fork any
+/// other version, so you can move to its builds (or back down) on purpose.
+pub(crate) fn offered(candidate: &str, current: &str, fork: bool) -> bool {
+    if fork { parse(candidate).is_some() && candidate.trim_start_matches('v') != current } else { is_newer(candidate, current) }
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(15))).build().into()
 }
@@ -290,22 +296,31 @@ impl Hub {
         }
         let before = std::mem::replace(&mut self.update, UpdateState::Checking);
         let repo = self.update_repo();
+        let fork = self.config.update_repo.is_some();
         self.background(cx, move || latest(&repo), move |this, result, _| {
             this.update = match result {
-                Ok(release) if is_newer(&release.version, CURRENT) => {
+                Ok(release) if offered(&release.version, CURRENT, fork) => {
                     let already_told = matches!(&before, UpdateState::Available(r) if r.version == release.version);
                     if !already_told {
                         let action = ToastAction::new("Show", |this, cx| {
                             this.settings_section = SettingsSection::Version;
                             this.go_to(crate::hub::View::Settings, cx);
                         });
-                        this.toast_about("Update", ToastKind::Info, format!("Ultira {} is available", release.version), Some(action));
+                        let text = match &this.config.update_repo {
+                            Some(repo) => format!("Ultira {} is available from {repo}", release.version),
+                            None => format!("Ultira {} is available", release.version),
+                        };
+                        this.toast_about("Update", ToastKind::Info, text, Some(action));
                     }
                     UpdateState::Available(release)
                 }
                 Ok(_) => {
                     if asked {
-                        this.toast_replacing("Update", ToastKind::Done, format!("Ultira {CURRENT} is the latest version"));
+                        let text = match &this.config.update_repo {
+                            Some(repo) => format!("You already run {repo}'s latest release ({CURRENT})"),
+                            None => format!("Ultira {CURRENT} is the latest version"),
+                        };
+                        this.toast_replacing("Update", ToastKind::Done, text);
                     }
                     UpdateState::UpToDate
                 }
@@ -370,7 +385,7 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's `test` macro would shadow `#[test]`.
-    use super::{Value, checksum, file_name, is_newer, parse_repo, release_from};
+    use super::{Value, checksum, file_name, is_newer, offered, parse_repo, release_from};
 
     #[test]
     fn versions_compare_by_semver() {
@@ -383,6 +398,16 @@ mod tests {
         assert!(!is_newer("0.0.9", "0.1.0"));
         assert!(!is_newer("garbage", "0.1.0"));
         assert!(!is_newer("1.2", "0.1.0"));
+    }
+
+    #[test]
+    fn a_fork_offers_any_other_version_the_official_repo_only_newer_ones() {
+        assert!(offered("0.2.0", "0.1.1", false));
+        assert!(!offered("0.1.0", "0.1.1", false));
+        assert!(offered("0.1.0", "0.1.1", true), "a fork may go back");
+        assert!(offered("0.1.1-fork.1", "0.1.1", true));
+        assert!(!offered("v0.1.1", "0.1.1", true), "not the version you run");
+        assert!(!offered("nightly", "0.1.1", true));
     }
 
     #[test]
