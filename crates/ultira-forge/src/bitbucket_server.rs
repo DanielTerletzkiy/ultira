@@ -58,6 +58,7 @@ impl BitbucketServer {
             "draft": pr.draft,
             "fromRef": { "id": format!("refs/heads/{}", pr.source_branch) },
             "toRef": { "id": format!("refs/heads/{}", pr.target_branch) },
+            "reviewers": self.default_reviewers(repo, pr),
         });
         let url = format!(
             "{}/rest/api/latest/projects/{}/repos/{}/pull-requests",
@@ -67,6 +68,22 @@ impl BitbucketServer {
         );
         parse_pr(&http::post(&self.agent, &url, &self.auth, &body)?)
             .ok_or_else(|| anyhow::anyhow!("unexpected response to create pull request"))
+    }
+
+    /// The default reviewers for this source and target, as `create` sends them: the API doesn't
+    /// add them on its own like the web UI does. None when they can't be read, so the PR still opens.
+    fn default_reviewers(&self, repo: &RepoRef, pr: &NewPullRequest) -> Value {
+        let (project, name) = (encode(&repo.owner), encode(&repo.name));
+        let lookup = || -> Result<Vec<Value>> {
+            let id = self.get(&format!("/rest/api/latest/projects/{project}/repos/{name}"))?["id"].as_u64().context("no repository id")?;
+            let users = self.get(&format!(
+                "/rest/default-reviewers/1.0/projects/{project}/repos/{name}/reviewers?sourceRepoId={id}&targetRepoId={id}&sourceRefId={}&targetRefId={}",
+                encode(&format!("refs/heads/{}", pr.source_branch)),
+                encode(&format!("refs/heads/{}", pr.target_branch)),
+            ))?;
+            Ok(reviewer_names(&users, &self.slug().unwrap_or_default()))
+        };
+        lookup().unwrap_or_default().into()
     }
 
     /// `/rest/api/latest/projects/P/repos/r/pull-requests/N`.
@@ -283,6 +300,13 @@ fn ready_call(base: &str, pr: &PullRequest, now: &Value) -> Call {
     Call::put(format!("{base}{}", BitbucketServer::pr_path(pr)), body)
 }
 
+/// `{"user": {"name": …}}` for each default reviewer but `me` (a slug): Bitbucket refuses the
+/// author as a reviewer.
+fn reviewer_names(users: &Value, me: &str) -> Vec<Value> {
+    let users = users.as_array().into_iter().flatten().filter(|u| u["slug"].as_str() != Some(me));
+    users.filter_map(|u| Some(serde_json::json!({ "user": { "name": u["name"].as_str()? } }))).collect()
+}
+
 /// The slug of the user called `name` in an answer of the user search.
 fn user_slug(users: &Value, name: &str) -> Option<String> {
     let user = users["values"].as_array()?.iter().find(|u| u["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
@@ -356,6 +380,12 @@ fn parse_pr(v: &Value) -> Option<PullRequest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_reviewers_leave_out_the_author() {
+        let users = serde_json::json!([{ "name": "Me", "slug": "me" }, { "name": "Kim", "slug": "kim" }]);
+        assert_eq!(reviewer_names(&users, "me"), [serde_json::json!({ "user": { "name": "Kim" } })]);
+    }
 
     #[test]
     fn reads_the_tickets_jira_links() {

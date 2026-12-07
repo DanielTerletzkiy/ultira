@@ -94,9 +94,18 @@ impl BitbucketCloud {
             "source": { "branch": { "name": pr.source_branch } },
             "destination": { "branch": { "name": pr.target_branch } },
             "close_source_branch": true,
+            "reviewers": self.default_reviewers(repo),
         });
         let url = format!("{API}/repositories/{}/{}/pullrequests", repo.owner, repo.name);
         parse_pr(&http::post(&self.agent, &url, &self.auth, &body)?).context("unexpected response to create pull request")
+    }
+
+    /// The repository's default reviewers, as `create` sends them: the API doesn't add them on
+    /// its own like the web UI does. None when they can't be read, so the PR still opens.
+    fn default_reviewers(&self, repo: &RepoRef) -> Value {
+        let url = format!("{API}/repositories/{}/{}/effective-default-reviewers?pagelen=100&fields=values.user.uuid", repo.owner, repo.name);
+        let me = self.me().map(|(uuid, _)| uuid).unwrap_or_default();
+        self.get(&url).map(|v| reviewer_uuids(&v, &me)).unwrap_or_default().into()
     }
 
     /// Adds reviewers' verdicts, open tasks and build status to `pr`, and brings its state up to date.
@@ -306,6 +315,12 @@ fn ready_call(pr: &PullRequest, now: &Value) -> Call {
     Call::put(pr_api(pr), body)
 }
 
+/// `{"uuid": …}` for each default reviewer but `me`: Bitbucket refuses the author as a reviewer.
+fn reviewer_uuids(page: &Value, me: &str) -> Vec<Value> {
+    let uuids = page["values"].as_array().into_iter().flatten().filter_map(|r| r["user"]["uuid"].as_str());
+    uuids.filter(|u| *u != me).map(|u| serde_json::json!({ "uuid": u })).collect()
+}
+
 fn pr_api(pr: &PullRequest) -> String {
     format!("{API}/repositories/{}/pullrequests/{}", pr.repo, pr.number)
 }
@@ -384,6 +399,12 @@ fn workspaces(repos: &[RepoRef]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_reviewers_leave_out_the_author() {
+        let page = serde_json::json!({ "values": [{ "user": { "uuid": "{me}" } }, { "user": { "uuid": "{kim}" } }, { "user": {} }] });
+        assert_eq!(reviewer_uuids(&page, "{me}"), [serde_json::json!({ "uuid": "{kim}" })]);
+    }
 
     #[test]
     fn parses_pull_request_page() {
