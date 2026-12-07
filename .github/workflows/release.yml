@@ -95,9 +95,11 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           scripts/bundle-macos.sh
-          mkdir dist
-          hdiutil create -volname Ultira -srcfolder target/release/Ultira.app -ov -format UDZO \
-            "dist/Ultira-$VERSION-macos-arm64.dmg"
+          mkdir dist dmg
+          # The app plus a shortcut to drag it onto, as a Mac DMG is expected to look.
+          cp -R target/release/Ultira.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname Ultira -srcfolder dmg -ov -format UDZO "dist/Ultira-$VERSION-macos-arm64.dmg"
 
       - name: Package Linux (.AppImage)
         if: runner.os == 'Linux'

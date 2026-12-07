@@ -4,6 +4,14 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## Unreleased
 
+### Changed
+
+- The macOS disk image shows an Applications shortcut next to Ultira: drag it there to install.
+
+### Fixed
+
+- Ultira started from the disk image, or from a download macOS runs in a temporary read-only place, says to move it to Applications first instead of failing to install an update.
+
 ## 0.1.1 - 2026-12-07
 
 ### Added

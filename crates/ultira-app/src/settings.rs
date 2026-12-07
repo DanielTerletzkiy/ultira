@@ -778,7 +778,8 @@ impl Hub {
 
     fn render_version(&self, cx: &mut Context<Self>) -> Div {
         let auto = self.config.check_updates;
-        let replaceable = crate::update::installed().is_some();
+        let installed = crate::update::installed();
+        let replaceable = installed.is_ok();
         let (hex, text) = match &self.update {
             UpdateState::Unchecked => (TEXT_FAINT, "Not checked yet".to_string()),
             UpdateState::Checking => (AMBER, "Checking GitHub…".to_string()),
@@ -810,7 +811,7 @@ impl Hub {
         };
         let why_not = match &self.update {
             UpdateState::Available(r) if r.file.is_none() => Some("This release has no file for your system."),
-            UpdateState::Available(_) if !replaceable => Some("This copy wasn't installed from a release (a build from source), so it can't replace itself."),
+            UpdateState::Available(_) => installed.err(),
             _ => None,
         };
         let page = match &self.update {

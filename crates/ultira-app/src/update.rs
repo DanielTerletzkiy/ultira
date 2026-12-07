@@ -47,22 +47,33 @@ pub(crate) enum UpdateState {
     Failed(String),
 }
 
+const FROM_SOURCE: &str = "This copy wasn't installed from a release (a build from source), so it can't replace itself.";
+
 /// Where this copy of Ultira lives, when it can be replaced: a bundle, an AppImage or an exe.
-/// `None` for a development build (`cargo run`), which an update must never overwrite.
-pub(crate) fn installed() -> Option<PathBuf> {
+/// Otherwise why not: a development build (`cargo run`) must never be overwritten, and a copy on
+/// a read-only disk can't be.
+pub(crate) fn installed() -> Result<PathBuf, &'static str> {
     if crate::sandbox::active() || cfg!(debug_assertions) {
-        return None;
+        return Err(FROM_SOURCE);
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = std::env::current_exe().map_err(|_| FROM_SOURCE)?;
     if cfg!(target_os = "macos") {
-        return exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf);
+        let app = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")).ok_or(FROM_SOURCE)?;
+        return mac_replaceable(app).map(Path::to_path_buf);
     }
     if cfg!(target_os = "linux") {
-        return std::env::var_os("APPIMAGE").map(PathBuf::from);
+        return std::env::var_os("APPIMAGE").map(PathBuf::from).ok_or(FROM_SOURCE);
     }
     // Windows: any exe but one cargo built in place (target\release).
     let built = exe.parent().and_then(Path::parent).and_then(Path::file_name).is_some_and(|n| n == "target");
-    (!built).then_some(exe)
+    if built { Err(FROM_SOURCE) } else { Ok(exe) }
+}
+
+/// A bundle started from the mounted DMG, or one macOS runs from a temporary read-only copy
+/// (App Translocation: a download opened where it landed), can't be replaced.
+fn mac_replaceable(app: &Path) -> Result<&Path, &'static str> {
+    let read_only = app.starts_with("/Volumes") || app.components().any(|c| c.as_os_str() == "AppTranslocation");
+    if read_only { Err("Move Ultira to Applications first: this copy runs from the disk image or a read-only place, so it can't replace itself.") } else { Ok(app) }
 }
 
 /// The release file for this platform, as the release workflow names it.
@@ -260,7 +271,7 @@ fn run(command: &mut Command) -> Result<()> {
 
 /// Removes what the last update left behind (Windows keeps the replaced exe until it exits).
 pub(crate) fn clean_up() {
-    if let Some(exe) = installed().filter(|_| cfg!(windows)) {
+    if cfg!(windows) && let Ok(exe) = installed() {
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
     }
 }
@@ -335,7 +346,7 @@ impl Hub {
     }
 
     pub(crate) fn install_update(&mut self, cx: &mut Context<Self>) {
-        let (UpdateState::Available(release), Some(target)) = (&self.update, installed()) else { return };
+        let (UpdateState::Available(release), Ok(target)) = (&self.update, installed()) else { return };
         let (release, version) = (release.clone(), release.version.clone());
         self.update = UpdateState::Installing(version.clone());
         let busy = "Downloading the update…";
@@ -419,6 +430,15 @@ mod tests {
         assert_eq!(parse_repo("me/ultira/tree/main"), None);
         assert_eq!(parse_repo("me/ult ira"), None);
         assert_eq!(parse_repo("/ultira"), None);
+    }
+
+    #[test]
+    fn a_mac_app_on_a_read_only_disk_is_not_replaced() {
+        use std::path::Path;
+        assert!(super::mac_replaceable(Path::new("/Applications/Ultira.app")).is_ok());
+        assert!(super::mac_replaceable(Path::new("/Users/me/Applications/Ultira.app")).is_ok());
+        assert!(super::mac_replaceable(Path::new("/Volumes/Ultira/Ultira.app")).is_err());
+        assert!(super::mac_replaceable(Path::new("/private/var/folders/x/T/AppTranslocation/1A2B/d/Ultira.app")).is_err());
     }
 
     #[test]
